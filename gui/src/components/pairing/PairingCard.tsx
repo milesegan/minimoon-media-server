@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useMessages } from "../../i18n";
 import { formatTimeLeft } from "../../lib/format";
 import { useStore, type Pairing } from "../../store";
 import { CloseIcon } from "../icons";
@@ -7,6 +8,7 @@ import { CloseIcon } from "../icons";
 export function PairingCard({ pairing }: { pairing: Pairing }) {
   const { request, shown } = pairing;
   const removePairing = useStore((state) => state.removePairing);
+  const m = useMessages();
   const now = useClock();
 
   const lifetime = request.expiresInSecs * 1000;
@@ -14,7 +16,7 @@ export function PairingCard({ pairing }: { pairing: Pairing }) {
   const secondsLeft = Math.max(0, Math.round((expires - now) / 1000));
   // Aimed a second ahead: the bar's one-second transition gets it there by the next tick.
   const fraction = Math.max(0, (expires - now - 1000) / lifetime);
-  const title = `${request.clientName} wants to connect`;
+  const title = m.pairing.wantsToConnect(request.clientName);
 
   useEffect(() => {
     if (secondsLeft === 0) removePairing(request.pairingId);
@@ -25,22 +27,22 @@ export function PairingCard({ pairing }: { pairing: Pairing }) {
       <div className="who">
         <strong className="title">{title}</strong>
         <span className="instruction">
-          Enter this code in {request.app} on the {request.platform} device.
+          {m.pairing.instruction(request.app, request.platform)}
         </span>
         {/* Quiet inside the live region: announce the card once, not every second. */}
         <div className="time" aria-live="off">
           <div className="track" aria-hidden="true">
             <div className="bar" style={{ transform: `scaleX(${fraction})` }} />
           </div>
-          <span>{formatTimeLeft(secondsLeft)} left</span>
+          <span>{m.pairing.timeLeft(formatTimeLeft(secondsLeft))}</span>
         </div>
       </div>
       <div className="code-and-close">
         <Code code={request.code} />
         <button
           className="icon dismiss"
-          title="Dismiss"
-          aria-label="Dismiss"
+          title={m.pairing.dismiss}
+          aria-label={m.pairing.dismiss}
           onClick={() => removePairing(request.pairingId)}
         >
           <CloseIcon className="stroke" />
@@ -52,13 +54,14 @@ export function PairingCard({ pairing }: { pairing: Pairing }) {
 
 /** The code as one tile per digit, in two groups of three. */
 function Code({ code }: { code: string }) {
+  const m = useMessages();
   const groups = [code.slice(0, 3), code.slice(3)];
   return (
     <div
       className="code"
       role="img"
-      aria-label={`Pairing code ${groups.join(" ")}`}
-      title="Enter this code on the device"
+      aria-label={m.pairing.codeAriaLabel(groups.join(" "))}
+      title={m.pairing.codeTitle}
     >
       {[...code].map((digit, index) => (
         <span key={index} className={index === 3 ? "digit after-gap" : "digit"}>

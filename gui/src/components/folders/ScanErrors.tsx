@@ -1,3 +1,5 @@
+import { useMessages } from "../../i18n";
+import { formatNumber } from "../../lib/format";
 import { ChevronIcon } from "../icons";
 
 /**
@@ -5,16 +7,14 @@ import { ChevronIcon } from "../icons";
  * uncontrolled, so the status poll re-rendering the row doesn't close it.
  */
 export function ScanErrors({ errors }: { errors: string[] }) {
+  const m = useMessages();
   if (errors.length === 0) return null;
   const count = errors.length;
   return (
     <details className="errors">
       <summary>
         <ChevronIcon />
-        <span>
-          {count} {count === 1 ? "item" : "items"} couldn't be read and aren't
-          shared
-        </span>
+        <span>{m.folders.scanErrorsSummary(count, formatNumber(count))}</span>
       </summary>
       <ul>
         {errors.map((error, index) => (

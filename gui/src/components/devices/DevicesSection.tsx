@@ -1,5 +1,6 @@
 import * as commands from "../../backend/commands";
 import type { ServerView } from "../../backend/types";
+import { useMessages } from "../../i18n";
 import { selectReady, useStore } from "../../store";
 import { Section } from "../common/Section";
 import { SwitchRow } from "../common/SwitchRow";
@@ -12,29 +13,27 @@ import { DeviceRow } from "./DeviceRow";
 export function DevicesSection({ server }: { server: ServerView }) {
   const ready = useStore(selectReady);
   const run = useStore((state) => state.run);
+  const m = useMessages();
   const { devices } = server;
 
   return (
-    <Section title="Devices">
+    <Section title={m.devices.sectionTitle}>
       <SwitchRow
-        title="Require a pairing code"
-        hint="New devices enter a code shown in this window."
+        title={m.devices.requirePairingTitle}
+        hint={m.devices.requirePairingHint}
         checked={server.pairing}
         disabled={!ready}
         onChange={(on) => run(commands.setPairing, on)}
       />
       {devices.length > 0 && (
-        <ul className="list" aria-label="Paired devices">
+        <ul className="list" aria-label={m.devices.pairedListLabel}>
           {devices.map((device) => (
             <DeviceRow key={device.clientId} device={device} />
           ))}
         </ul>
       )}
       {server.pairing && devices.length === 0 && (
-        <p className="empty">
-          No devices paired yet. When a device asks to connect, its code appears
-          at the top of this window.
-        </p>
+        <p className="empty">{m.devices.emptyHint}</p>
       )}
     </Section>
   );

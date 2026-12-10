@@ -129,6 +129,8 @@ pub struct SharedFolderStatus {
     pub available: bool,
     /// Why it's unavailable, when it is.
     pub unavailable_reason: Option<String>,
+    /// Structured reason when the folder's volume or directory can't be accessed.
+    pub unavailable: Option<volume::Unavailable>,
     /// Indexed at least once. Until then nothing in it is published.
     pub indexed: bool,
     pub scanning: bool,
@@ -171,7 +173,7 @@ enum Msg {
     ScanDone {
         folder: Uuid,
         token: u64,
-        result: std::result::Result<ScanResult, String>,
+        result: std::result::Result<ScanResult, volume::Unavailable>,
     },
     ReadDone {
         id: u64,
@@ -304,7 +306,7 @@ struct FolderState {
     canonical_root: Option<PathBuf>,
     snapshot: Option<Snapshot>,
     volume_ok: bool,
-    unavailable: Option<String>,
+    unavailable: Option<volume::Unavailable>,
     phase: Phase,
     scan_due: Option<Instant>,
     debounce_cap: Option<Instant>,
@@ -640,7 +642,7 @@ impl Core {
             state.volume_ok = ok;
             self.publish_due = true;
         }
-        state.unavailable = result.err().map(|reason| reason.to_string());
+        state.unavailable = result.err();
     }
 
     fn maybe_start_scan(&mut self, id: Uuid, now: Instant) {
@@ -689,7 +691,7 @@ impl Core {
         &mut self,
         id: Uuid,
         token: u64,
-        result: std::result::Result<ScanResult, String>,
+        result: std::result::Result<ScanResult, volume::Unavailable>,
     ) {
         let Some(state) = self.folders.get_mut(&id) else {
             return;
@@ -1163,9 +1165,13 @@ impl Core {
             name: folder.name.clone(),
             path: folder.path.clone(),
             available: state.is_some_and(|s| s.volume_ok && s.snapshot.is_some()),
-            unavailable_reason: state.and_then(|s| s.unavailable.clone()).or_else(|| {
-                (state.is_some_and(|s| s.snapshot.is_none())).then(|| NOT_INDEXED_YET.to_string())
-            }),
+            unavailable_reason: state
+                .and_then(|s| s.unavailable.as_ref().map(ToString::to_string))
+                .or_else(|| {
+                    (state.is_some_and(|s| s.snapshot.is_none()))
+                        .then(|| NOT_INDEXED_YET.to_string())
+                }),
+            unavailable: state.and_then(|s| s.unavailable.clone()),
             indexed: snapshot.is_some(),
             scanning: state.is_some_and(|s| !s.idle()),
             activity: match state.map(|s| &s.phase) {
@@ -1213,10 +1219,13 @@ impl FolderState {
 
 /// Lists a folder after checking its volume, and checks the volume again afterwards, so a drive
 /// that dropped partway through never looks like deleted files.
-fn walk(root: &Path, identity: &VolumeIdentity) -> std::result::Result<ScanResult, String> {
-    volume::check(root, identity).map_err(|reason| reason.to_string())?;
+fn walk(
+    root: &Path,
+    identity: &VolumeIdentity,
+) -> std::result::Result<ScanResult, volume::Unavailable> {
+    volume::check(root, identity)?;
     let result = scan::scan(root);
-    volume::check(root, identity).map_err(|reason| reason.to_string())?;
+    volume::check(root, identity)?;
     Ok(result)
 }
 

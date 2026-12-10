@@ -155,7 +155,7 @@ describe("footer", () => {
       screen.getByRole("button", { name: "Reindex everything" }),
     );
     expect(await screen.findByRole("status")).toHaveTextContent(
-      "Reindexing in the background",
+      "Reindexing in the background…",
     );
     expect(backend.calls).toEqual([
       { command: "reindex_everything", args: {} },

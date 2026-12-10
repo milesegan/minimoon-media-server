@@ -1,28 +1,46 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { setLocale } from "../i18n";
 import {
   formatDate,
+  formatFiles,
   formatNumber,
+  formatStreams,
   formatTimeLeft,
   pairedText,
-  plural,
 } from "./format";
 
 const DAY = 86_400_000;
 
-test("formatNumber groups thousands", () => {
+test("formatNumber groups thousands according to the active locale", () => {
   expect(formatNumber(48213)).toBe("48,213");
   expect(formatNumber(0)).toBe("0");
+
+  setLocale("de");
+  expect(formatNumber(48213)).toBe("48.213");
 });
 
-describe("plural", () => {
-  test("uses the singular only for exactly one", () => {
-    expect(plural(1, "file")).toBe("1 file");
-    expect(plural(0, "file")).toBe("0 files");
-    expect(plural(48213, "file")).toBe("48,213 files");
+describe("counts", () => {
+  test("formatFiles handles singular and plural across locales", () => {
+    expect(formatFiles(1)).toBe("1 file");
+    expect(formatFiles(0)).toBe("0 files");
+    expect(formatFiles(48213)).toBe("48,213 files");
+
+    setLocale("fr");
+    expect(formatFiles(0)).toBe("0 fichier");
+    expect(formatFiles(1)).toBe("1 fichier");
+    expect(formatFiles(2)).toBe("2 fichiers");
+
+    setLocale("ja");
+    expect(formatFiles(1200)).toBe("1,200件のファイル");
   });
 
-  test("takes an irregular plural", () => {
-    expect(plural(2, "child", "children")).toBe("2 children");
+  test("formatStreams handles singular and plural", () => {
+    expect(formatStreams(1)).toBe("1 stream");
+    expect(formatStreams(2)).toBe("2 streams");
+
+    setLocale("es");
+    expect(formatStreams(1)).toBe("1 reproducción");
+    expect(formatStreams(2)).toBe("2 reproducciones");
   });
 });
 
@@ -49,6 +67,17 @@ describe("pairedText", () => {
 
   test("is the date from 30 days on", () => {
     expect(pairedText(now - 30 * DAY)).toBe("Paired Oct 16, 2026");
+  });
+
+  test("localizes relative and absolute paired dates", () => {
+    setLocale("de");
+    expect(pairedText(now - 1000)).toBe("Gekoppelt: heute");
+    expect(pairedText(now - 3 * DAY)).toBe("Gekoppelt: vor 3 Tagen");
+    expect(pairedText(now - 30 * DAY)).toBe("Gekoppelt am 16.10.2026");
+
+    setLocale("fr");
+    expect(pairedText(now - 1000)).toBe("Jumelé aujourd’hui");
+    expect(pairedText(now - 30 * DAY)).toBe("Jumelé le 16 oct. 2026");
   });
 });
 

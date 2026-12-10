@@ -15,7 +15,7 @@ export function folder(fields: Partial<FolderView> = {}): FolderView {
     name: "Music",
     path: "/Users/me/Music",
     shared: true,
-    note: null,
+    issue: null,
     activity: null,
     progress: null,
     files: 1200,

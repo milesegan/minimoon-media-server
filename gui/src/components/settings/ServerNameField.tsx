@@ -1,6 +1,7 @@
 import { useId, useRef, useState, type KeyboardEvent } from "react";
 import * as commands from "../../backend/commands";
 import type { ServerView } from "../../backend/types";
+import { useMessages } from "../../i18n";
 import { selectReady, useStore } from "../../store";
 
 /**
@@ -10,6 +11,7 @@ import { selectReady, useStore } from "../../store";
 export function ServerNameField({ server }: { server: ServerView }) {
   const ready = useStore(selectReady);
   const run = useStore((state) => state.run);
+  const m = useMessages();
   const inputId = useId();
   const hintId = useId();
   // While the field has focus it holds what's being typed; otherwise it follows the server.
@@ -46,7 +48,7 @@ export function ServerNameField({ server }: { server: ServerView }) {
   return (
     <div className="setting wrap">
       <label htmlFor={inputId} className="setting-title">
-        Name shown to devices
+        {m.server.nameLabel}
       </label>
       <input
         id={inputId}
@@ -64,7 +66,7 @@ export function ServerNameField({ server }: { server: ServerView }) {
         onBlur={onBlur}
       />
       <span id={hintId} className="visually-hidden">
-        Leave it empty to use this computer's name.
+        {m.server.nameHint}
       </span>
     </div>
   );

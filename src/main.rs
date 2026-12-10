@@ -486,6 +486,7 @@ mod tests {
             path: PathBuf::from("/m"),
             available: true,
             unavailable_reason: None,
+            unavailable: None,
             indexed: true,
             scanning: false,
             activity: IndexActivity::Idle,

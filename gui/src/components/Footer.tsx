@@ -1,4 +1,5 @@
 import * as commands from "../backend/commands";
+import { useMessages } from "../i18n";
 import { FAILED, selectReady, useStore } from "../store";
 
 /**
@@ -10,10 +11,11 @@ export function Footer() {
   const ready = useStore(selectReady);
   const run = useStore((state) => state.run);
   const showToast = useStore((state) => state.showToast);
+  const m = useMessages();
 
   async function reindex() {
     if ((await run(commands.reindexEverything)) !== FAILED)
-      showToast("Reindexing in the background");
+      showToast(m.footer.reindexingToast);
   }
 
   // Not run through `run`: it shouldn't wait on the server or disable anything, since after a
@@ -32,32 +34,32 @@ export function Footer() {
         <div className="maintenance">
           <button
             className="text-button"
-            title="Check every folder for changes now. Folders are watched, so this is rarely needed."
+            title={m.footer.rescanAllTitle}
             disabled={!ready}
             onClick={() => run(commands.rescan, null)}
           >
-            Rescan all folders
+            {m.footer.rescanAll}
           </button>
           <span className="separator" aria-hidden="true">
             ·
           </span>
           <button
             className="text-button"
-            title="Re-read every file's tags and video details in the background."
+            title={m.footer.reindexEverythingTitle}
             disabled={!ready}
             onClick={reindex}
           >
-            Reindex everything
+            {m.footer.reindexEverything}
           </button>
         </div>
       )}
       {status?.dataDir && (
         <button
           className="text-button data-folder"
-          title={`Settings and index: ${status.dataDir}`}
+          title={m.footer.showDataFolderTitle(status.dataDir)}
           onClick={showDataFolder}
         >
-          Show data folder
+          {m.footer.showDataFolder}
         </button>
       )}
     </footer>

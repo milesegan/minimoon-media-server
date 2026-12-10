@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { fitWindowHeight } from "./backend/commands";
+import { useMessages } from "./i18n";
 import { selectServer, useStore } from "./store";
 import { HeaderBand } from "./components/band/HeaderBand";
 import { Banners } from "./components/Banners";
@@ -20,10 +21,11 @@ const POLL_INTERVAL = 1000;
  */
 export default function App() {
   const server = useStore(selectServer);
+  const m = useMessages();
   const page = useFitWindowHeight();
   usePolling();
   useSuppressedWebviewMenu();
-  useTitle(server ? `${server.name} – MiniMoon Media Server` : null);
+  useTitle(server ? m.windowTitle(server.name) : null);
   useTransitionsAfterFirstRender(server !== null);
 
   return (

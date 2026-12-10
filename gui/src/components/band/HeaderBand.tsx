@@ -1,5 +1,6 @@
 import * as commands from "../../backend/commands";
 import type { Status } from "../../backend/types";
+import { useMessages, type Messages } from "../../i18n";
 import { selectReady, useStore } from "../../store";
 import { MoonIcon } from "../icons";
 import { Figures } from "./Figures";
@@ -12,8 +13,9 @@ export function HeaderBand() {
   const status = useStore((state) => state.status);
   const ready = useStore(selectReady);
   const run = useStore((state) => state.run);
+  const m = useMessages();
   const server = status?.server ?? null;
-  const [state, stateText] = describeState(status);
+  const [state, stateText] = describeState(status, m);
 
   return (
     <header className="band">
@@ -21,9 +23,7 @@ export function HeaderBand() {
         <MoonIcon className="moon" />
         <div className="identity">
           {/* Until the server runs there's no server name, so the band shows the app's. */}
-          <h1 title={server?.name}>
-            {server?.name ?? "MiniMoon Media Server"}
-          </h1>
+          <h1 title={server?.name}>{server?.name ?? m.appName}</h1>
           <div className={`state ${state}`}>
             <span className="dot" aria-hidden="true" />
             <span>{stateText}</span>
@@ -36,7 +36,7 @@ export function HeaderBand() {
             disabled={!ready}
             onClick={() => run(commands.setPaused, !server.paused)}
           >
-            {server.paused ? "Resume Sharing" : "Pause Sharing"}
+            {server.paused ? m.resumeSharing : m.pauseSharing}
           </button>
         )}
       </div>
@@ -46,9 +46,10 @@ export function HeaderBand() {
 }
 
 /** A class for the state dot, and the line beside it. */
-function describeState(status: Status | null): [string, string] {
-  if (!status || status.phase === "starting") return ["starting", "Starting…"];
-  if (status.phase === "failed") return ["failed", "Not running"];
-  if (status.server?.paused) return ["paused", "Paused"];
-  return ["sharing", "Sharing on this network"];
+function describeState(status: Status | null, m: Messages): [string, string] {
+  if (!status || status.phase === "starting")
+    return ["starting", m.state.starting];
+  if (status.phase === "failed") return ["failed", m.state.failed];
+  if (status.server?.paused) return ["paused", m.state.paused];
+  return ["sharing", m.state.sharing];
 }

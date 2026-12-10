@@ -1,30 +1,55 @@
-// Numbers, counts and dates as the window shows them, in the system's locale.
+// Numbers, counts and dates as the window shows them, in the active UI locale.
 
-const numbers = new Intl.NumberFormat();
-const dates = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
-const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+import { getIntlLocale, getMessages } from "../i18n";
 
-/** "48,213". */
-export function formatNumber(value: number): string {
-  return numbers.format(value);
+interface Formatters {
+  tag: string;
+  numbers: Intl.NumberFormat;
+  dates: Intl.DateTimeFormat;
+  relative: Intl.RelativeTimeFormat;
 }
 
-/** "1 file", "48,213 files". */
-export function plural(count: number, one: string, many = `${one}s`): string {
-  return `${numbers.format(count)} ${count === 1 ? one : many}`;
+let cached: Formatters | null = null;
+
+function formatters(): Formatters {
+  const tag = getIntlLocale();
+  if (cached && cached.tag === tag) return cached;
+  cached = {
+    tag,
+    numbers: new Intl.NumberFormat(tag),
+    dates: new Intl.DateTimeFormat(tag, { dateStyle: "medium" }),
+    relative: new Intl.RelativeTimeFormat(tag, { numeric: "auto" }),
+  };
+  return cached;
+}
+
+/** "48,213" (in en-US), "48.213" (in de), etc. */
+export function formatNumber(value: number): string {
+  return formatters().numbers.format(value);
+}
+
+/** "1 file", "48,213 files", localized. */
+export function formatFiles(count: number): string {
+  return getMessages().figures.files(count, formatNumber(count));
+}
+
+/** "1 stream", "2 streams", localized. */
+export function formatStreams(count: number): string {
+  return getMessages().figures.streams(count, formatNumber(count));
 }
 
 /** "Aug 17, 2026". `time` is milliseconds since the Unix epoch. */
 export function formatDate(time: number): string {
-  return dates.format(new Date(time));
+  return formatters().dates.format(new Date(time));
 }
 
 /** "Paired today", "Paired 3 days ago", or the date once it's a month or more ago. */
 export function pairedText(pairedAt: number): string {
-  const days = Math.floor((Date.now() - pairedAt) / 86_400_000);
+  const days = Math.max(0, Math.floor((Date.now() - pairedAt) / 86_400_000));
+  const m = getMessages();
   return days < 30
-    ? `Paired ${relative.format(-days, "day")}`
-    : `Paired ${formatDate(pairedAt)}`;
+    ? m.devices.pairedRelative(formatters().relative.format(-days, "day"))
+    : m.devices.pairedOnDate(formatDate(pairedAt));
 }
 
 /** "1:34", for a countdown. */

@@ -1,4 +1,5 @@
 import type { FolderView } from "../../backend/types";
+import { useMessages } from "../../i18n";
 import { describeFolder, type StatusLine } from "../../lib/folder-status";
 
 /**
@@ -6,13 +7,14 @@ import { describeFolder, type StatusLine } from "../../lib/folder-status";
  * going on. The full text is in the tooltip, since long reasons are cut short.
  */
 export function FolderStatus({ folder }: { folder: FolderView }) {
-  const status = describeFolder(folder);
+  const m = useMessages();
+  const status = describeFolder(folder, m);
 
   if (status.kind === "offline") {
     return (
-      <div className="status" title={`Offline\n${status.reason}`}>
+      <div className="status" title={`${m.folders.offline}\n${status.reason}`}>
         <div className="main">
-          <span className="pill">Offline</span>
+          <span className="pill">{m.folders.offline}</span>
         </div>
         <div className="sub">{status.reason}</div>
       </div>

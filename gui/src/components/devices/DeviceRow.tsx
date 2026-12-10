@@ -1,5 +1,6 @@
 import * as commands from "../../backend/commands";
 import type { DeviceView } from "../../backend/types";
+import { useMessages } from "../../i18n";
 import { formatDate, pairedText } from "../../lib/format";
 import { selectReady, useStore } from "../../store";
 import { ComputerIcon, PhoneIcon, TabletIcon, TvIcon } from "../icons";
@@ -8,6 +9,7 @@ import { ComputerIcon, PhoneIcon, TabletIcon, TvIcon } from "../icons";
 export function DeviceRow({ device }: { device: DeviceView }) {
   const ready = useStore(selectReady);
   const run = useStore((state) => state.run);
+  const m = useMessages();
 
   return (
     <li>
@@ -19,18 +21,22 @@ export function DeviceRow({ device }: { device: DeviceView }) {
           <div className="row-title">{device.clientName}</div>
           <div
             className="row-sub"
-            title={`Paired ${formatDate(device.pairedAt)}`}
+            title={m.devices.pairedOnDate(formatDate(device.pairedAt))}
           >
-            {device.app} on {device.platform} · {pairedText(device.pairedAt)}
+            {m.devices.subtitle(
+              device.app,
+              device.platform,
+              pairedText(device.pairedAt),
+            )}
           </div>
         </div>
         <button
           className="text-button"
-          aria-label={`Revoke ${device.clientName}…`}
+          aria-label={m.devices.revokeAriaLabel(device.clientName)}
           disabled={!ready}
           onClick={() => run(commands.revokeDevice, device.clientId)}
         >
-          Revoke…
+          {m.devices.revoke}
         </button>
       </div>
     </li>

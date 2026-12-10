@@ -155,7 +155,7 @@ describe("status and extras", () => {
       running({
         folders: [
           folder({
-            activity: "Reading new files",
+            activity: "readingNewFiles",
             progress: [25, 100],
             files: 0,
           }),
@@ -174,8 +174,11 @@ describe("status and extras", () => {
         folders: [
           folder({
             shared: false,
-            note: "Offline: the disk isn't connected",
-            activity: "Scanning",
+            issue: {
+              kind: "offline",
+              reason: { kind: "other", message: "the disk isn't connected" },
+            },
+            activity: "listingFiles",
           }),
         ],
       }),
@@ -201,6 +204,17 @@ describe("status and extras", () => {
     await user.click(summary);
     expect(details).toHaveAttribute("open");
     expect(within(details).getByText("b.mkv: truncated")).toBeInTheDocument();
+  });
+
+  test("a single scan error uses singular grammar", async () => {
+    await renderApp(
+      running({
+        folders: [folder({ scanErrors: ["a.flac: bad header"] })],
+      }),
+    );
+    expect(
+      screen.getByText("1 item couldn't be read and isn't shared"),
+    ).toBeInTheDocument();
   });
 
   test("with no folders, the empty state adds the first", async () => {

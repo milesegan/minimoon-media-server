@@ -2308,6 +2308,7 @@ name = "minimoon-media-server-gui"
 version = "1.0.2"
 dependencies = [
  "anyhow",
+ "core-foundation 0.10.1",
  "minimoon-media-server",
  "minimoon-media-server-gui-types",
  "serde",

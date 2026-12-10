@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod i18n;
 #[cfg(target_os = "macos")]
 mod updates;
 
@@ -15,9 +16,11 @@ use minimoon_media_server::network::preferred_bind_ip;
 use minimoon_media_server::settings::{
     default_data_dir, default_server_name, AuthMode, PairedDevice,
 };
+use minimoon_media_server::volume::Unavailable;
 use minimoon_media_server::{MediaServer, ServerOptions};
 use minimoon_media_server_gui_types::{
-    DeviceView, FolderView, PairingEvent, ServerView, Status, StatusPhase,
+    DeviceView, FolderActivity, FolderIssue, FolderView, PairingEvent, ServerView, Status,
+    StatusPhase, UnavailableReason,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -47,7 +50,7 @@ impl App {
     fn server(&self) -> Result<Arc<MediaServer>, String> {
         match &*self.phase.lock().unwrap_or_else(|e| e.into_inner()) {
             Phase::Running(server) => Ok(server.clone()),
-            Phase::Starting => Err("The server is still starting.".into()),
+            Phase::Starting => Err(i18n::current().server_still_starting().into()),
             Phase::Failed(error) => Err(error.clone()),
         }
     }
@@ -78,7 +81,7 @@ fn confirm(window: &WebviewWindow, title: &str, message: String, ok: &str) -> bo
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
             ok.into(),
-            "Cancel".into(),
+            i18n::current().cancel().into(),
         ))
         .blocking_show()
 }
@@ -120,36 +123,56 @@ fn fit_window_height(window: WebviewWindow, height: u32) -> tauri::Result<()> {
 
 // MARK: Status
 
+fn unavailable_reason(
+    unavailable: Option<Unavailable>,
+    fallback: Option<&str>,
+) -> Option<UnavailableReason> {
+    if let Some(reason) = unavailable {
+        return Some(match reason {
+            Unavailable::Missing => UnavailableReason::Missing,
+            Unavailable::Unreadable(error) => UnavailableReason::Unreadable { error },
+            Unavailable::WrongVolume { expected, found } => {
+                UnavailableReason::WrongVolume { expected, found }
+            }
+        });
+    }
+    fallback
+        .filter(|reason| *reason != NOT_INDEXED_YET)
+        .map(|message| UnavailableReason::Other {
+            message: message.to_string(),
+        })
+}
+
 fn folder_view(folder: SharedFolderStatus) -> FolderView {
-    let note = (!folder.available).then(|| {
-        let reason = folder.unavailable_reason.as_deref();
+    let issue = (!folder.available).then(|| {
+        let reason = unavailable_reason(folder.unavailable, folder.unavailable_reason.as_deref());
         match (folder.indexed, reason) {
-            (false, None | Some(NOT_INDEXED_YET)) => "Not shared until it's indexed".into(),
-            (false, Some(reason)) => format!("Not shared: {reason}"),
-            (true, reason) => format!("Offline: {}", reason.unwrap_or("unknown")),
+            (false, None) => FolderIssue::NotIndexed,
+            (false, Some(reason)) => FolderIssue::NotShared { reason },
+            (true, reason) => FolderIssue::Offline { reason },
         }
     });
     let (activity, progress) = match folder.activity {
         IndexActivity::Reading { done, total } => (
             Some(if folder.indexed {
-                "Reading new files"
+                FolderActivity::ReadingNewFiles
             } else {
-                "Indexing"
+                FolderActivity::Indexing
             }),
             Some((done, total)),
         ),
         IndexActivity::Listing => (
             Some(if folder.indexed {
-                "Checking for changes"
+                FolderActivity::CheckingForChanges
             } else {
-                "Listing files"
+                FolderActivity::ListingFiles
             }),
             None,
         ),
         IndexActivity::Idle if folder.outdated > 0 => {
             let total = folder.outdated_total.max(folder.outdated);
             (
-                Some("Updating metadata"),
+                Some(FolderActivity::UpdatingMetadata),
                 Some((total - folder.outdated, total)),
             )
         }
@@ -160,8 +183,8 @@ fn folder_view(folder: SharedFolderStatus) -> FolderView {
         name: folder.name,
         path: folder.path.display().to_string(),
         shared: folder.available,
-        note,
-        activity: activity.map(String::from),
+        issue,
+        activity,
         progress,
         files: folder.files,
         unreadable: folder.unreadable,
@@ -294,16 +317,17 @@ async fn set_keep_awake(app: State<'_, App>, on: bool) -> Result<(), String> {
 #[tauri::command]
 async fn add_folder(window: WebviewWindow, app: State<'_, App>) -> Result<bool, String> {
     blocking(app.server()?, move |server| {
+        let locale = i18n::current();
         let Some(path) = window
             .dialog()
             .file()
             .set_parent(&window)
-            .set_title("Choose a Folder to Share")
+            .set_title(locale.choose_folder_to_share())
             .blocking_pick_folder()
         else {
             return Ok(false);
         };
-        let path = path.into_path().context("can't share that location")?;
+        let path = path.into_path().context(locale.cant_share_location())?;
         server.library().add_shared_folder(&path, None)?;
         Ok(true)
     })
@@ -316,7 +340,7 @@ async fn rename_folder(app: State<'_, App>, id: String, name: String) -> Result<
     blocking(app.server()?, move |server| {
         let name = name.trim();
         if name.is_empty() {
-            bail!("a folder needs a name");
+            bail!("{}", i18n::current().folder_needs_name());
         }
         server.library().rename_shared_folder(id, name)
     })
@@ -332,13 +356,16 @@ async fn remove_folder(
 ) -> Result<bool, String> {
     let id = parse_id(&id)?;
     blocking(app.server()?, move |server| {
+        let locale = i18n::current();
         let settings = server.library().settings();
-        let folder = settings.folder(id).context("that folder isn't shared")?;
-        let message = format!(
-            "Devices will no longer see “{}”. Nothing on disk is changed.",
-            folder.name
-        );
-        if !confirm(&window, "Stop Sharing?", message, "Stop Sharing") {
+        let folder = settings.folder(id).context(locale.folder_not_shared())?;
+        let message = locale.stop_sharing_message(&folder.name);
+        if !confirm(
+            &window,
+            locale.stop_sharing_title(),
+            message,
+            locale.stop_sharing_ok(),
+        ) {
             return Ok(false);
         }
         server.library().remove_shared_folder(id)?;
@@ -366,13 +393,14 @@ fn reveal(path: &Path) -> Result<()> {
     } else {
         "xdg-open"
     };
+    let locale = i18n::current();
     let status = std::process::Command::new(opener)
         .arg(path)
         .status()
-        .with_context(|| format!("can't run {opener}"))?;
+        .with_context(|| locale.cant_run_opener(opener))?;
     // Explorer exits with 1 even when it opened the folder.
     if !status.success() && !cfg!(windows) {
-        bail!("can't open {}", path.display());
+        bail!("{}", locale.cant_open_path(&path.display().to_string()));
     }
     Ok(())
 }
@@ -383,7 +411,9 @@ async fn open_folder(app: State<'_, App>, id: String) -> Result<(), String> {
     let id = parse_id(&id)?;
     blocking(app.server()?, move |server| {
         let settings = server.library().settings();
-        let folder = settings.folder(id).context("that folder isn't shared")?;
+        let folder = settings
+            .folder(id)
+            .context(i18n::current().folder_not_shared())?;
         reveal(&folder.path)
     })
     .await
@@ -416,16 +446,19 @@ async fn revoke_device(
     client_id: String,
 ) -> Result<bool, String> {
     blocking(app.server()?, move |server| {
+        let locale = i18n::current();
         let device = server
             .paired_devices()
             .into_iter()
             .find(|device| device.client_id == client_id)
-            .context("that device isn't paired")?;
-        let message = format!(
-            "“{}” will need a new pairing code to connect again.",
-            device.client_name
-        );
-        if !confirm(&window, "Revoke Device?", message, "Revoke") {
+            .context(locale.device_not_paired())?;
+        let message = locale.revoke_device_message(&device.client_name);
+        if !confirm(
+            &window,
+            locale.revoke_device_title(),
+            message,
+            locale.revoke_ok(),
+        ) {
             return Ok(false);
         }
         server.revoke_device(&client_id)?;
@@ -481,8 +514,11 @@ fn parse_args() -> Result<Args> {
             "--port" => {
                 parsed.port = Some(args.next().context(USAGE)?.parse().context(USAGE)?);
             }
-            // macOS passes this when an unsigned app is launched from Finder.
+            // macOS passes these when launching from Finder or with NSUserDefaults overrides.
             _ if arg.starts_with("-psn_") => {}
+            "-AppleLanguages" => {
+                let _ = args.next();
+            }
             _ => bail!("unknown argument {arg}\n\n{USAGE}"),
         }
     }
@@ -517,6 +553,11 @@ fn main() -> Result<()> {
 
     let app = builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("locale")
+                .js_init_script(i18n::webview_init_script())
+                .build(),
+        )
         .manage(App {
             phase: Mutex::new(Phase::Starting),
             data_dir,

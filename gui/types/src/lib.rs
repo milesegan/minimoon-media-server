@@ -65,6 +65,51 @@ pub struct ServerView {
     pub devices: Vec<DeviceView>,
 }
 
+/// What indexing is doing for a shared folder right now.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../../src/backend/bindings/")
+)]
+pub enum FolderActivity {
+    ReadingNewFiles,
+    Indexing,
+    CheckingForChanges,
+    ListingFiles,
+    UpdatingMetadata,
+}
+
+/// Why a shared folder's directory or volume can't be accessed.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../../src/backend/bindings/")
+)]
+pub enum UnavailableReason {
+    Missing,
+    Unreadable { error: String },
+    WrongVolume { expected: String, found: String },
+    Other { message: String },
+}
+
+/// Why a shared folder isn't currently shared.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../../src/backend/bindings/")
+)]
+pub enum FolderIssue {
+    NotIndexed,
+    NotShared { reason: UnavailableReason },
+    Offline { reason: Option<UnavailableReason> },
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(
@@ -78,10 +123,10 @@ pub struct FolderView {
     pub path: String,
     /// Whether devices can see it now.
     pub shared: bool,
-    /// Why it isn't shared: "Not shared until it's indexed", "Not shared: …" or "Offline: …".
-    pub note: Option<String>,
-    /// What indexing is doing now, like "Reading new files".
-    pub activity: Option<String>,
+    /// Why it isn't shared, when `shared` is false.
+    pub issue: Option<FolderIssue>,
+    /// What indexing is doing now.
+    pub activity: Option<FolderActivity>,
     /// Done and total for `activity`, when it's countable.
     pub progress: Option<(usize, usize)>,
     pub files: usize,

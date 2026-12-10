@@ -3,7 +3,8 @@ import { LogicalPosition } from "@tauri-apps/api/dpi";
 import { useState, type MouseEvent } from "react";
 import * as commands from "../../backend/commands";
 import type { FolderView } from "../../backend/types";
-import { isOffline } from "../../lib/folder-status";
+import { useMessages, type Messages } from "../../i18n";
+import { describeActivity, isOffline } from "../../lib/folder-status";
 import { selectBusy, selectReady, useStore } from "../../store";
 import { FolderIcon, MoreIcon } from "../icons";
 import { FolderName } from "./FolderName";
@@ -12,11 +13,11 @@ import { FolderStatus } from "./FolderStatus";
 import { ScanErrors } from "./ScanErrors";
 
 /** What the file manager is called here, for the menu item that opens a folder in it. */
-const OPEN_FOLDER_LABEL = /Mac/.test(navigator.userAgent)
-  ? "Open in Finder"
-  : /Windows/.test(navigator.userAgent)
-    ? "Open in File Explorer"
-    : "Open Folder";
+function openFolderLabel(m: Messages): string {
+  if (/Mac/.test(navigator.userAgent)) return m.folders.menu.openInFinder;
+  if (/Windows/.test(navigator.userAgent)) return m.folders.menu.openInExplorer;
+  return m.folders.menu.openFolder;
+}
 
 /**
  * One shared folder: an icon, its name over its path, its status on the right, and an actions
@@ -28,6 +29,7 @@ export function FolderRow({ folder }: { folder: FolderView }) {
   const busy = useStore(selectBusy);
   const running = useStore((state) => state.status?.phase === "running");
   const run = useStore((state) => state.run);
+  const m = useMessages();
   const rename = useFolderRename(folder);
   const [menuOpen, setMenuOpen] = useState(false);
   const offline = isOffline(folder);
@@ -36,15 +38,18 @@ export function FolderRow({ folder }: { folder: FolderView }) {
     if (busy || !running) return;
     const menu = await Menu.new({
       items: [
-        { text: "Rename", action: rename.start },
-        { text: "Rescan", action: () => run(commands.rescan, folder.id) },
+        { text: m.folders.menu.rename, action: rename.start },
         {
-          text: OPEN_FOLDER_LABEL,
+          text: m.folders.menu.rescan,
+          action: () => run(commands.rescan, folder.id),
+        },
+        {
+          text: openFolderLabel(m),
           action: () => run(commands.openFolder, folder.id),
         },
         { item: "Separator" },
         {
-          text: "Stop Sharing…",
+          text: m.folders.menu.stopSharing,
           action: () => run(commands.removeFolder, folder.id),
         },
       ],
@@ -89,8 +94,8 @@ export function FolderRow({ folder }: { folder: FolderView }) {
         <FolderStatus folder={folder} />
         <button
           className="icon more"
-          title="Folder actions"
-          aria-label="Folder actions"
+          title={m.folders.actionsLabel}
+          aria-label={m.folders.actionsLabel}
           aria-haspopup="menu"
           aria-expanded={menuOpen || undefined}
           disabled={!ready}
@@ -100,7 +105,10 @@ export function FolderRow({ folder }: { folder: FolderView }) {
         </button>
       </div>
       {folder.activity && !offline && (
-        <Progress label={folder.activity} progress={folder.progress} />
+        <Progress
+          label={describeActivity(folder.activity, m)}
+          progress={folder.progress}
+        />
       )}
       <ScanErrors errors={folder.scanErrors} />
     </li>

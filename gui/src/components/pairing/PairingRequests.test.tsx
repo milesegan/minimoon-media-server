@@ -19,9 +19,7 @@ describe("pairing-request events", () => {
     await act(() => emit("pairing-request", pairingRequest()));
     expect(screen.getAllByRole("group")).toHaveLength(1);
     expect(
-      within(card()!).getByText(
-        "Enter this code in MiniMoon on the iPadOS device.",
-      ),
+      within(card()!).getByText("Enter this code in MiniMoon on iPadOS."),
     ).toBeInTheDocument();
     expect(
       within(card()!).getByRole("img", { name: "Pairing code 482 913" }),

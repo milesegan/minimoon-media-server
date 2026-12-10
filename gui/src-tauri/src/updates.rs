@@ -5,8 +5,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::{oneshot, Mutex};
 
+use crate::i18n;
+
 const CHECK_FOR_UPDATES: &str = "check-for-updates";
-const TITLE: &str = "MiniMoon Media Server Update";
 
 #[derive(Default)]
 struct UpdateCheck(Mutex<()>);
@@ -27,7 +28,7 @@ pub(super) fn configure(builder: Builder<Wry>) -> Builder<Wry> {
                 help.prepend(&MenuItem::with_id(
                     app,
                     CHECK_FOR_UPDATES,
-                    "Check for Updates…",
+                    i18n::current().check_for_updates(),
                     true,
                     None::<&str>,
                 )?)?;
@@ -61,15 +62,12 @@ pub(super) fn check(app: &AppHandle, manual: bool) {
         }
         .await;
 
+        let locale = i18n::current();
         let update = match result {
             Ok(Some(update)) => update,
             Ok(None) => {
                 if manual {
-                    show_status(
-                        &window,
-                        "MiniMoon Media Server is up to date.",
-                        MessageDialogKind::Info,
-                    );
+                    show_status(&window, locale.up_to_date(), MessageDialogKind::Info);
                 }
                 return;
             }
@@ -78,7 +76,7 @@ pub(super) fn check(app: &AppHandle, manual: bool) {
                 if manual {
                     show_status(
                         &window,
-                        format!("Couldn't check for updates.\n\n{error}"),
+                        locale.check_updates_failed(&error),
                         MessageDialogKind::Error,
                     );
                 }
@@ -89,17 +87,16 @@ pub(super) fn check(app: &AppHandle, manual: bool) {
         let (answer, confirmed) = oneshot::channel();
         window
             .dialog()
-            .message(format!(
-                "Version {} is available. The app will download it in the background, then restart the server and interrupt any active streams.",
-                update.version
-            ))
+            .message(locale.update_available_message(&update.version))
             .parent(&window)
-            .title(TITLE)
+            .title(locale.update_title())
             .buttons(MessageDialogButtons::OkCancelCustom(
-                "Install and Restart".into(),
-                "Later".into(),
+                locale.install_and_restart().into(),
+                locale.later().into(),
             ))
-            .show(move |install| { let _ = answer.send(install); });
+            .show(move |install| {
+                let _ = answer.send(install);
+            });
 
         if confirmed.await != Ok(true) {
             return;
@@ -108,7 +105,7 @@ pub(super) fn check(app: &AppHandle, manual: bool) {
             tracing::warn!(%error, "couldn't install update");
             show_status(
                 &window,
-                format!("Couldn't install the update.\n\n{error}"),
+                locale.install_update_failed(&error),
                 MessageDialogKind::Error,
             );
             return;
@@ -122,7 +119,7 @@ fn show_status(window: &WebviewWindow, message: impl Into<String>, kind: Message
         .dialog()
         .message(message)
         .parent(window)
-        .title(TITLE)
+        .title(i18n::current().update_title())
         .kind(kind)
         .show(|_| {});
 }

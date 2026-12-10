@@ -3,8 +3,11 @@
 // writes. CI fails if they differ.
 
 export type { DeviceView } from "./bindings/DeviceView";
+export type { FolderActivity } from "./bindings/FolderActivity";
+export type { FolderIssue } from "./bindings/FolderIssue";
 export type { FolderView } from "./bindings/FolderView";
 export type { PairingRequest } from "./bindings/PairingRequest";
 export type { ServerView } from "./bindings/ServerView";
 export type { Status } from "./bindings/Status";
 export type { StatusPhase } from "./bindings/StatusPhase";
+export type { UnavailableReason } from "./bindings/UnavailableReason";

@@ -1,4 +1,5 @@
 import { useEffect, useRef, type KeyboardEvent } from "react";
+import { useMessages } from "../../i18n";
 import type { FolderRename } from "./useFolderRename";
 
 /**
@@ -11,13 +12,14 @@ export function FolderName({
   rename: FolderRename;
   ready: boolean;
 }) {
+  const m = useMessages();
   const { name, draft, start } = rename;
   if (draft === null) {
     return (
       <div className="row-title">
         <span
           className="name"
-          title={ready ? "Double-click to rename" : undefined}
+          title={ready ? m.folders.renameTitle : undefined}
           onDoubleClick={start}
         >
           {name}
@@ -40,6 +42,7 @@ function RenameField({
   rename: FolderRename;
   draft: string;
 }) {
+  const m = useMessages();
   const { setDraft, finish } = rename;
   const input = useRef<HTMLInputElement>(null);
 
@@ -59,7 +62,7 @@ function RenameField({
       className="rename"
       type="text"
       spellCheck={false}
-      aria-label="Folder name"
+      aria-label={m.folders.folderNameLabel}
       value={draft}
       onChange={(event) => setDraft(event.currentTarget.value)}
       onKeyDown={onKeyDown}
