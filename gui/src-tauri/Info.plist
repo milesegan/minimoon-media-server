@@ -12,7 +12,5 @@
         <string>fr</string>
         <string>ja</string>
     </array>
-    <key>LSMultipleInstancesProhibited</key>
-    <true/>
 </dict>
 </plist>
