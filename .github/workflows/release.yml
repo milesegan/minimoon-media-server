@@ -10,6 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  MAC_DMG_ASSET: MiniMoon-Media-Server.dmg
   MAC_UPDATE_ASSET: MiniMoon-Media-Server.app.tar.gz
   WIN_INSTALLER_ASSET: MiniMoon-Media-Server-setup.exe
 
@@ -133,9 +134,9 @@ jobs:
           xcrun stapler staple "$dmg"
           xcrun stapler validate "$dmg"
 
-          # Stage with URL-safe asset names that GitHub Releases will preserve.
+          # Stage with URL-safe, version-independent asset names for stable /releases/latest/download/ links.
           mkdir -p release-assets/mac
-          cp "$dmg" release-assets/mac/
+          cp "$dmg" "release-assets/mac/$MAC_DMG_ASSET"
           cp "$archive" "release-assets/mac/$MAC_UPDATE_ASSET"
           cp "$signature" "release-assets/mac/$MAC_UPDATE_ASSET.sig"
 
@@ -254,18 +255,17 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
 
-          dmgs=(assets/mac/*.dmg)
+          dmg="assets/mac/$MAC_DMG_ASSET"
           mac_archive="assets/mac/$MAC_UPDATE_ASSET"
           mac_sig_file="$mac_archive.sig"
           win_installer="assets/windows/$WIN_INSTALLER_ASSET"
           win_sig_file="$win_installer.sig"
 
-          if [[ ${#dmgs[@]} != 1 || ! -s "$mac_archive" || ! -s "$mac_sig_file" || ! -s "$win_installer" || ! -s "$win_sig_file" ]]; then
+          if [[ ! -s "$dmg" || ! -s "$mac_archive" || ! -s "$mac_sig_file" || ! -s "$win_installer" || ! -s "$win_sig_file" ]]; then
             echo "::error::Missing expected release assets"
             ls -la assets/mac assets/windows
             exit 1
           fi
-          dmg="${dmgs[0]}"
 
           tag="$GITHUB_REF_NAME"
           if draft=$(gh release view "$tag" -R "$GH_REPO" --json isDraft --jq '.isDraft'); then
