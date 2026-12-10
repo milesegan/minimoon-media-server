@@ -332,7 +332,7 @@ impl Locale {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn update_title(self) -> &'static str {
         match self {
             Self::En => "MiniMoon Media Server Update",
@@ -354,7 +354,7 @@ impl Locale {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn up_to_date(self) -> &'static str {
         match self {
             Self::En => "MiniMoon Media Server is up to date.",
@@ -365,7 +365,7 @@ impl Locale {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn check_updates_failed(self, error: &dyn std::fmt::Display) -> String {
         match self {
             Self::En => format!("Couldn't check for updates.\n\n{error}"),
@@ -376,7 +376,7 @@ impl Locale {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn update_available_message(self, version: &str) -> String {
         match self {
             Self::En => format!(
@@ -397,7 +397,7 @@ impl Locale {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn install_and_restart(self) -> &'static str {
         match self {
             Self::En => "Install and Restart",
@@ -408,7 +408,7 @@ impl Locale {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn later(self) -> &'static str {
         match self {
             Self::En => "Later",
@@ -419,7 +419,7 @@ impl Locale {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn install_update_failed(self, error: &dyn std::fmt::Display) -> String {
         match self {
             Self::En => format!("Couldn't install the update.\n\n{error}"),

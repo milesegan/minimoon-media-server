@@ -4,7 +4,8 @@ import { FAILED, selectReady, useStore } from "../store";
 
 /**
  * Maintenance that's rarely needed, as quiet links: rescanning and reindexing while the server
- * runs, and opening the data folder at any time.
+ * runs, opening the data folder at any time, and checking for updates on Windows (where there
+ * is no macOS Help menu).
  */
 export function Footer() {
   const status = useStore((state) => state.status);
@@ -12,6 +13,7 @@ export function Footer() {
   const run = useStore((state) => state.run);
   const showToast = useStore((state) => state.showToast);
   const m = useMessages();
+  const isWindows = /Windows/.test(navigator.userAgent);
 
   async function reindex() {
     if ((await run(commands.reindexEverything)) !== FAILED)
@@ -23,6 +25,14 @@ export function Footer() {
   async function showDataFolder() {
     try {
       await commands.showDataFolder();
+    } catch (error) {
+      showToast(String(error), { error: true });
+    }
+  }
+
+  async function checkForUpdates() {
+    try {
+      await commands.checkForUpdates();
     } catch (error) {
       showToast(String(error), { error: true });
     }
@@ -53,14 +63,28 @@ export function Footer() {
           </button>
         </div>
       )}
-      {status?.dataDir && (
-        <button
-          className="text-button data-folder"
-          title={m.footer.showDataFolderTitle(status.dataDir)}
-          onClick={showDataFolder}
-        >
-          {m.footer.showDataFolder}
-        </button>
+      {(status?.dataDir || isWindows) && (
+        <div className="footer-right">
+          {isWindows && (
+            <button className="text-button" onClick={checkForUpdates}>
+              {m.footer.checkForUpdates}
+            </button>
+          )}
+          {isWindows && status?.dataDir && (
+            <span className="separator" aria-hidden="true">
+              ·
+            </span>
+          )}
+          {status?.dataDir && (
+            <button
+              className="text-button"
+              title={m.footer.showDataFolderTitle(status.dataDir)}
+              onClick={showDataFolder}
+            >
+              {m.footer.showDataFolder}
+            </button>
+          )}
+        </div>
       )}
     </footer>
   );

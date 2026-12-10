@@ -1,5 +1,5 @@
 import { screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import type { Status } from "./backend/types";
 import { useStore } from "./store";
 import { device, folder, running } from "./test/backend";
@@ -175,6 +175,20 @@ describe("footer", () => {
         error: true,
       }),
     );
+  });
+  test("shows Check for updates in the footer on Windows only", async () => {
+    const { unmount } = await renderApp(running());
+    expect(
+      screen.queryByRole("button", { name: "Check for updates" }),
+    ).toBeNull();
+    unmount();
+
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    );
+    const { backend, user } = await renderApp(running());
+    await user.click(screen.getByRole("button", { name: "Check for updates" }));
+    expect(backend.calls).toEqual([{ command: "check_for_updates", args: {} }]);
   });
 });
 

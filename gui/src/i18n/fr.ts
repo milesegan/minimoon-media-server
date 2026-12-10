@@ -122,5 +122,6 @@ export const fr: Messages = {
     reindexingToast: "Réindexation en arrière-plan…",
     showDataFolder: "Afficher le dossier de données",
     showDataFolderTitle: (dataDir) => `Réglages et index\u00a0: ${dataDir}`,
+    checkForUpdates: "Rechercher des mises à jour",
   },
 };

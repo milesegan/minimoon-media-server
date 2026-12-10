@@ -118,5 +118,6 @@ export const ja: Messages = {
     reindexingToast: "バックグラウンドで再インデックス中…",
     showDataFolder: "データフォルダを表示",
     showDataFolderTitle: (dataDir) => `設定とインデックス：${dataDir}`,
+    checkForUpdates: "アップデートを確認",
   },
 };

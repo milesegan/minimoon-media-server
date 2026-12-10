@@ -123,5 +123,6 @@ export const es: Messages = {
     reindexingToast: "Reindexando en segundo plano…",
     showDataFolder: "Mostrar carpeta de datos",
     showDataFolderTitle: (dataDir) => `Ajustes e índice: ${dataDir}`,
+    checkForUpdates: "Buscar actualizaciones",
   },
 };

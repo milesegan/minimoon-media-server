@@ -106,6 +106,7 @@ export interface Messages {
     reindexingToast: string;
     showDataFolder: string;
     showDataFolderTitle: (dataDir: string) => string;
+    checkForUpdates: string;
   };
 }
 
@@ -229,5 +230,6 @@ export const en: Messages = {
     reindexingToast: "Reindexing in the background…",
     showDataFolder: "Show data folder",
     showDataFolderTitle: (dataDir) => `Settings and index: ${dataDir}`,
+    checkForUpdates: "Check for updates",
   },
 };

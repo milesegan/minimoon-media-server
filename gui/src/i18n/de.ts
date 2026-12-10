@@ -123,5 +123,6 @@ export const de: Messages = {
     reindexingToast: "Neuindizierung im Hintergrund …",
     showDataFolder: "Datenordner anzeigen",
     showDataFolderTitle: (dataDir) => `Einstellungen und Index: ${dataDir}`,
+    checkForUpdates: "Nach Updates suchen",
   },
 };

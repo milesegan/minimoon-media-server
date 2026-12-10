@@ -55,13 +55,12 @@ drive or another folder, add it as a shared folder of its own.
 
 ## Desktop app
 
-On macOS, download the DMG from [GitHub Releases](https://github.com/milesegan/minimoon-media-server/releases),
-open it, and drag **MiniMoon Media Server** to Applications. The installer supports both Apple
-silicon and Intel Macs.
+Download the installer for your platform from [GitHub Releases](https://github.com/milesegan/minimoon-media-server/releases):
 
-The macOS app checks GitHub Releases for updates at launch. You can also choose **Help →
-Check for Updates…**. The app asks before downloading and restarting the server. If you have
-v1.0.0, install the first release with updater support from the DMG.
+- **macOS:** Open the DMG and drag **MiniMoon Media Server** to Applications (supports both Apple silicon and Intel Macs).
+- **Windows:** Run `MiniMoon-Media-Server-setup.exe` (64-bit).
+
+The desktop app checks GitHub Releases for updates at launch. You can also check manually from **Help → Check for Updates…** on macOS or **Check for updates** in the footer on Windows. The app asks before downloading and restarting the server. If you have v1.0.0 on macOS, install a newer release from the DMG.
 
 `gui/` is a small Tauri app that runs the server in-process and controls it: pause and resume,
 shared folders (add, rename, remove, rescan, open in the file manager), reindexing, the display name, open or pairing

@@ -6,7 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod updates;
 
 use anyhow::{bail, Context, Result};
@@ -178,10 +178,11 @@ fn folder_view(folder: SharedFolderStatus) -> FolderView {
         }
         IndexActivity::Idle => (None, None),
     };
+    let display = display_path(&folder.path);
     FolderView {
         id: folder.id.to_string(),
         name: folder.name,
-        path: folder.path.display().to_string(),
+        path: display.display().to_string(),
         shared: folder.available,
         issue,
         activity,
@@ -191,13 +192,7 @@ fn folder_view(folder: SharedFolderStatus) -> FolderView {
         scan_errors: folder
             .scan_errors
             .iter()
-            .map(|error| {
-                format!(
-                    "{}: {}",
-                    folder.path.join(&error.path).display(),
-                    error.message
-                )
-            })
+            .map(|error| format!("{}: {}", display.join(&error.path).display(), error.message))
             .collect(),
     }
 }
@@ -214,7 +209,7 @@ fn device_view(device: PairedDevice) -> DeviceView {
 
 #[tauri::command]
 async fn status(app: State<'_, App>) -> Result<Status, String> {
-    let data_dir = app.data_dir.display().to_string();
+    let data_dir = display_path(&app.data_dir).display().to_string();
     // One read of the phase, so startup finishing mid-call can't mix two states.
     let server = match &*app.phase.lock().unwrap_or_else(|e| e.into_inner()) {
         Phase::Running(server) => server.clone(),
@@ -384,8 +379,34 @@ async fn rescan(app: State<'_, App>, id: Option<String>) -> Result<(), String> {
     .await
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) that `canonicalize` adds,
+/// which look unfamiliar in the UI and confuse `explorer.exe`.
+fn display_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        strip_verbatim_prefix(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(local) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(local)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Shows `path` in the platform's file manager.
 fn reveal(path: &Path) -> Result<()> {
+    let path = display_path(path);
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(windows) {
@@ -395,7 +416,7 @@ fn reveal(path: &Path) -> Result<()> {
     };
     let locale = i18n::current();
     let status = std::process::Command::new(opener)
-        .arg(path)
+        .arg(&path)
         .status()
         .with_context(|| locale.cant_run_opener(opener))?;
     // Explorer exits with 1 even when it opened the folder.
@@ -465,6 +486,14 @@ async fn revoke_device(
         Ok(true)
     })
     .await
+}
+
+#[tauri::command]
+fn check_for_updates(app: AppHandle) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    updates::check(&app, true);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = app;
 }
 
 // MARK: Startup
@@ -548,7 +577,7 @@ fn main() -> Result<()> {
     }
 
     let builder = tauri::Builder::default();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let builder = updates::configure(builder);
 
     let app = builder
@@ -577,10 +606,11 @@ fn main() -> Result<()> {
             show_data_folder,
             reindex_everything,
             revoke_device,
+            check_for_updates,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             if !tauri::is_dev() {
                 updates::check(&handle, false);
             }
@@ -610,4 +640,25 @@ fn main() -> Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\me\Music")),
+            PathBuf::from(r"C:\Users\me\Music")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\nas\media\Music")),
+            PathBuf::from(r"\\nas\media\Music")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Users\me\Music")),
+            PathBuf::from(r"C:\Users\me\Music")
+        );
+    }
 }

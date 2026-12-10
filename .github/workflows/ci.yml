@@ -21,7 +21,7 @@ jobs:
           test -z "$(git status --porcelain -- gui/src/backend/bindings)"
 
   # The desktop app's frontend. Its Rust types are checked above; the Tauri crate itself needs
-  # WebKitGTK to build, so it isn't built here.
+  # WebKitGTK to build on Linux, so the Tauri shell is checked on Windows below.
   gui:
     runs-on: ubuntu-latest
     defaults:
@@ -42,3 +42,24 @@ jobs:
       - run: pnpm format:check
       - run: pnpm test
       - run: pnpm build
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: gui/package.json
+          cache: true
+          cache_dependency_path: gui/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      # Tauri's `generate_context!()` checks that `frontendDist` exists when compiling `gui/src-tauri`.
+      - run: pnpm install --frozen-lockfile
+        working-directory: gui
+      - run: pnpm build
+        working-directory: gui
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-targets --all-features

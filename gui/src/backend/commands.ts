@@ -54,7 +54,10 @@ export function onPairingRequest(
   );
 }
 
-// MARK: Data folder
+// MARK: Data folder & updates
 
 /** Opens the data directory, with the settings and index, in the file manager. */
 export const showDataFolder = () => invoke<void>("show_data_folder");
+
+/** Checks for desktop app updates and shows the result in a native dialog. */
+export const checkForUpdates = () => invoke<void>("check_for_updates");

@@ -1,4 +1,5 @@
 use std::time::Duration;
+#[cfg(target_os = "macos")]
 use tauri::menu::{Menu, MenuItem, HELP_SUBMENU_ID};
 use tauri::{AppHandle, Builder, Manager, WebviewWindow, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -7,6 +8,7 @@ use tokio::sync::{oneshot, Mutex};
 
 use crate::i18n;
 
+#[cfg(target_os = "macos")]
 const CHECK_FOR_UPDATES: &str = "check-for-updates";
 
 #[derive(Default)]
@@ -16,9 +18,12 @@ pub(super) fn configure(builder: Builder<Wry>) -> Builder<Wry> {
     if tauri::is_dev() {
         return builder;
     }
-    builder
+    let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(UpdateCheck::default())
+        .manage(UpdateCheck::default());
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
         .menu(|app| {
             let menu = Menu::default(app)?;
             if let Some(help) = menu
@@ -39,7 +44,9 @@ pub(super) fn configure(builder: Builder<Wry>) -> Builder<Wry> {
             if event.id() == CHECK_FOR_UPDATES {
                 check(app, true);
             }
-        })
+        });
+
+    builder
 }
 
 pub(super) fn check(app: &AppHandle, manual: bool) {
@@ -47,7 +54,9 @@ pub(super) fn check(app: &AppHandle, manual: bool) {
         return;
     };
     tauri::async_runtime::spawn(async move {
-        let state = window.state::<UpdateCheck>();
+        let Some(state) = window.try_state::<UpdateCheck>() else {
+            return;
+        };
         let Ok(_guard) = state.0.try_lock() else {
             return;
         };
