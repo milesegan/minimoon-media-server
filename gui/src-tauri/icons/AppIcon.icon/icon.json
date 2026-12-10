@@ -1,0 +1,16 @@
+{
+  "fill": { "solid": "extended-srgb:0.125,0.149,0.282,1" },
+  "groups": [
+    {
+      "layers": [
+        {
+          "name": "AppIcon",
+          "image-name": "AppIcon.png",
+          "glass": false
+        }
+      ],
+      "translucency": { "enabled": false, "value": 0.5 }
+    }
+  ],
+  "supported-platforms": { "squares": "shared" }
+}
