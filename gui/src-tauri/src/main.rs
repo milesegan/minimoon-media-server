@@ -86,19 +86,38 @@ fn confirm(window: &WebviewWindow, title: &str, message: String, ok: &str) -> bo
         .blocking_show()
 }
 
+// On macOS the native inner size can include the title bar. WebKit's viewport
+// excludes it, so preserve the difference when sizing the page.
+fn fitted_height(inner: u32, viewport: u32, page: u32, scale: f64) -> u32 {
+    let viewport = (f64::from(viewport) * scale).round() as u32;
+    let page = (f64::from(page) * scale).ceil() as u32;
+    page.saturating_add(inner.saturating_sub(viewport))
+}
+
 /// Adjust the height without changing the width or leaving the monitor's work area.
 #[tauri::command]
-fn fit_window_height(window: WebviewWindow, height: u32) -> tauri::Result<()> {
-    if window.is_fullscreen()? || window.is_maximized()? {
+fn fit_window_height(
+    window: WebviewWindow,
+    height: u32,
+    viewport_height: u32,
+) -> tauri::Result<()> {
+    if viewport_height == 0 || window.is_fullscreen()? || window.is_maximized()? {
         return Ok(());
     }
 
     let inner = window.inner_size()?;
     let chrome = window.outer_size()?.height.saturating_sub(inner.height);
-    let mut height = (f64::from(height) * window.scale_factor()?).ceil() as u32;
+    let scale = window.scale_factor()?;
+    let mut height = fitted_height(inner.height, viewport_height, height, scale);
     let monitor = window.current_monitor()?;
     if let Some(monitor) = &monitor {
-        height = height.min(monitor.work_area().size.height.saturating_sub(chrome));
+        // macOS considers a fixed-width window zoomed at full work-area height,
+        // which would prevent the next fit from shrinking it.
+        let mut limit = monitor.work_area().size.height.saturating_sub(chrome);
+        if cfg!(target_os = "macos") {
+            limit = limit.saturating_sub((16.0 * scale).ceil() as u32);
+        }
+        height = height.min(limit);
     }
     if height == 0 || height == inner.height {
         return Ok(());
@@ -645,6 +664,14 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fits_page_while_preserving_native_insets() {
+        assert_eq!(fitted_height(1270, 603, 635, 2.0), 1334);
+        assert_eq!(fitted_height(1334, 635, 635, 2.0), 1334);
+        assert_eq!(fitted_height(1334, 635, 200, 2.0), 464);
+        assert_eq!(fitted_height(800, 640, 635, 1.25), 794);
+    }
 
     #[test]
     fn strips_windows_verbatim_prefixes() {

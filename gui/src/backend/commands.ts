@@ -13,7 +13,10 @@ export const fetchStatus = () => invoke<Status>("status");
 
 /** Fits the native window to the measured page height in CSS pixels. */
 export const fitWindowHeight = (height: number) =>
-  invoke<void>("fit_window_height", { height });
+  invoke<void>("fit_window_height", {
+    height,
+    viewportHeight: window.innerHeight,
+  });
 
 // MARK: Sharing
 
