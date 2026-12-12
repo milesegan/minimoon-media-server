@@ -2263,7 +2263,7 @@ checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
 name = "minimoon-media-server"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "minimoon-media-server-gui"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "minimoon-media-server-gui-types"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "serde",
  "ts-rs",
