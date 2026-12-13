@@ -55,6 +55,7 @@ export const es: Messages = {
     renameTitle: "Doble clic para renombrar",
     folderNameLabel: "Nombre de la carpeta",
     actionsLabel: "Acciones de la carpeta",
+    removableDrive: "Unidad extraíble",
     menu: {
       rename: "Renombrar",
       rescan: "Volver a escanear",

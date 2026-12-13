@@ -53,6 +53,7 @@ export const ja: Messages = {
     renameTitle: "ダブルクリックで名前を変更",
     folderNameLabel: "フォルダ名",
     actionsLabel: "フォルダの操作",
+    removableDrive: "リムーバブルドライブ",
     menu: {
       rename: "名前を変更",
       rescan: "再スキャン",

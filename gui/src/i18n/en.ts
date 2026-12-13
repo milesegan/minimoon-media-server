@@ -48,6 +48,7 @@ export interface Messages {
     renameTitle: string;
     folderNameLabel: string;
     actionsLabel: string;
+    removableDrive: string;
     menu: {
       rename: string;
       rescan: string;
@@ -164,6 +165,7 @@ export const en: Messages = {
     renameTitle: "Double-click to rename",
     folderNameLabel: "Folder name",
     actionsLabel: "Folder actions",
+    removableDrive: "Removable drive",
     menu: {
       rename: "Rename",
       rescan: "Rescan",

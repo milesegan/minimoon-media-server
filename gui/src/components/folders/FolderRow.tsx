@@ -6,7 +6,7 @@ import type { FolderView } from "../../backend/types";
 import { useMessages, type Messages } from "../../i18n";
 import { describeActivity, isOffline } from "../../lib/folder-status";
 import { selectBusy, selectReady, useStore } from "../../store";
-import { FolderIcon, MoreIcon } from "../icons";
+import { FolderIcon, MoreIcon, RemovableDriveIcon } from "../icons";
 import { FolderName } from "./FolderName";
 import { useFolderRename } from "./useFolderRename";
 import { FolderStatus } from "./FolderStatus";
@@ -81,8 +81,13 @@ export function FolderRow({ folder }: { folder: FolderView }) {
       onContextMenu={onContextMenu}
     >
       <div className="row">
-        <span className="chip">
-          <FolderIcon />
+        <span
+          className="chip"
+          title={folder.removable ? m.folders.removableDrive : undefined}
+          role={folder.removable ? "img" : undefined}
+          aria-label={folder.removable ? m.folders.removableDrive : undefined}
+        >
+          {folder.removable ? <RemovableDriveIcon /> : <FolderIcon />}
         </span>
         <div className="row-main">
           <FolderName rename={rename} ready={ready} />

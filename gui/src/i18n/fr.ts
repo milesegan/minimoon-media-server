@@ -54,6 +54,7 @@ export const fr: Messages = {
     renameTitle: "Double-cliquez pour renommer",
     folderNameLabel: "Nom du dossier",
     actionsLabel: "Actions du dossier",
+    removableDrive: "Disque amovible",
     menu: {
       rename: "Renommer",
       rescan: "Réanalyser",

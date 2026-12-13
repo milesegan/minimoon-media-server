@@ -188,6 +188,26 @@ describe("status and extras", () => {
     expect(screen.queryByRole("progressbar")).toBeNull();
   });
 
+  test("a folder on a removable drive shows a removable drive icon", async () => {
+    await renderApp(
+      running({
+        folders: [
+          folder({ id: "internal", name: "Music", removable: false }),
+          folder({
+            id: "external",
+            name: "Archive",
+            path: "/Volumes/Archive/Media",
+            removable: true,
+          }),
+        ],
+      }),
+    );
+    const icons = screen.getAllByRole("img", { name: "Removable drive" });
+    expect(icons).toHaveLength(1);
+    expect(icons[0]).toHaveAttribute("title", "Removable drive");
+    expect(icons[0].closest("li")).toHaveTextContent("Archive");
+  });
+
   test("scan errors are listed behind a disclosure", async () => {
     const { user } = await renderApp(
       running({

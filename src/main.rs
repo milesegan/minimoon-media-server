@@ -484,6 +484,7 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             name: name.into(),
             path: PathBuf::from("/m"),
+            removable: false,
             available: true,
             unavailable_reason: None,
             unavailable: None,

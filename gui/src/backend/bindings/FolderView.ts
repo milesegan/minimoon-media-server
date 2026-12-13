@@ -4,6 +4,10 @@ import type { FolderIssue } from "./FolderIssue";
 
 export type FolderView = { id: string, name: string, path: string, 
 /**
+ * Whether the folder lives on a removable or external drive.
+ */
+removable: boolean, 
+/**
  * Whether devices can see it now.
  */
 shared: boolean, 

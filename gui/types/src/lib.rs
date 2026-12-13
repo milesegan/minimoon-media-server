@@ -121,6 +121,8 @@ pub struct FolderView {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// Whether the folder lives on a removable or external drive.
+    pub removable: bool,
     /// Whether devices can see it now.
     pub shared: bool,
     /// Why it isn't shared, when `shared` is false.

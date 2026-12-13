@@ -55,6 +55,7 @@ export const de: Messages = {
     renameTitle: "Doppelklicken zum Umbenennen",
     folderNameLabel: "Ordnername",
     actionsLabel: "Ordneraktionen",
+    removableDrive: "Wechsellaufwerk",
     menu: {
       rename: "Umbenennen",
       rescan: "Erneut scannen",

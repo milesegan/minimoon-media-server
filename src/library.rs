@@ -20,7 +20,7 @@ use crate::published::{self, FolderView, ItemCache, Published};
 use crate::reader::{self, file_type, reader_version, Reader};
 use crate::scan::{self, ScanError, ScanResult};
 use crate::settings::{Settings, SharedFolderSettings};
-use crate::volume::{self, VolumeIdentity};
+use crate::volume::{self, VolumeIdentity, VolumeMonitor};
 use crate::watch::{Batch, WatchEvent, Watcher};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -125,6 +125,8 @@ pub struct SharedFolderStatus {
     pub id: Uuid,
     pub name: String,
     pub path: PathBuf,
+    /// On a removable or external drive.
+    pub removable: bool,
     /// Mounted and published at least once.
     pub available: bool,
     /// Why it's unavailable, when it is.
@@ -170,6 +172,7 @@ pub const NOT_INDEXED_YET: &str = "not scanned yet";
 
 enum Msg {
     Watch(Batch),
+    VolumesChanged,
     ScanDone {
         folder: Uuid,
         token: u64,
@@ -325,9 +328,9 @@ struct FolderState {
 }
 
 impl FolderState {
-    fn new(settings: &SharedFolderSettings, snapshot: Option<Snapshot>) -> Self {
+    fn new(snapshot: Option<Snapshot>) -> Self {
         Self {
-            canonical_root: settings.path.canonicalize().ok(),
+            canonical_root: None,
             snapshot,
             volume_ok: false,
             unavailable: None,
@@ -374,6 +377,7 @@ struct Core {
     write_log: Arc<WriteLog>,
     watcher: Option<Watcher>,
     watched_roots: Vec<PathBuf>,
+    volume_monitor: Option<VolumeMonitor>,
     /// The latest FSEvents event id seen, or the current id when watching started.
     event_id_candidate: Option<u64>,
     event_id_saved_at: Option<Instant>,
@@ -398,6 +402,9 @@ impl Core {
         let now = Instant::now();
         let mut next = now + Duration::from_secs(5);
         for state in self.folders.values() {
+            if state.idle() && state.last_volume_check.is_none() {
+                next = now;
+            }
             if let Some(due) = state.scan_due {
                 next = next.min(due);
             }
@@ -414,6 +421,7 @@ impl Core {
     fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Watch(batch) => self.handle_watch(batch),
+            Msg::VolumesChanged => self.handle_volumes_changed(),
             Msg::ScanDone {
                 folder,
                 token,
@@ -565,6 +573,12 @@ impl Core {
         }
     }
 
+    fn handle_volumes_changed(&mut self) {
+        for state in self.folders.values_mut() {
+            state.last_volume_check = None;
+        }
+    }
+
     fn maybe_save_event_id(&mut self, now: Instant) {
         let Some(candidate) = self.event_id_candidate else {
             return;
@@ -615,7 +629,7 @@ impl Core {
         due
     }
 
-    fn apply_volume_check(&mut self, id: Uuid, result: Result<(), volume::Unavailable>) {
+    fn apply_volume_check(&mut self, id: Uuid, result: Result<Option<bool>, volume::Unavailable>) {
         let Some(path) = self.settings.folder(id).map(|f| f.path.clone()) else {
             return;
         };
@@ -626,6 +640,7 @@ impl Core {
             // A scan started meanwhile and checks the volume itself.
             return;
         }
+        let removable_update = result.as_ref().ok().copied().flatten();
         let ok = result.is_ok();
         if ok != state.volume_ok {
             if ok {
@@ -638,11 +653,27 @@ impl Core {
                     path.display(),
                     result.as_ref().unwrap_err()
                 );
+                state.canonical_root = None;
             }
             state.volume_ok = ok;
             self.publish_due = true;
+        } else if !ok {
+            state.canonical_root = None;
         }
         state.unavailable = result.err();
+        if let Some(removable) = removable_update {
+            if let Some(folder) = self
+                .settings
+                .shared_folders
+                .iter_mut()
+                .find(|folder| folder.id == id)
+            {
+                if folder.volume.removable != removable {
+                    folder.volume.removable = removable;
+                    self.save_settings();
+                }
+            }
+        }
     }
 
     fn maybe_start_scan(&mut self, id: Uuid, now: Instant) {
@@ -709,6 +740,7 @@ impl Core {
                 state.pending_writes.extend(writes);
                 state.failures += 1;
                 state.scan_due = Some(Instant::now() + ERROR_RETRY);
+                state.canonical_root = None;
                 state.volume_ok = false;
                 state.unavailable = Some(unavailable);
                 state.last_volume_check = Some(Instant::now());
@@ -1164,6 +1196,7 @@ impl Core {
             id: folder.id,
             name: folder.name.clone(),
             path: folder.path.clone(),
+            removable: folder.volume.removable,
             available: state.is_some_and(|s| s.volume_ok && s.snapshot.is_some()),
             unavailable_reason: state
                 .and_then(|s| s.unavailable.as_ref().map(ToString::to_string))
@@ -1307,13 +1340,22 @@ impl Library {
         let folders = settings
             .shared_folders
             .iter()
-            .map(|folder| {
-                (
-                    folder.id,
-                    FolderState::new(folder, snapshots.remove(&folder.id)),
-                )
-            })
+            .map(|folder| (folder.id, FolderState::new(snapshots.remove(&folder.id))))
             .collect();
+        let volume_monitor = if options.watch {
+            let monitor_tx = tx.clone();
+            match VolumeMonitor::start(Box::new(move || {
+                let _ = monitor_tx.send(Msg::VolumesChanged);
+            })) {
+                Ok(monitor) => Some(monitor),
+                Err(error) => {
+                    tracing::warn!("can't monitor volumes: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut core = Core {
             options,
             settings,
@@ -1330,6 +1372,7 @@ impl Library {
             write_log: write_log.clone(),
             watcher: None,
             watched_roots: Vec::new(),
+            volume_monitor,
             event_id_candidate: None,
             event_id_saved_at: None,
         };
@@ -1463,7 +1506,7 @@ impl Library {
             volume: VolumeIdentity::of(&canonical)?,
         };
         let id = folder.id;
-        core.folders.insert(id, FolderState::new(&folder, None));
+        core.folders.insert(id, FolderState::new(None));
         core.settings.shared_folders.push(folder);
         core.save_settings();
         core.publish_due = true;
@@ -1606,10 +1649,13 @@ fn lock(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
 
 fn run_volume_checks(
     checks: Vec<(Uuid, PathBuf, VolumeIdentity)>,
-) -> Vec<(Uuid, Result<(), volume::Unavailable>)> {
+) -> Vec<(Uuid, Result<Option<bool>, volume::Unavailable>)> {
     checks
         .into_iter()
-        .map(|(id, path, identity)| (id, volume::check(&path, &identity)))
+        .map(|(id, path, identity)| {
+            let result = volume::check(&path, &identity).map(|()| volume::is_removable(&path));
+            (id, result)
+        })
         .collect()
 }
 
@@ -1645,6 +1691,7 @@ fn drive(core: Arc<Mutex<Core>>, rx: Receiver<Msg>) {
     }
     let mut core = lock(&core);
     core.watcher = None;
+    core.volume_monitor = None;
 }
 
 #[cfg(test)]
@@ -1696,5 +1743,95 @@ mod tests {
             "the empty index didn't change"
         );
         assert_eq!(published.read().unwrap().folders.len(), 1);
+    }
+
+    #[test]
+    fn volume_change_notification_triggers_an_immediate_check() {
+        let parent = tempfile::tempdir().unwrap();
+        let drive = parent.path().join("drive");
+        let gone = parent.path().join("drive-gone");
+        std::fs::create_dir(&drive).unwrap();
+        std::fs::write(drive.join("a.flac"), b"a").unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let mut options = LibraryOptions::new(data.path());
+        options.watch = false;
+        let library = Library::start(options).unwrap();
+        let id = library.add_shared_folder(&drive, None).unwrap();
+        assert!(library.wait_until_idle(Duration::from_secs(5)));
+        assert!(library.shared_folders()[0].available);
+        assert_eq!(library.shared_folders()[0].files, 1);
+
+        // Simulate a volume disappearing and the OS notifying us immediately.
+        std::fs::rename(&drive, &gone).unwrap();
+        library.tx.send(Msg::VolumesChanged).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while library.shared_folders()[0].available {
+            assert!(
+                Instant::now() < deadline,
+                "folder should go offline immediately on VolumesChanged"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(library
+            .lock()
+            .folders
+            .get(&id)
+            .unwrap()
+            .canonical_root
+            .is_none());
+
+        // Simulate the volume coming back with a new file.
+        std::fs::rename(&gone, &drive).unwrap();
+        std::fs::write(drive.join("b.flac"), b"b").unwrap();
+        library.tx.send(Msg::VolumesChanged).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !library.shared_folders()[0].available || library.shared_folders()[0].files != 2 {
+            assert!(
+                Instant::now() < deadline,
+                "folder should come back and rescan immediately on VolumesChanged"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(library
+            .lock()
+            .folders
+            .get(&id)
+            .unwrap()
+            .canonical_root
+            .is_some());
+    }
+
+    #[test]
+    fn removable_flag_is_preserved_while_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut options = LibraryOptions::new(data.path());
+        options.watch = false;
+        let library = Library::start(options).unwrap();
+        let id = library.add_shared_folder(dir.path(), None).unwrap();
+        assert!(library.wait_until_idle(Duration::from_secs(5)));
+
+        // Applying a mounted check that reports removable = true saves it.
+        {
+            let mut core = library.lock();
+            core.apply_volume_check(id, Ok(Some(true)));
+        }
+        assert!(library.shared_folders()[0].removable);
+        assert!(
+            Settings::load_or_create(data.path())
+                .unwrap()
+                .shared_folders[0]
+                .volume
+                .removable
+        );
+
+        // Going offline keeps the removable flag intact.
+        {
+            let mut core = library.lock();
+            core.apply_volume_check(id, Err(volume::Unavailable::Missing));
+        }
+        assert!(!library.shared_folders()[0].available);
+        assert!(library.shared_folders()[0].removable);
     }
 }

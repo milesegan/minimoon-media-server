@@ -202,6 +202,7 @@ fn folder_view(folder: SharedFolderStatus) -> FolderView {
         id: folder.id.to_string(),
         name: folder.name,
         path: display.display().to_string(),
+        removable: folder.removable,
         shared: folder.available,
         issue,
         activity,
