@@ -109,6 +109,14 @@ export interface Messages {
     showDataFolderTitle: (dataDir: string) => string;
     checkForUpdates: string;
   };
+
+  updates: {
+    checking: string;
+    downloading: (version: string) => string;
+    downloadProgress: (downloaded: string, total: string) => string;
+    installing: (version: string) => string;
+    installingDetail: string;
+  };
 }
 
 export const en: Messages = {
@@ -233,5 +241,13 @@ export const en: Messages = {
     showDataFolder: "Show data folder",
     showDataFolderTitle: (dataDir) => `Settings and index: ${dataDir}`,
     checkForUpdates: "Check for updates",
+  },
+
+  updates: {
+    checking: "Checking for updates…",
+    downloading: (version) => `Downloading ${version}…`,
+    downloadProgress: (downloaded, total) => `${downloaded} of ${total}`,
+    installing: (version) => `Installing ${version}…`,
+    installingDetail: "The server will restart when ready.",
   },
 };

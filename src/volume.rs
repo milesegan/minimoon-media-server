@@ -636,9 +636,7 @@ mod tests {
         // before CFRunLoopRun() begins. In a restricted sandbox DiskArbitration may be unavailable,
         // which returns an error gracefully.
         for _ in 0..10 {
-            if let Ok(monitor) = VolumeMonitor::start(Box::new(|| {})) {
-                drop(monitor);
-            }
+            let _ = VolumeMonitor::start(Box::new(|| {}));
         }
     }
 }

@@ -9,6 +9,7 @@ import { FAILED, selectReady, useStore } from "../store";
  */
 export function Footer() {
   const status = useStore((state) => state.status);
+  const update = useStore((state) => state.update);
   const ready = useStore(selectReady);
   const run = useStore((state) => state.run);
   const showToast = useStore((state) => state.showToast);
@@ -66,7 +67,11 @@ export function Footer() {
       {(status?.dataDir || isWindows) && (
         <div className="footer-right">
           {isWindows && (
-            <button className="text-button" onClick={checkForUpdates}>
+            <button
+              className="text-button"
+              disabled={update !== null}
+              onClick={checkForUpdates}
+            >
               {m.footer.checkForUpdates}
             </button>
           )}

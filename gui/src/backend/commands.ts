@@ -6,7 +6,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { PairingRequest, Status } from "./types";
+import type { PairingRequest, Status, UpdateProgress } from "./types";
 
 /** Everything the window shows. Polled once a second. */
 export const fetchStatus = () => invoke<Status>("status");
@@ -64,3 +64,12 @@ export const showDataFolder = () => invoke<void>("show_data_folder");
 
 /** Checks for desktop app updates and shows the result in a native dialog. */
 export const checkForUpdates = () => invoke<void>("check_for_updates");
+
+/** Calls `handler` when an update check, download, or install changes state. */
+export function onUpdateProgress(
+  handler: (progress: UpdateProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<UpdateProgress>("update-progress", (event) =>
+    handler(event.payload),
+  );
+}

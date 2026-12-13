@@ -126,4 +126,12 @@ export const es: Messages = {
     showDataFolderTitle: (dataDir) => `Ajustes e índice: ${dataDir}`,
     checkForUpdates: "Buscar actualizaciones",
   },
+
+  updates: {
+    checking: "Buscando actualizaciones…",
+    downloading: (version) => `Descargando ${version}…`,
+    downloadProgress: (downloaded, total) => `${downloaded} de ${total}`,
+    installing: (version) => `Instalando ${version}…`,
+    installingDetail: "El servidor se reiniciará cuando esté listo.",
+  },
 };

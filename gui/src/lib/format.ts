@@ -5,6 +5,7 @@ import { getIntlLocale, getMessages } from "../i18n";
 interface Formatters {
   tag: string;
   numbers: Intl.NumberFormat;
+  bytes: Intl.NumberFormat;
   dates: Intl.DateTimeFormat;
   relative: Intl.RelativeTimeFormat;
 }
@@ -17,6 +18,7 @@ function formatters(): Formatters {
   cached = {
     tag,
     numbers: new Intl.NumberFormat(tag),
+    bytes: new Intl.NumberFormat(tag, { maximumFractionDigits: 1 }),
     dates: new Intl.DateTimeFormat(tag, { dateStyle: "medium" }),
     relative: new Intl.RelativeTimeFormat(tag, { numeric: "auto" }),
   };
@@ -55,4 +57,20 @@ export function pairedText(pairedAt: number): string {
 /** "1:34", for a countdown. */
 export function formatTimeLeft(seconds: number): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/** "4.5 MB", "820 KB", etc. using decimal units, localized. */
+export function formatBytes(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB"];
+  let value = Math.max(0, bytes);
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  const formatted =
+    unit === 0
+      ? formatters().numbers.format(Math.round(value))
+      : formatters().bytes.format(value);
+  return `${formatted} ${units[unit]}`;
 }

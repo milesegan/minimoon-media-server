@@ -126,4 +126,12 @@ export const de: Messages = {
     showDataFolderTitle: (dataDir) => `Einstellungen und Index: ${dataDir}`,
     checkForUpdates: "Nach Updates suchen",
   },
+
+  updates: {
+    checking: "Suche nach Updates …",
+    downloading: (version) => `Version ${version} wird geladen …`,
+    downloadProgress: (downloaded, total) => `${downloaded} von ${total}`,
+    installing: (version) => `Version ${version} wird installiert …`,
+    installingDetail: "Der Server wird anschließend neu gestartet.",
+  },
 };

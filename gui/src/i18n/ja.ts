@@ -121,4 +121,12 @@ export const ja: Messages = {
     showDataFolderTitle: (dataDir) => `設定とインデックス：${dataDir}`,
     checkForUpdates: "アップデートを確認",
   },
+
+  updates: {
+    checking: "アップデートを確認中…",
+    downloading: (version) => `${version} をダウンロード中…`,
+    downloadProgress: (downloaded, total) => `${downloaded} / ${total}`,
+    installing: (version) => `${version} をインストール中…`,
+    installingDetail: "準備ができ次第、サーバを再起動します。",
+  },
 };

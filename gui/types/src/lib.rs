@@ -179,3 +179,32 @@ pub struct PairingEvent {
     #[cfg_attr(test, ts(type = "number"))]
     pub expires_in_secs: u64,
 }
+
+/// The `update-progress` event: progress of a desktop app update check, download, or install.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(
+        export,
+        export_to = "../../src/backend/bindings/",
+        rename = "UpdateProgress"
+    )
+)]
+pub enum UpdateProgressEvent {
+    /// No update activity is shown.
+    Idle,
+    /// Checking for an available update (manual checks only).
+    Checking,
+    /// Downloading an update archive or installer.
+    Downloading {
+        version: String,
+        #[cfg_attr(test, ts(type = "number"))]
+        downloaded: u64,
+        #[cfg_attr(test, ts(type = "number | null"))]
+        total: Option<u64>,
+    },
+    /// Download finished; installing before restarting.
+    Installing { version: String },
+}

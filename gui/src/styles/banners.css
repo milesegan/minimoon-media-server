@@ -44,3 +44,30 @@
 .banner.paused > span {
   color: var(--text);
 }
+
+.banner.update {
+  border-color: color-mix(in srgb, var(--accent-fill) 35%, var(--border));
+}
+
+.banner.update .update-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.banner.update .update-percent {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.banner.update .progress {
+  margin: 8px 0 0;
+}
+
+.banner.update .update-detail {
+  margin-top: 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}

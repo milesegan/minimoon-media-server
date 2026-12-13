@@ -125,4 +125,12 @@ export const fr: Messages = {
     showDataFolderTitle: (dataDir) => `Réglages et index\u00a0: ${dataDir}`,
     checkForUpdates: "Rechercher des mises à jour",
   },
+
+  updates: {
+    checking: "Recherche de mises à jour…",
+    downloading: (version) => `Téléchargement de ${version}…`,
+    downloadProgress: (downloaded, total) => `${downloaded} sur ${total}`,
+    installing: (version) => `Installation de ${version}…`,
+    installingDetail: "Le serveur redémarrera une fois terminé.",
+  },
 };

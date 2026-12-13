@@ -5,6 +5,7 @@ import { useMessages } from "./i18n";
 import { selectServer, useStore } from "./store";
 import { HeaderBand } from "./components/band/HeaderBand";
 import { Banners } from "./components/Banners";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { PairingRequests } from "./components/pairing/PairingRequests";
 import { FoldersSection } from "./components/folders/FoldersSection";
 import { DevicesSection } from "./components/devices/DevicesSection";
@@ -34,6 +35,7 @@ export default function App() {
         <div className="top">
           <HeaderBand />
           <Banners />
+          <UpdateBanner />
           <PairingRequests />
         </div>
         {server && (

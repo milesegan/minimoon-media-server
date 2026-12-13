@@ -6,7 +6,12 @@
 
 import { create } from "zustand";
 import * as commands from "./backend/commands";
-import type { DeviceView, PairingRequest, Status } from "./backend/types";
+import type {
+  DeviceView,
+  PairingRequest,
+  Status,
+  UpdateProgress,
+} from "./backend/types";
 
 /** What `run` returns when the command failed; the error has already been shown. */
 export const FAILED = Symbol("failed");
@@ -32,6 +37,8 @@ interface State {
   pending: number;
   toast: Toast | null;
   pairings: Pairing[];
+  /** Active desktop app update check, download, or install; null when idle. */
+  update: Exclude<UpdateProgress, { kind: "idle" }> | null;
 
   /** Fetches the status. Called once a second, and after every command. */
   refresh: () => Promise<void>;
@@ -49,6 +56,8 @@ interface State {
   addPairing: (request: PairingRequest) => void;
   /** Takes a pairing request down: dismissed, expired or paired. */
   removePairing: (pairingId: string) => void;
+  /** Updates the active desktop app update progress banner. */
+  setUpdate: (progress: UpdateProgress) => void;
 }
 
 /** How long a toast stays up, in milliseconds. */
@@ -67,6 +76,7 @@ export const useStore = create<State>()((set, get) => ({
   pending: 0,
   toast: null,
   pairings: [],
+  update: null,
 
   refresh: async () => {
     // The fetch already in flight starts over if a command finishes meanwhile.
@@ -142,6 +152,9 @@ export const useStore = create<State>()((set, get) => ({
         (pairing) => pairing.request.pairingId !== pairingId,
       ),
     })),
+
+  setUpdate: (progress) =>
+    set({ update: progress.kind === "idle" ? null : progress }),
 }));
 
 function isAnswered(pairing: Pairing, devices: readonly DeviceView[]): boolean {

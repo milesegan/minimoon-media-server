@@ -11,3 +11,4 @@ export type { ServerView } from "./bindings/ServerView";
 export type { Status } from "./bindings/Status";
 export type { StatusPhase } from "./bindings/StatusPhase";
 export type { UnavailableReason } from "./bindings/UnavailableReason";
+export type { UpdateProgress } from "./bindings/UpdateProgress";

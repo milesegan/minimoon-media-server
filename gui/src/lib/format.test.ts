@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { setLocale } from "../i18n";
 import {
+  formatBytes,
   formatDate,
   formatFiles,
   formatNumber,
@@ -86,4 +87,14 @@ test("formatTimeLeft is minutes and two-digit seconds", () => {
   expect(formatTimeLeft(9)).toBe("0:09");
   expect(formatTimeLeft(94)).toBe("1:34");
   expect(formatTimeLeft(600)).toBe("10:00");
+});
+
+test("formatBytes uses decimal units in the active locale", () => {
+  expect(formatBytes(0)).toBe("0 B");
+  expect(formatBytes(512)).toBe("512 B");
+  expect(formatBytes(4_500_000)).toBe("4.5 MB");
+  expect(formatBytes(18_000_000)).toBe("18 MB");
+
+  setLocale("de");
+  expect(formatBytes(4_500_000)).toBe("4,5 MB");
 });
