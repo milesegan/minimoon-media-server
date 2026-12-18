@@ -332,7 +332,6 @@ impl Locale {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn update_title(self) -> &'static str {
         match self {
             Self::En => "MiniMoon Media Server Update",
@@ -354,7 +353,6 @@ impl Locale {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn up_to_date(self) -> &'static str {
         match self {
             Self::En => "MiniMoon Media Server is up to date.",
@@ -365,7 +363,6 @@ impl Locale {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn check_updates_failed(self, error: &dyn std::fmt::Display) -> String {
         match self {
             Self::En => format!("Couldn't check for updates.\n\n{error}"),
@@ -408,7 +405,6 @@ impl Locale {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn later(self) -> &'static str {
         match self {
             Self::En => "Later",

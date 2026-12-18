@@ -55,6 +55,43 @@ drive or another folder, add it as a shared folder of its own.
 
 ## Desktop app
 
+The native desktop UI in `gui/rune/` uses [Rune](https://github.com/anomalyco/rune), a
+GPU-rendered Rust framework. It embeds the media server and controls sharing, folders, indexing,
+pairing, devices, and sleep prevention. It uses the same data directory, settings, and port as
+the CLI and the existing desktop app, so only run one instance at a time.
+
+Build and run the Rune app from the repository root. Node and pnpm are unnecessary.
+
+```sh
+cargo run -p minimoon-media-server-rune
+cargo run -p minimoon-media-server-rune -- --data-dir <dir> --port 8787
+```
+
+For a smaller distributable executable, use the size-optimized release profile.
+
+```sh
+cargo build -p minimoon-media-server-rune --profile size-release
+```
+
+The executable is written to `target/size-release/`.
+
+The UI follows the OS appearance and preferred language (English, German, Spanish, French, and
+Japanese). It provides a native folder picker, pairing notifications, inline renames, and
+confirmation dialogs. Server work and polling run off the UI thread.
+
+The optional `tooling` feature enables Rune's headless snapshots and scripted UI inspection.
+Fixtures render without starting the server or touching live settings.
+
+```sh
+cargo run -p minimoon-media-server-rune --features tooling -- --scene running --snap /tmp/minimoon.png --size 760x720
+cargo test -p minimoon-media-server-rune
+```
+
+The native UI checks GitHub Releases and offers to open available updates. The current signed installers and
+automatic updater still use the Tauri release build documented below.
+
+### Existing signed desktop releases
+
 Download the installer for your platform from [GitHub Releases](https://github.com/milesegan/minimoon-media-server/releases):
 
 - **macOS:** Open the DMG and drag **MiniMoon Media Server** to Applications (supports both Apple silicon and Intel Macs).
@@ -96,9 +133,9 @@ directly, and the components rendered into jsdom against a fake backend made wit
 live in their own small crate, `gui/types/`: after changing them, run `cargo test` and commit what
 it writes. CI runs all of this, and fails if the committed bindings are out of date.
 
-The Tauri crate is a workspace member but not a default member, so `cargo build` and `cargo test`
-at the root don't build it (on Linux it needs the WebKitGTK development packages). They do build
-`gui/types/`, which needs nothing more than serde.
+The Rune and Tauri frontends are opt-in workspace members. Root `cargo build` and `cargo test`
+build the server and shared desktop types and adapters in `gui/types/`. Tauri needs the WebKitGTK
+development packages on Linux.
 
 ## HTTP API
 

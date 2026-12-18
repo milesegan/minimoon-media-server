@@ -43,6 +43,17 @@ jobs:
       - run: pnpm test
       - run: pnpm build
 
+  rune:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo clippy -p minimoon-media-server-rune --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p minimoon-media-server-rune --locked
+
   windows:
     runs-on: windows-latest
     steps:

@@ -1,14 +1,17 @@
-//! What the desktop app's Rust side sends its window: the `status` command's result and the
-//! `pairing-request` event, as serde structs.
+//! Shared desktop status, pairing events, localization, and server adapters.
+//! Both the Rune and Tauri frontends use these Rust types.
 //!
 //! They're a crate of their own so their TypeScript can be generated without building Tauri:
 //! `cargo test` writes it, with ts-rs, into `gui/src/backend/bindings`, for the window's code
 //! to import. CI checks that what's committed is current.
 
+pub mod desktop;
+pub mod i18n;
+
 use serde::Serialize;
 
 /// Where the server is in starting up.
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     test,
@@ -22,7 +25,7 @@ pub enum StatusPhase {
 }
 
 /// Everything the window shows, fetched with the `status` command once a second.
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(
     test,
@@ -39,7 +42,7 @@ pub struct Status {
     pub server: Option<ServerView>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(
     test,
@@ -66,7 +69,7 @@ pub struct ServerView {
 }
 
 /// What indexing is doing for a shared folder right now.
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(
     test,
@@ -82,7 +85,7 @@ pub enum FolderActivity {
 }
 
 /// Why a shared folder's directory or volume can't be accessed.
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[cfg_attr(
     test,
@@ -97,7 +100,7 @@ pub enum UnavailableReason {
 }
 
 /// Why a shared folder isn't currently shared.
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[cfg_attr(
     test,
@@ -110,7 +113,7 @@ pub enum FolderIssue {
     Offline { reason: Option<UnavailableReason> },
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(
     test,
@@ -138,7 +141,7 @@ pub struct FolderView {
     pub scan_errors: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(
     test,

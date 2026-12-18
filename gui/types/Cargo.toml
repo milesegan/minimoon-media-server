@@ -7,7 +7,13 @@ license = "MIT"
 publish = false
 
 [dependencies]
+anyhow = "1.0.104"
+minimoon-media-server = { path = "../.." }
+tokio = { version = "1.53.1", features = ["rt"] }
 serde = { version = "1.0.229", features = ["derive"] }
 
 [dev-dependencies]
 ts-rs = "12.0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
