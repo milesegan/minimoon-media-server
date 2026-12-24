@@ -1,0 +1,141 @@
+namespace audio_metadata
+
+/// A whole-number star rating (1 to 5 stars).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StarRating {
+    One
+    Two
+    Three
+    Four
+    Five
+}
+
+pub fn StarRating.as_u8(r: StarRating) -> u8 {
+    match r {
+        .One => 1
+        .Two => 2
+        .Three => 3
+        .Four => 4
+        .Five => 5
+    }
+}
+
+pub fn StarRating.from_u8(v: u8) -> Option<StarRating> {
+    match v {
+        1 => .Some(.One)
+        2 => .Some(.Two)
+        3 => .Some(.Three)
+        4 => .Some(.Four)
+        5 => .Some(.Five)
+        _ => .None
+    }
+}
+
+/// Built-in rating provider kinds matching audio-metadata.
+@derive(Copy, Eq, Hash, Show)
+pub enum RatingProviderKind {
+    Default
+    MusicBee
+    WindowsMediaPlayer
+    Picard
+}
+
+pub const POPULARIMETER_MUSICBEE_EMAIL: str = "MusicBee"
+pub const POPULARIMETER_WMP_EMAIL: str = "Windows Media Player 9 Series"
+pub const POPULARIMETER_PICARD_EMAIL: str = "no@email"
+
+pub fn provider_for_email(email: Option<str>) -> RatingProviderKind {
+    let .Some(e) = email else { return .Default }
+    if e == POPULARIMETER_MUSICBEE_EMAIL { return .MusicBee }
+    if e == POPULARIMETER_WMP_EMAIL { return .WindowsMediaPlayer }
+    if e == POPULARIMETER_PICARD_EMAIL { return .Picard }
+    .Default
+}
+
+pub fn convert_raw_rating(provider: RatingProviderKind, tag_type: TagType, raw: u8) -> StarRating {
+    match provider {
+        .Picard => {
+            if tag_type is .Id3v2 {
+                if raw <= 51 { return .One }
+                if raw <= 102 { return .Two }
+                if raw <= 153 { return .Three }
+                if raw <= 204 { return .Four }
+                return .Five
+            }
+            if raw <= 5 { return .One }
+            if raw <= 10 { return .Two }
+            if raw <= 15 { return .Three }
+            if raw <= 20 { return .Four }
+            .Five
+        }
+        .WindowsMediaPlayer => {
+            if raw <= 1 { return .One }
+            if raw <= 64 { return .Two }
+            if raw <= 128 { return .Three }
+            if raw <= 196 { return .Four }
+            .Five
+        }
+        .Default | .MusicBee => {
+            if tag_type is .Id3v2 {
+                if raw <= 1 { return .One }
+                if raw <= 64 { return .Two }
+                if raw <= 128 { return .Three }
+                if raw <= 196 { return .Four }
+                return .Five
+            }
+            if raw <= 20 { return .One }
+            if raw <= 40 { return .Two }
+            if raw <= 60 { return .Three }
+            if raw <= 80 { return .Four }
+            .Five
+        }
+    }
+}
+
+/// A generic user star rating and play counter.
+@derive(Eq, Hash, Show)
+pub struct Popularimeter {
+    pub email: Option<str> = .None
+    pub provider: RatingProviderKind = .Default
+    pub rating: StarRating = .One
+    pub play_counter: u64 = 0
+}
+
+pub fn Popularimeter.from_raw(
+    email: Option<str>,
+    tag_type: TagType,
+    raw_rating: u8,
+    play_counter: u64
+) -> Popularimeter {
+    let provider = provider_for_email(email)
+    let rating = convert_raw_rating(provider, tag_type, raw_rating)
+    Popularimeter { email: email.clone(), provider, rating, play_counter }
+}
+
+/// Format in standard generic string representation: `<email>|<stars>|<play_counter>` or `<stars>|<play_counter>`
+pub fn Popularimeter.to_str(p: Popularimeter) -> str {
+    let stars = p.rating.as_u8()
+    let plays = p.play_counter
+    match p.email {
+        .Some(e) => "$e|$stars|$plays"
+        .None => "|$stars|$plays"
+    }
+}
+
+/// Parse standard generic popularimeter string (`email|stars|plays`).
+pub fn Popularimeter.from_str(s: str) -> Option<Popularimeter> {
+    let parts = s.split("|")
+    if parts.len() != 3 {
+        return .None
+    }
+    let email_str = parts[0].clone()
+    let email: Option<str> = if email_str.is_empty() { .None } else { .Some(email_str) }
+    let stars_num = audio_metadata.internal.parse_u32_opt(parts[1])?
+    if stars_num > 255 {
+        return .None
+    }
+    let rating = StarRating.from_u8(stars_num.to_u8())?
+    let play_counter = audio_metadata.internal.parse_u64_opt(parts[2])?
+    let provider = provider_for_email(email)
+    .Some(Popularimeter { email, provider, rating, play_counter })
+}

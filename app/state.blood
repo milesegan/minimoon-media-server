@@ -1,0 +1,248 @@
+namespace minimoon.app
+
+// Application state, snapshots, messages, and pure state transitions for the desktop UI.
+
+@derive(Eq, Show)
+pub enum Phase {
+    Starting
+    Running
+    Failed(str)
+}
+
+@derive(Eq, Show)
+pub struct ActivePairing {
+    pub pairing_id: str
+    pub code: str
+    pub client_name: str
+    pub app: str
+    pub platform: str
+    pub expires_at_ns: u64
+    pub lifetime_ns: u64
+}
+
+@derive(Eq, Show)
+pub enum ConfirmKind {
+    StopSharing { id: str, name: str }
+    RevokeDevice { client_id: str, name: str }
+    ReindexAll
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToastKind {
+    Info
+    Error
+}
+
+@derive(Eq, Show)
+pub struct Toast {
+    pub message: str
+    pub kind: ToastKind
+    pub until_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct AppSnapshot {
+    pub display_name: str = "MiniMoon Media Server"
+    pub default_name: str = ""
+    pub custom_name: Option<str> = .None
+    pub paused: bool = false
+    pub address: Option<str> = .None
+    pub bind_error: Option<str> = .None
+    pub auth: minimoon.AuthMode = .None
+    pub keep_awake: bool = false
+    pub active_downloads: u64 = 0
+    pub total_files: u64 = 0
+    pub shared_folder_count: u64 = 0
+    pub folders: Vec<minimoon.SharedFolderStatus> = []
+    pub devices: Vec<minimoon.PairedDevice> = []
+    pub data_dir: str = ""
+}
+
+pub struct AppState {
+    pub phase: Phase = .Starting
+    pub snapshot: AppSnapshot = AppSnapshot {}
+    pub pairings: Vec<ActivePairing> = []
+    pub pair_seq: u64 = 0
+    pub now_ns: u64 = 0
+    pub now_unix_secs: u64 = 0
+    pub name_draft: str = ""
+    pub name_dirty: bool = false
+    pub renaming_id: Option<str> = .None
+    pub rename_draft: str = ""
+    pub expanded_actions_id: Option<str> = .None
+    pub expanded_errors: Set<str> = Set.new()
+    pub confirm: Option<ConfirmKind> = .None
+    pub toast: Option<Toast> = .None
+    pub known_device_ids: Set<str> = Set.new()
+    pub started_ticking: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Tick
+    CopyAddress
+    TogglePause
+    AddFolder
+    ToggleFolderActions(str)
+    BeginRename(str)
+    EditRename(str)
+    CommitRename
+    CancelRename
+    RescanFolder(str)
+    OpenFolder(str)
+    AskRemoveFolder { id: str, name: str }
+    ToggleErrors(str)
+    ToggleAuth
+    AskRevokeDevice { client_id: str, name: str }
+    EditServerName(str)
+    SaveServerName
+    ToggleKeepAwake
+    RescanAll
+    AskReindexAll
+    ShowDataFolder
+    DismissPairing(str)
+    ConfirmYes
+    ConfirmNo
+    DismissToast
+}
+
+pub fn AppState.show_toast(mut s: AppState, message: str, kind: ToastKind) {
+    let dur: u64 = if kind == .Error { 6_000_000_000 } else { 3_500_000_000 }
+    s.toast = .Some(Toast {
+        message: message.clone()
+        kind
+        until_ns: s.now_ns + dur
+    })
+}
+
+pub fn AppState.apply_snapshot(mut s: AppState, move snap: AppSnapshot, now_ns: u64, now_unix_secs: u64) {
+    s.now_ns = now_ns
+    s.now_unix_secs = now_unix_secs
+
+    // Detect newly paired devices so matching pairing cards auto-dismiss
+    let newly_paired = false
+    let new_ids: Set<str> = Set.new()
+    for d in snap.devices {
+        if !d.revoked {
+            new_ids.insert(d.client_id.clone())
+            if !s.known_device_ids.contains(d.client_id) {
+                newly_paired = true
+            }
+        }
+    }
+    if newly_paired && !s.known_device_ids.is_empty() {
+        let kept: Vec<ActivePairing> = []
+        for p in s.pairings {
+            let matched = false
+            for d in snap.devices {
+                if !d.revoked && d.client_name == p.client_name && d.app == p.app {
+                    matched = true
+                }
+            }
+            if !matched {
+                kept.push(p.clone())
+            }
+        }
+        s.pairings = move kept
+    }
+    s.known_device_ids = move new_ids
+
+    if !s.name_dirty {
+        s.name_draft = (snap.custom_name ?? "").clone()
+    }
+
+    if snap.bind_error is .Some(err) {
+        s.phase = .Failed(err.clone())
+    } else if snap.address.is_some() || snap.paused {
+        s.phase = .Running
+    }
+
+    s.snapshot = move snap
+    s.prune_expired(now_ns)
+}
+
+pub fn AppState.add_pairing_requests(mut s: AppState, reqs: [minimoon.PairingRequest], now_ns: u64) {
+    for r in reqs {
+        let already = false
+        for p in s.pairings {
+            if p.pairing_id == r.pairing_id {
+                already = true
+            }
+        }
+        if !already {
+            let life_ns = r.expires_in_secs * 1_000_000_000u64
+            s.pairings.push(ActivePairing {
+                pairing_id: r.pairing_id.clone()
+                code: r.code.clone()
+                client_name: r.client_name.clone()
+                app: r.app.clone()
+                platform: r.platform.clone()
+                expires_at_ns: now_ns + life_ns
+                lifetime_ns: if life_ns > 0 { life_ns } else { 1 }
+            })
+        }
+    }
+}
+
+pub fn AppState.prune_expired(mut s: AppState, now_ns: u64) {
+    if !s.pairings.is_empty() {
+        let kept: Vec<ActivePairing> = []
+        for p in s.pairings {
+            if p.expires_at_ns > now_ns {
+                kept.push(p.clone())
+            }
+        }
+        s.pairings = move kept
+    }
+    if s.toast is .Some(t) {
+        if now_ns >= t.until_ns {
+            s.toast = .None
+        }
+    }
+}
+
+pub fn AppState.dismiss_pairing(mut s: AppState, pairing_id: str) {
+    let kept: Vec<ActivePairing> = []
+    for p in s.pairings {
+        if p.pairing_id != pairing_id {
+            kept.push(p.clone())
+        }
+    }
+    s.pairings = move kept
+}
+
+pub fn snapshot_from_server(handle: minimoon.ServerHandle) -> AppSnapshot needs { minimoon.PlatformSys } {
+    let lib = handle.library()
+    let settings = lib.settings()
+    let folders = lib.shared_folders()
+    let total_files: u64 = 0
+    let shared_folder_count: u64 = 0
+    for f in folders {
+        if f.available {
+            shared_folder_count += 1
+            total_files += f.files
+        }
+    }
+    let devices: Vec<minimoon.PairedDevice> = []
+    for d in handle.paired_devices() {
+        if !d.revoked {
+            devices.push(d.clone())
+        }
+    }
+    AppSnapshot {
+        display_name: settings.display_name()
+        default_name: minimoon.default_server_name()
+        custom_name: settings.name.clone()
+        paused: handle.is_paused()
+        address: handle.display_address()
+        bind_error: handle.bind_error()
+        auth: settings.auth
+        keep_awake: settings.keep_awake
+        active_downloads: handle.active_downloads()
+        total_files
+        shared_folder_count
+        folders
+        devices
+        data_dir: lib.data_dir()
+    }
+}

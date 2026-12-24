@@ -1,0 +1,477 @@
+namespace audio_metadata.ogg
+
+/// An Ogg page header.
+@derive(Eq, Show)
+pub struct PageHeader {
+    pub start: u64
+    pub header_type_flag: u8
+    pub abgp: u64
+    pub stream_serial: u32
+    pub sequence_number: u32
+    pub checksum: u32
+    pub segments: Vec<u8>
+}
+
+pub fn PageHeader.content_size(h: PageHeader) -> u64 {
+    let sum: u64 = 0
+    for i in 0..h.segments.len() {
+        sum += h.segments[i].to_u64()
+    }
+    sum
+}
+
+/// Read one Ogg page header starting at `c.pos`. Leaves `c.pos` at the page content start.
+pub fn read_page_header(mut c: audio_metadata.internal.Cursor, data: [u8]) -> PageHeader fails { audio_metadata.Error } {
+    if c.remaining() < 27 {
+        fail audio_metadata.Error.ogg_page("Not enough data for Ogg page header")
+    }
+    let start = c.pos
+    let sig = c.read_slice(data, 4)?
+    if !std.bytes.eq(sig, b"OggS") {
+        fail audio_metadata.Error.ogg_page("Missing OggS magic")
+    }
+    let version = c.read_u8(data)?
+    if version != 0 {
+        fail audio_metadata.Error.ogg_page("Invalid Ogg page version")
+    }
+    let header_type_flag = c.read_u8(data)?
+    let abgp = c.read_u64_le(data)?
+    let stream_serial = c.read_u32_le(data)?
+    let sequence_number = c.read_u32_le(data)?
+    let checksum = c.read_u32_le(data)?
+    let seg_count = c.read_u8(data)?.to_u64()
+    let segments = c.read_vec(data, seg_count)?
+    PageHeader { start, header_type_flag, abgp, stream_serial, sequence_number, checksum, segments }
+}
+
+/// Read the first `count` complete packets from an Ogg bitstream (`count >= 1`).
+/// Returns `(first_page_header, packets, cursor_after_last_read_packet)`.
+pub fn read_packets(
+    data: [u8],
+    count: std.NonZeroU64,
+    max_alloc: u64
+) -> (PageHeader, Vec<Vec<u8>>, u64) fails { audio_metadata.Error } ensures { res => res.1.len() >= count } {
+    let c = audio_metadata.internal.Cursor.new(data)
+    let first_hdr = read_page_header(mut c, data)?
+    let packets: Vec<Vec<u8>> = []
+    let cur_packet = std.bytes.Bytes.new()
+
+    // Process first page and subsequent pages until `count` packets are collected
+    let cur_hdr = first_hdr.clone()
+    let has_page = true
+
+    while has_page && packets.len() < count {
+        let segs = cur_hdr.segments.view_of()
+        for i in 0..segs.len() {
+            let seg_len = segs[i].to_u64()
+            if seg_len > c.remaining() {
+                fail audio_metadata.Error.ogg_page("Truncated Ogg page segment")
+            }
+            audio_metadata.internal.check_alloc(cur_packet.len() + seg_len, max_alloc)?
+            let chunk = c.read_slice(data, seg_len)?
+            cur_packet.push_bytes(chunk)
+            if seg_len < 255 {
+                let pkt = std.bytes.Bytes.into_vec(move cur_packet)
+                cur_packet = std.bytes.Bytes.new()
+                packets.push(move pkt)
+                if packets.len() >= count {
+                    break
+                }
+            }
+        }
+        if packets.len() >= count {
+            break
+        }
+        has_page = false
+        while true {
+            match try read_page_header(mut c, data) {
+                .Ok(next_h) => {
+                    if next_h.stream_serial == first_hdr.stream_serial {
+                        cur_hdr = next_h
+                        has_page = true
+                        break
+                    }
+                    let skip_sz = next_h.content_size()
+                    if skip_sz > c.remaining() {
+                        fail audio_metadata.Error.ogg_page("Truncated interleaved Ogg page")
+                    }
+                    c.skip(skip_sz)?
+                }
+                .Err(_) => break
+            }
+        }
+    }
+
+    if packets.len() < count {
+        fail audio_metadata.Error.ogg_page("Not enough Ogg packets in stream")
+    }
+    (first_hdr, packets, c.pos)
+}
+
+/// Scan backwards from the end of `data` to locate the last valid Ogg page header.
+pub fn find_last_page(data: [u8], stream_serial: u32) -> Option<PageHeader> {
+    if data.len() < 27 {
+        return .None
+    }
+    // Search backwards from the end of `data` to locate the last valid Ogg page header for this serial
+    let pos = data.len() - 4
+    while true {
+        if data[pos] == 'O' && data[pos + 1] == 'g' && data[pos + 2] == 'g' && data[pos + 3] == 'S' {
+            let c = audio_metadata.internal.Cursor.at(data, pos)
+            let hdr_res = try read_page_header(mut c, data)
+            if hdr_res is .Ok(hdr) {
+                if hdr.stream_serial == stream_serial && hdr.abgp != std.u64.MAX {
+                    return .Some(hdr)
+                }
+            }
+        }
+        if pos == 0 {
+            break
+        }
+        pos -= 1
+    }
+    .None
+}
+
+// =========================================================================
+// Ogg Vorbis
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct VorbisProperties {
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub sample_rate: u32 = 0
+    pub channels: u8 = 0
+    pub version: u32 = 0
+    pub bitrate_maximum: i32 = 0
+    pub bitrate_nominal: i32 = 0
+    pub bitrate_minimum: i32 = 0
+}
+
+pub fn VorbisProperties.to_file_properties(p: VorbisProperties) -> audio_metadata.FileProperties {
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: .None,
+        channels: .Some(p.channels),
+        channel_mask: .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct VorbisFile {
+    pub vorbis_comments_tag: Option<VorbisComments> = .None
+    pub properties: VorbisProperties = VorbisProperties {}
+}
+
+pub fn VorbisFile.to_tagged_file(f: VorbisFile) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.vorbis_comments_tag is .Some(vc) {
+        tags.push(vc.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Vorbis, f.properties.to_file_properties(), move tags)
+}
+
+/// Read an Ogg Vorbis file from raw bytes.
+pub fn read_vorbis(data: [u8], options: audio_metadata.ParseOptions) -> VorbisFile fails { audio_metadata.Error } {
+    let res = read_packets(data, 2, options.max_allocation_size)?
+    let first_hdr = res.0
+    let packets = res.1
+
+    let id_pkt = packets[0].view_of()
+    if id_pkt.len() < 28 || id_pkt[0] != 1 || !std.bytes.eq(id_pkt[1..7], b"vorbis") {
+        fail audio_metadata.Error.file_decoding(.Vorbis, "Invalid Vorbis identification header")
+    }
+
+    let tag: Option<VorbisComments> = .None
+    if options.read_tags {
+        let meta_pkt = packets[1].view_of()
+        if meta_pkt.len() < 7 || meta_pkt[0] != 3 || !std.bytes.eq(meta_pkt[1..7], b"vorbis") {
+            fail audio_metadata.Error.file_decoding(.Vorbis, "Invalid Vorbis comment header")
+        }
+        let vc = read_vorbis_comments(meta_pkt[7..], options)?
+        tag = .Some(vc)
+    }
+
+    let props = VorbisProperties {}
+    if options.read_properties {
+        let version = std.bytes.load_u32_le(id_pkt, 7)
+        let channels = id_pkt[11]
+        let sample_rate = std.bytes.load_u32_le(id_pkt, 12)
+        let bitrate_maximum = std.bytes.load_i32_le(id_pkt, 16)
+        let bitrate_nominal = std.bytes.load_i32_le(id_pkt, 20)
+        let bitrate_minimum = std.bytes.load_i32_le(id_pkt, 24)
+
+        let length_ms: u64 = 0
+        let duration = std.time.Duration { ns: 0 }
+        if find_last_page(data, first_hdr.stream_serial) is .Some(last_page) {
+            let sr_u64 = sample_rate.to_u64()
+            if sr_u64 > 0 && last_page.abgp > first_hdr.abgp {
+                let total_samples = last_page.abgp - first_hdr.abgp
+                length_ms = audio_metadata.internal.mul_div_round_u64(total_samples, 1000, sr_u64)
+                duration = audio_metadata.internal.duration_from_millis_clamped(length_ms)
+            }
+        }
+        let overall_bitrate: u32 = if std.NonZeroU64.check(length_ms) is .Some(nz_ms) {
+            audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(data.len(), 8, nz_ms))
+        } else {
+            0
+        }
+        let audio_bitrate: u32 = if bitrate_nominal > 0 {
+            audio_metadata.internal.clamp_u64_to_u32(bitrate_nominal.to_u64() / 1000)
+        } else {
+            0
+        }
+
+        props = VorbisProperties {
+            duration,
+            overall_bitrate,
+            audio_bitrate,
+            sample_rate,
+            channels,
+            version,
+            bitrate_maximum,
+            bitrate_nominal,
+            bitrate_minimum
+        }
+    }
+
+    VorbisFile { vorbis_comments_tag: tag, properties: props }
+}
+
+// =========================================================================
+// Ogg Opus
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct OpusProperties {
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub channels: u8 = 0
+    pub channel_mask: Option<audio_metadata.ChannelMask> = .None
+    pub version: u8 = 0
+    pub input_sample_rate: u32 = 0
+}
+
+pub fn OpusProperties.to_file_properties(p: OpusProperties) -> audio_metadata.FileProperties {
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.input_sample_rate),
+        bit_depth: .None,
+        channels: .Some(p.channels),
+        channel_mask: p.channel_mask
+    }
+}
+
+@derive(Eq, Show)
+pub struct OpusFile {
+    pub vorbis_comments_tag: Option<VorbisComments> = .None
+    pub properties: OpusProperties = OpusProperties {}
+}
+
+pub fn OpusFile.to_tagged_file(f: OpusFile) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.vorbis_comments_tag is .Some(vc) {
+        tags.push(vc.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Opus, f.properties.to_file_properties(), move tags)
+}
+
+/// Read an Ogg Opus file from raw bytes.
+pub fn read_opus(data: [u8], options: audio_metadata.ParseOptions) -> OpusFile fails { audio_metadata.Error } {
+    let res = read_packets(data, 2, options.max_allocation_size)?
+    let first_hdr = res.0
+    let packets = res.1
+
+    let id_pkt = packets[0].view_of()
+    if id_pkt.len() < 19 || !std.bytes.eq(id_pkt[0..8], b"OpusHead") {
+        fail audio_metadata.Error.file_decoding(.Opus, "Invalid OpusHead identification packet")
+    }
+
+    let tag: Option<VorbisComments> = .None
+    if options.read_tags {
+        let meta_pkt = packets[1].view_of()
+        if meta_pkt.len() < 8 || !std.bytes.eq(meta_pkt[0..8], b"OpusTags") {
+            fail audio_metadata.Error.file_decoding(.Opus, "Invalid OpusTags metadata packet")
+        }
+        let vc = read_vorbis_comments(meta_pkt[8..], options)?
+        tag = .Some(vc)
+    }
+
+    let props = OpusProperties {}
+    if options.read_properties {
+        let version = id_pkt[8]
+        let channels = id_pkt[9]
+        let pre_skip = std.bytes.load_u16_le(id_pkt, 10).to_u64()
+        let input_sample_rate = std.bytes.load_u32_le(id_pkt, 12)
+        let mapping_family = id_pkt[18]
+        if channels == 0 || (mapping_family == 0 && channels > 2) || (mapping_family == 1 && channels > 8) {
+            fail audio_metadata.Error.file_decoding(.Opus, "Invalid channel count for mapping family")
+        }
+        let channel_mask: Option<audio_metadata.ChannelMask> = if mapping_family == 0 || mapping_family == 1 {
+            if audio_metadata.OpusChannels.check(channels) is .Some(ch) {
+                .Some(audio_metadata.ChannelMask.from_opus_channels(ch))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+
+        let duration = std.time.Duration { ns: 0 }
+        let overall_bitrate: u32 = 0
+        let audio_bitrate: u32 = 0
+        if find_last_page(data, first_hdr.stream_serial) is .Some(last_page) {
+            let diff = if last_page.abgp > first_hdr.abgp { last_page.abgp - first_hdr.abgp } else { 0 }
+            let total_samples = if diff > pre_skip { diff - pre_skip } else { 0 }
+            if total_samples > 0 {
+                let length_ms = audio_metadata.internal.mul_div_round_u64(total_samples, 1000, 48000)
+                duration = audio_metadata.internal.duration_from_millis_clamped(length_ms)
+                if length_ms > 0 {
+                    let header_size = id_pkt.len() + packets[1].len()
+                    let stream_len = if data.len() > header_size { data.len() - header_size } else { 0 }
+                    overall_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(data.len(), 8, length_ms))
+                    audio_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(stream_len, 8, length_ms))
+                }
+            }
+        }
+
+        props = OpusProperties {
+            duration,
+            overall_bitrate,
+            audio_bitrate,
+            channels,
+            channel_mask,
+            version,
+            input_sample_rate
+        }
+    }
+
+    OpusFile { vorbis_comments_tag: tag, properties: props }
+}
+
+// =========================================================================
+// Ogg Speex
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct SpeexProperties {
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub version: u32 = 0
+    pub sample_rate: u32 = 0
+    pub mode: u32 = 0
+    pub channels: u8 = 0
+    pub vbr: bool = false
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub nominal_bitrate: i32 = 0
+}
+
+pub fn SpeexProperties.to_file_properties(p: SpeexProperties) -> audio_metadata.FileProperties {
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: .None,
+        channels: .Some(p.channels),
+        channel_mask: .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct SpeexFile {
+    pub vorbis_comments_tag: Option<VorbisComments> = .None
+    pub properties: SpeexProperties = SpeexProperties {}
+}
+
+pub fn SpeexFile.to_tagged_file(f: SpeexFile) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.vorbis_comments_tag is .Some(vc) {
+        tags.push(vc.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Speex, f.properties.to_file_properties(), move tags)
+}
+
+/// Read an Ogg Speex file from raw bytes.
+pub fn read_speex(data: [u8], options: audio_metadata.ParseOptions) -> SpeexFile fails { audio_metadata.Error } {
+    let res = read_packets(data, 2, options.max_allocation_size)?
+    let first_hdr = res.0
+    let packets = res.1
+
+    let id_pkt = packets[0].view_of()
+    if id_pkt.len() < 80 || !std.bytes.eq(id_pkt[0..8], b"Speex   ") {
+        fail audio_metadata.Error.file_decoding(.Speex, "Invalid Speex header packet")
+    }
+
+    let tag: Option<VorbisComments> = .None
+    if options.read_tags {
+        let meta_pkt = packets[1].view_of()
+        let vc = read_vorbis_comments(meta_pkt, options)?
+        tag = .Some(vc)
+    }
+
+    let props = SpeexProperties {}
+    if options.read_properties {
+        let version = std.bytes.load_u32_le(id_pkt, 28)
+        if version > 1 {
+            fail audio_metadata.Error.file_decoding(.Speex, "Unknown Speex stream version")
+        }
+        let sample_rate = std.bytes.load_u32_le(id_pkt, 36)
+        let mode = std.bytes.load_u32_le(id_pkt, 40)
+        let channels = std.bytes.load_u32_le(id_pkt, 48)
+        if channels != 1 && channels != 2 {
+            fail audio_metadata.Error.file_decoding(.Speex, "Found invalid channel count, must be mono or stereo")
+        }
+        let nominal_bitrate = std.bytes.load_i32_le(id_pkt, 52)
+        let vbr = std.bytes.load_u32_le(id_pkt, 60) == 1
+
+        let meta_len = id_pkt.len() + packets[1].len()
+        let stream_len = if data.len() > meta_len { data.len() - meta_len } else { 0 }
+
+        let length_ms: u64 = 0
+        let duration = std.time.Duration { ns: 0 }
+        if find_last_page(data, first_hdr.stream_serial) is .Some(last_page) {
+            let sr_u64 = sample_rate.to_u64()
+            if sr_u64 > 0 && last_page.abgp > first_hdr.abgp {
+                let total_samples = last_page.abgp - first_hdr.abgp
+                length_ms = audio_metadata.internal.mul_div_round_u64(total_samples, 1000, sr_u64)
+                duration = audio_metadata.internal.duration_from_millis_clamped(length_ms)
+            }
+        }
+        let nz_ms_opt = std.NonZeroU64.check(length_ms)
+        let overall_bitrate: u32 = if nz_ms_opt is .Some(nz_ms) {
+            audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(data.len(), 8, nz_ms))
+        } else {
+            0
+        }
+        let audio_bitrate: u32 = if nominal_bitrate > 0 {
+            audio_metadata.internal.clamp_u64_to_u32(nominal_bitrate.to_u64() / 1000)
+        } else if nz_ms_opt is .Some(nz_ms) {
+            audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(stream_len, 8, nz_ms))
+        } else {
+            0
+        }
+
+        props = SpeexProperties {
+            duration,
+            version,
+            sample_rate,
+            mode,
+            channels: channels.to_u8(),
+            vbr,
+            overall_bitrate,
+            audio_bitrate,
+            nominal_bitrate
+        }
+    }
+
+    SpeexFile { vorbis_comments_tag: tag, properties: props }
+}

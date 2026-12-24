@@ -1,0 +1,21 @@
+Package {
+    name: "minimoon.cli"
+    version: "1.0.7"
+    entry: "minimoon.cli.main"
+    deps: [
+        Dep {
+            name: "minimoon"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+            allow_ffi: true
+        }
+        Dep {
+            name: "mdns_sd"
+            source: .Git {
+                url: "https://github.com/milesegan/mdns-sd.git"
+                branch: "main"
+            }
+            caps: [.Clock, .Net, .Random, .Scheduler]
+            allow_ffi: true
+        }
+    ]
+}

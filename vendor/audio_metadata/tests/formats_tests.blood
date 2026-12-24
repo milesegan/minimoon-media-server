@@ -1,0 +1,322 @@
+namespace audio_metadata
+
+priv fn read_fixture(rel_path: str) -> TaggedFile needs { std.sys.Fs } fails { Error } {
+    read_from_path("tests/assets/$rel_path")?
+}
+
+priv fn read_fixture_by_content(rel_path: str) -> TaggedFile needs { std.sys.Fs } fails { Error } {
+    let bytes = try {
+        std.sys.Fs.read("tests/assets/$rel_path")?
+    } catch {
+        std.sys.IoError { .. } => fail Error.io("read failed")
+    }
+    read_from_bytes(bytes.view_of())?
+}
+
+test "flac full_test tags and exact properties" {
+    provide { std.sys.Host } {
+        let f = read_fixture("minimal/full_test.flac")?
+        assert f.file_type == .Flac
+        assert f.properties.duration_ms() == 1428
+        assert f.properties.overall_bitrate == .Some(321)
+        assert f.properties.audio_bitrate == .Some(275)
+        assert f.properties.sample_rate == .Some(48000)
+        assert f.properties.bit_depth == .Some(16)
+        assert f.properties.channels == .Some(2)
+
+        let .Some(tag) = f.primary_tag() else { assert false; return }
+        assert tag.tag_type == .VorbisComments
+        assert tag.artist() == .Some("Foo artist")
+        assert tag.get_string(.EncoderSoftware) == .Some("Lavf58.76.100")
+        assert tag.item_count() == 2
+
+        // Also verify content-based detection (no extension)
+        let f2 = read_fixture_by_content("minimal/full_test.flac")?
+        assert f2.file_type == .Flac
+        assert f2.properties == f.properties
+    }
+}
+
+test "flac with leading id3v2 tag" {
+    provide { std.sys.Host } {
+        let f = read_fixture_by_content("flac_with_id3v2.flac")?
+        assert f.file_type == .Flac
+        assert f.contains_tag_type(.Id3v2)
+    }
+}
+
+test "mpeg mp3 full_test tags and exact properties" {
+    provide { std.sys.Host } {
+        let f = read_fixture("minimal/full_test.mp3")?
+        assert f.file_type == .Mpeg
+        assert f.properties.duration_ms() == 1464
+        assert f.properties.overall_bitrate == .Some(64)
+        assert f.properties.audio_bitrate == .Some(62)
+        assert f.properties.sample_rate == .Some(48000)
+        assert f.properties.channels == .Some(2)
+
+        assert f.contains_tag_type(.Id3v2)
+        assert f.contains_tag_type(.Id3v1)
+        assert f.contains_tag_type(.Ape)
+
+        let .Some(id3v2) = f.tag(.Id3v2) else { assert false; return }
+        assert id3v2.artist() == .Some("Foo artist")
+
+        let .Some(id3v1) = f.tag(.Id3v1) else { assert false; return }
+        assert id3v1.artist() == .Some("Bar artist")
+
+        let .Some(ape) = f.tag(.Ape) else { assert false; return }
+        assert ape.artist() == .Some("Baz artist")
+
+        let f2 = read_fixture_by_content("minimal/full_test.mp3")?
+        assert f2.file_type == .Mpeg
+    }
+}
+
+test "mpeg mp1 and mp2 properties" {
+    provide { std.sys.Host } {
+        let mp1 = read_fixture("minimal/full_test.mp1")?
+        assert mp1.file_type == .Mpeg
+        assert mp1.properties.duration_ms() == 588
+        assert mp1.properties.overall_bitrate == .Some(384)
+        assert mp1.properties.audio_bitrate == .Some(384)
+        assert mp1.properties.sample_rate == .Some(32000)
+        assert mp1.properties.channels == .Some(2)
+
+        let mp2 = read_fixture("minimal/full_test.mp2")?
+        assert mp2.file_type == .Mpeg
+        assert mp2.properties.duration_ms() == 1440
+        assert mp2.properties.overall_bitrate == .Some(384)
+        assert mp2.properties.audio_bitrate == .Some(384)
+        assert mp2.properties.sample_rate == .Some(48000)
+        assert mp2.properties.channels == .Some(2)
+    }
+}
+
+test "aac full_test and untagged properties and tags" {
+    provide { std.sys.Host } {
+        let f = read_fixture("minimal/full_test.aac")?
+        assert f.file_type == .Aac
+        assert f.properties.duration_ms() == 1474
+        assert f.properties.overall_bitrate == .Some(117)
+        assert f.properties.audio_bitrate == .Some(117)
+        assert f.properties.sample_rate == .Some(48000)
+        assert f.properties.channels == .Some(2)
+        assert f.properties.channel_mask == .Some(ChannelMask.stereo())
+
+        let .Some(id3v2) = f.tag(.Id3v2) else { assert false; return }
+        assert id3v2.artist() == .Some("Foo artist")
+
+        let .Some(id3v1) = f.tag(.Id3v1) else { assert false; return }
+        assert id3v1.artist() == .Some("Bar artist")
+
+        let untagged = read_fixture_by_content("minimal/untagged.aac")?
+        assert untagged.file_type == .Aac
+        assert !untagged.contains_tag()
+        assert untagged.properties.sample_rate == .Some(48000)
+    }
+}
+
+test "ogg vorbis, opus, and speex tags and exact properties" {
+    provide { std.sys.Host } {
+        let ogg = read_fixture_by_content("minimal/full_test.ogg")?
+        assert ogg.file_type == .Vorbis
+        assert ogg.properties.duration_ms() == 1451
+        assert ogg.properties.overall_bitrate == .Some(96)
+        assert ogg.properties.audio_bitrate == .Some(112)
+        assert ogg.properties.sample_rate == .Some(48000)
+        assert ogg.properties.channels == .Some(2)
+        let .Some(otag) = ogg.primary_tag() else { assert false; return }
+        assert otag.artist() == .Some("Foo artist")
+        assert otag.item_count() == 2
+
+        let opus = read_fixture_by_content("minimal/full_test.opus")?
+        assert opus.file_type == .Opus
+        assert opus.properties.duration_ms() == 1428
+        assert opus.properties.overall_bitrate == .Some(120)
+        assert opus.properties.audio_bitrate == .Some(120)
+        assert opus.properties.sample_rate == .Some(48000)
+        assert opus.properties.channels == .Some(2)
+        assert opus.properties.channel_mask == .Some(ChannelMask.stereo())
+        let .Some(optag) = opus.primary_tag() else { assert false; return }
+        assert optag.artist() == .Some("Foo artist")
+        assert optag.item_count() == 2
+
+        let spx = read_fixture_by_content("minimal/full_test.spx")?
+        assert spx.file_type == .Speex
+        assert spx.properties.duration_ms() == 1469
+        assert spx.properties.overall_bitrate == .Some(32)
+        assert spx.properties.audio_bitrate == .Some(29)
+        assert spx.properties.sample_rate == .Some(32000)
+        assert spx.properties.channels == .Some(2)
+        let .Some(stag) = spx.primary_tag() else { assert false; return }
+        assert stag.artist() == .Some("Foo artist")
+        assert stag.item_count() == 2
+    }
+}
+
+test "mp4 aac, alac, als, and flac codecs tags and properties" {
+    provide { std.sys.Host } {
+        let aac = read_fixture_by_content("minimal/m4a_codec_aac.m4a")?
+        assert aac.file_type == .Mp4
+        assert aac.properties.duration_ms() == 1449
+        assert aac.properties.overall_bitrate == .Some(135)
+        assert aac.properties.audio_bitrate == .Some(124)
+        assert aac.properties.sample_rate == .Some(48000)
+        assert aac.properties.channels == .Some(2)
+        let .Some(tag) = aac.primary_tag() else { assert false; return }
+        assert tag.tag_type == .Mp4Ilst
+        assert tag.artist() == .Some("Foo artist")
+
+        let alac = read_fixture_by_content("minimal/m4a_codec_alac.m4a")?
+        assert alac.file_type == .Mp4
+        assert alac.properties.duration_ms() == 1428
+        assert alac.properties.overall_bitrate == .Some(331)
+        assert alac.properties.audio_bitrate == .Some(326)
+        assert alac.properties.sample_rate == .Some(48000)
+        assert alac.properties.bit_depth == .Some(16)
+        assert alac.properties.channels == .Some(2)
+
+        let als = read_fixture_by_content("minimal/mp4_codec_als.mp4")?
+        assert als.file_type == .Mp4
+        assert als.properties.duration_ms() == 1429
+        assert als.properties.overall_bitrate == .Some(1083)
+        assert als.properties.audio_bitrate == .Some(1078)
+        assert als.properties.sample_rate == .Some(48000)
+        assert als.properties.channels == .Some(2)
+
+        let flac = read_fixture_by_content("minimal/mp4_codec_flac.mp4")?
+        assert flac.file_type == .Mp4
+        assert flac.properties.duration_ms() == 1428
+        assert flac.properties.overall_bitrate == .Some(280)
+        assert flac.properties.audio_bitrate == .Some(275)
+        assert flac.properties.sample_rate == .Some(48000)
+        assert flac.properties.bit_depth == .Some(16)
+        assert flac.properties.channels == .Some(2)
+    }
+}
+
+test "wav pcm tags and exact properties" {
+    provide { std.sys.Host } {
+        let f = read_fixture_by_content("minimal/wav_format_pcm.wav")?
+        assert f.file_type == .Wav
+        assert f.properties.duration_ms() == 1428
+        assert f.properties.overall_bitrate == .Some(1542)
+        assert f.properties.audio_bitrate == .Some(1536)
+        assert f.properties.sample_rate == .Some(48000)
+        assert f.properties.bit_depth == .Some(16)
+        assert f.properties.channels == .Some(2)
+
+        let .Some(id3) = f.tag(.Id3v2) else { assert false; return }
+        assert id3.artist() == .Some("Foo artist")
+
+        let .Some(riff) = f.tag(.RiffInfo) else { assert false; return }
+        assert riff.artist() == .Some("Bar artist")
+    }
+}
+
+test "aiff tags and exact properties" {
+    provide { std.sys.Host } {
+        let f = read_fixture_by_content("minimal/full_test.aiff")?
+        assert f.file_type == .Aiff
+        assert f.properties.duration_ms() == 1428
+        assert f.properties.overall_bitrate == .Some(1542)
+        assert f.properties.audio_bitrate == .Some(1536)
+        assert f.properties.sample_rate == .Some(48000)
+        assert f.properties.bit_depth == .Some(16)
+        assert f.properties.channels == .Some(2)
+
+        let .Some(id3) = f.tag(.Id3v2) else { assert false; return }
+        assert id3.artist() == .Some("Foo artist")
+
+        let .Some(tc) = f.tag(.AiffText) else { assert false; return }
+        assert tc.artist() == .Some("Bar artist")
+    }
+}
+
+test "ape tags and exact properties" {
+    provide { std.sys.Host } {
+        let f = read_fixture_by_content("minimal/full_test.ape")?
+        assert f.file_type == .Ape
+        assert f.properties.duration_ms() == 1428
+        assert f.properties.overall_bitrate == .Some(362)
+        assert f.properties.audio_bitrate == .Some(360)
+        assert f.properties.sample_rate == .Some(48000)
+        assert f.properties.bit_depth == .Some(16)
+        assert f.properties.channels == .Some(2)
+
+        let .Some(ape) = f.tag(.Ape) else { assert false; return }
+        assert ape.artist() == .Some("Foo artist")
+
+        let .Some(id3v1) = f.tag(.Id3v1) else { assert false; return }
+        assert id3v1.artist() == .Some("Bar artist")
+
+        let .Some(id3v2) = f.tag(.Id3v2) else { assert false; return }
+        assert id3v2.artist() == .Some("Baz artist")
+    }
+}
+
+test "wavpack tags and exact properties" {
+    provide { std.sys.Host } {
+        let f = read_fixture_by_content("minimal/full_test.wv")?
+        assert f.file_type == .WavPack
+        assert f.properties.duration_ms() == 1428
+        assert f.properties.overall_bitrate == .Some(598)
+        assert f.properties.audio_bitrate == .Some(597)
+        assert f.properties.sample_rate == .Some(48000)
+        assert f.properties.bit_depth == .Some(16)
+        assert f.properties.channels == .Some(2)
+        assert f.properties.channel_mask == .Some(ChannelMask.stereo())
+
+        let .Some(ape) = f.tag(.Ape) else { assert false; return }
+        assert ape.artist() == .Some("Foo artist")
+
+        let .Some(id3v1) = f.tag(.Id3v1) else { assert false; return }
+        assert id3v1.artist() == .Some("Bar artist")
+    }
+}
+
+test "musepack sv5, sv7, and sv8 properties and tags" {
+    provide { std.sys.Host } {
+        let sv5 = read_fixture("minimal/mpc_sv5.mpc")?
+        assert sv5.file_type == .Mpc
+        assert sv5.properties.duration_ms() == 26347
+        assert sv5.properties.overall_bitrate == .Some(119)
+        assert sv5.properties.sample_rate == .Some(44100)
+        assert sv5.properties.channels == .Some(2)
+
+        let sv7 = read_fixture_by_content("minimal/mpc_sv7.mpc")?
+        assert sv7.file_type == .Mpc
+        assert sv7.properties.duration_ms() == 1440
+        assert sv7.properties.overall_bitrate == .Some(86)
+        assert sv7.properties.sample_rate == .Some(48000)
+        assert sv7.properties.channels == .Some(2)
+
+        let sv8 = read_fixture_by_content("minimal/mpc_sv8.mpc")?
+        assert sv8.file_type == .Mpc
+        assert sv8.properties.duration_ms() == 1428
+        assert sv8.properties.overall_bitrate == .Some(82)
+        assert sv8.properties.sample_rate == .Some(48000)
+        assert sv8.properties.channels == .Some(2)
+        let .Some(ape) = sv8.tag(.Ape) else { assert false; return }
+        assert ape.artist() == .Some("Foo artist")
+    }
+}
+
+test "parse options read_tags false and read_properties false" {
+    provide { std.sys.Host } {
+        let no_props = read_from_path_with(
+            "tests/assets/minimal/full_test.flac",
+            ParseOptions.new().with_read_properties(false)
+        )?
+        assert no_props.properties.is_empty()
+        assert no_props.contains_tag_type(.VorbisComments)
+
+        let no_tags = read_from_path_with(
+            "tests/assets/minimal/full_test.flac",
+            ParseOptions.new().with_read_tags(false)
+        )?
+        assert !no_tags.contains_tag()
+        assert no_tags.properties.sample_rate == .Some(48000)
+    }
+}

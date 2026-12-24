@@ -1,0 +1,205 @@
+namespace audio_metadata.flac
+
+pub const BLOCK_ID_STREAMINFO: u8 = 0
+pub const BLOCK_ID_VORBIS_COMMENTS: u8 = 4
+pub const BLOCK_ID_PICTURE: u8 = 6
+
+/// 20-bit FLAC STREAMINFO sample rate (`0..=1_048_575` Hz).
+pub type SampleRate = u32 where self <= 0x000F_FFFF
+
+/// A FLAC file's audio properties.
+@derive(Copy, Eq, Show)
+pub struct Properties {
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub sample_rate: SampleRate = 0
+    pub bit_depth: u8 = 0
+    pub channels: u8 = 0
+    pub md5_signature: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+pub fn Properties.to_file_properties(p: Properties) -> audio_metadata.FileProperties {
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: .Some(p.bit_depth),
+        channels: .Some(p.channels),
+        channel_mask: .None
+    }
+}
+
+/// A parsed FLAC file.
+@derive(Eq, Show)
+pub struct File {
+    pub id3v2_tag: Option<audio_metadata.id3v2.Tag> = .None
+    pub vorbis_comments_tag: Option<audio_metadata.ogg.VorbisComments> = .None
+    pub pictures: Vec<(audio_metadata.Picture, audio_metadata.PictureInformation)> = []
+    pub properties: Properties = Properties {}
+}
+
+pub fn File.to_tagged_file(f: File) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.vorbis_comments_tag is .Some(vc) {
+        let t = vc.to_tag()
+        for i in 0..f.pictures.len() {
+            t.push_picture(f.pictures[i].0.clone())
+        }
+        tags.push(move t)
+    } else if !f.pictures.is_empty() {
+        let t = audio_metadata.Tag.new(.VorbisComments)
+        for i in 0..f.pictures.len() {
+            t.push_picture(f.pictures[i].0.clone())
+        }
+        tags.push(move t)
+    }
+    if f.id3v2_tag is .Some(id3) {
+        tags.push(id3.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Flac, f.properties.to_file_properties(), move tags)
+}
+
+/// Parse a FLAC STREAMINFO block's properties (at least 18 bytes, standard 34 bytes).
+pub fn parse_streaminfo(
+    info_bytes: [u8],
+    stream_length: u64,
+    file_length: u64
+) -> Properties fails { audio_metadata.Error } {
+    if info_bytes.len() < 18 {
+        fail audio_metadata.Error.file_decoding(.Flac, "File has an invalid STREAMINFO block size (< 18)")
+    }
+    // Bytes 0..4: min/max block size; 4..10: min/max frame size
+    // Bytes 10..14: sample_rate (20 bits), channels-1 (3 bits), bps-1 (5 bits), total_samples high 4 bits
+    let info = std.bytes.load_u32_be(info_bytes, 10)
+    let sample_rate = SampleRate((info >> 12) & 0x000F_FFFF)
+    let channels = (((info >> 9) & 7) + 1).to_u8()
+    let bit_depth = (((info >> 4) & 0x1F) + 1).to_u8()
+    let total_low = std.bytes.load_u32_be(info_bytes, 14).to_u64()
+    let total_high = (info & 0xF).to_u64()
+    let total_samples = (total_high << 32) | total_low
+
+    let sig: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if info_bytes.len() >= 34 {
+        for i in 0..16 {
+            sig[i] = info_bytes[18 + i]
+        }
+    }
+
+    let duration = std.time.Duration { ns: 0 }
+    let overall_bitrate: u32 = 0
+    let audio_bitrate: u32 = 0
+
+    let sr_u64 = sample_rate.to_u64()
+    if sr_u64 > 0 && total_samples > 0 {
+        let length_ms = audio_metadata.internal.mul_div_u64(total_samples, 1000, sr_u64)
+        duration = audio_metadata.internal.duration_from_millis_clamped(length_ms)
+        if length_ms > 0 && file_length > 0 && stream_length > 0 {
+            overall_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(file_length, 8, length_ms))
+            audio_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(stream_length, 8, length_ms))
+        }
+    }
+
+    Properties {
+        duration,
+        overall_bitrate,
+        audio_bitrate,
+        sample_rate,
+        bit_depth,
+        channels,
+        md5_signature: sig
+    }
+}
+
+/// Read a FLAC file from raw bytes.
+pub fn read(data: [u8], options: audio_metadata.ParseOptions) -> File fails { audio_metadata.Error } {
+    let c = audio_metadata.internal.Cursor.new(data)
+    let file = File {}
+
+    // Optional leading ID3v2 tag(s) (non-standard but exists in the wild)
+    while c.remaining() >= 10 && data[c.pos] == 'I' && data[c.pos + 1] == 'D' && data[c.pos + 2] == '3' {
+        let hdr = audio_metadata.id3v2.parse_header(mut c, data)?
+        if options.read_tags {
+            let id3 = audio_metadata.id3v2.parse(mut c, data, hdr, options)?
+            if file.id3v2_tag is .Some(_) {
+                let .Some(existing) = std.mem.take(mut file.id3v2_tag) else { continue }
+                existing.append_frames(move id3)
+                file.id3v2_tag = .Some(existing)
+            } else {
+                file.id3v2_tag = .Some(id3)
+            }
+        } else {
+            audio_metadata.id3v2.skip(mut c, hdr, options.parsing_mode)?
+        }
+    }
+
+    // Verify "fLaC" stream marker
+    let marker = c.read_slice(data, 4)?
+    if !std.bytes.eq(marker, b"fLaC") {
+        fail audio_metadata.Error.file_decoding(.Flac, "File missing \"fLaC\" stream marker")
+    }
+
+    // First metadata block MUST be STREAMINFO
+    let first_hdr = c.read_u32_be(data)?
+    let last_block = (first_hdr >> 31) == 1
+    let first_type = ((first_hdr >> 24) & 0x7F).to_u8()
+    let first_len = (first_hdr & 0xFFFFFF).to_u64()
+    if first_type != BLOCK_ID_STREAMINFO {
+        fail audio_metadata.Error.file_decoding(.Flac, "File missing mandatory STREAMINFO block")
+    }
+    if first_len < 18 || first_len > c.remaining() {
+        fail audio_metadata.Error.file_decoding(.Flac, "File has an invalid STREAMINFO block size")
+    }
+    let streaminfo_slice = c.read_slice(data, first_len)?
+
+    // Walk remaining metadata blocks
+    while !last_block && c.remaining() >= 4 {
+        let hdr = c.read_u32_be(data)?
+        last_block = (hdr >> 31) == 1
+        let block_type = ((hdr >> 24) & 0x7F).to_u8()
+        let block_len = (hdr & 0xFFFFFF).to_u64()
+        if block_len > c.remaining() {
+            if options.parsing_mode is .Strict {
+                fail audio_metadata.Error.size_mismatch()
+            }
+            break
+        }
+        if block_type == BLOCK_ID_VORBIS_COMMENTS && options.read_tags {
+            if file.vorbis_comments_tag.is_some() && options.parsing_mode is .Strict {
+                fail audio_metadata.Error.file_decoding(.Flac, "Streams are only allowed one Vorbis Comments block per stream")
+            }
+            let block_data = c.read_slice(data, block_len)?
+            if !block_data.is_empty() {
+                let vc = audio_metadata.ogg.read_vorbis_comments(block_data, options)?
+                file.vorbis_comments_tag = .Some(vc)
+            }
+        } else if block_type == BLOCK_ID_PICTURE && options.read_tags && options.read_cover_art {
+            audio_metadata.internal.check_alloc(block_len, options.max_allocation_size)?
+            let block_data = c.read_slice(data, block_len)?
+            if !block_data.is_empty() {
+                match try audio_metadata.Picture.from_flac_bytes(block_data, false, options.parsing_mode) {
+                    .Ok(pic_pair) => file.pictures.push(pic_pair)
+                    .Err(err) => {
+                        if options.parsing_mode is .Strict {
+                            fail err
+                        }
+                    }
+                }
+            }
+        } else {
+            c.skip(block_len)?
+        }
+    }
+
+    if !last_block && options.parsing_mode is .Strict {
+        fail audio_metadata.Error.size_mismatch()
+    }
+
+    if options.read_properties {
+        let stream_length = c.remaining()
+        file.properties = parse_streaminfo(streaminfo_slice, stream_length, data.len())?
+    }
+
+    file
+}

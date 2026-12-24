@@ -1,0 +1,212 @@
+namespace audio_metadata.ape
+
+/// Monkey's Audio (APE) file properties.
+@derive(Copy, Eq, Show)
+pub struct Properties {
+    pub version: u16 = 0
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub sample_rate: u32 = 0
+    pub bit_depth: u8 = 0
+    pub channels: u8 = 0
+}
+
+pub fn Properties.to_file_properties(p: Properties) -> audio_metadata.FileProperties {
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: .Some(p.bit_depth),
+        channels: .Some(p.channels),
+        channel_mask: .None
+    }
+}
+
+/// A parsed Monkey's Audio (APE) file.
+@derive(Eq, Show)
+pub struct File {
+    pub id3v1_tag: Option<audio_metadata.id3v1.Tag> = .None
+    pub id3v2_tag: Option<audio_metadata.id3v2.Tag> = .None
+    pub ape_tag: Option<Tag> = .None
+    pub properties: Properties = Properties {}
+}
+
+pub fn File.to_tagged_file(f: File) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.ape_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    if f.id3v2_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    if f.id3v1_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Ape, f.properties.to_file_properties(), move tags)
+}
+
+/// Read a Monkey's Audio (APE) file from raw bytes.
+pub fn read(data: [u8], options: audio_metadata.ParseOptions) -> File fails { audio_metadata.Error } {
+    let file = File {}
+    let c = audio_metadata.internal.Cursor.new(data)
+    let stream_len = data.len()
+
+    // Optional leading ID3v2 and/or APEv2 tags before "MAC "
+    while c.remaining() >= 8 {
+        if c.remaining() >= 10 && data[c.pos] == 'I' && data[c.pos + 1] == 'D' && data[c.pos + 2] == '3' {
+            let hdr = audio_metadata.id3v2.parse_header(mut c, data)?
+            let full_sz = hdr.full_tag_size()
+            if full_sz <= stream_len { stream_len -= full_sz } else { stream_len = 0 }
+            if options.read_tags {
+                let id3 = audio_metadata.id3v2.parse(mut c, data, hdr, options)?
+                if file.id3v2_tag is .Some(_) {
+                    let .Some(existing) = std.mem.take(mut file.id3v2_tag) else { continue }
+                    existing.append_frames(move id3)
+                    file.id3v2_tag = .Some(existing)
+                } else {
+                    file.id3v2_tag = .Some(id3)
+                }
+            } else {
+                audio_metadata.id3v2.skip(mut c, hdr, options.parsing_mode)?
+            }
+            continue
+        }
+        if std.bytes.eq(data[c.pos..c.pos + 8], PREAMBLE) {
+            let res = read_tag(mut c, data, false, options)?
+            if res.1 is .Some(ape_hdr) {
+                let sz = ape_hdr.size.to_u64()
+                if sz <= stream_len { stream_len -= sz } else { stream_len = 0 }
+                if res.0 is .Some(at) {
+                    file.ape_tag = .Some(at)
+                } else {
+                    let skip_sz = ape_hdr.items_size.to_u64() + (if ape_hdr.has_footer { 32 } else { 0 })
+                    let clamped = if skip_sz > c.remaining() { c.remaining() } else { skip_sz }
+                    c.skip(clamped)?
+                }
+            }
+            continue
+        }
+        break
+    }
+
+    // Verify "MAC " header
+    let mac = c.read_slice(data, 4)?
+    if !std.bytes.eq(mac, b"MAC ") {
+        fail audio_metadata.Error.file_decoding(.Ape, "File missing \"MAC \" header")
+    }
+    let after_mac = c.pos
+
+    // Trailing tags: ID3v1 -> Lyrics3v2 -> APEv2
+    let end = data.len()
+    let id3v1_res = audio_metadata.id3v1.find(data, end, options.parsing_mode)?
+    if id3v1_res.0 is .Some(v1) {
+        if options.read_tags {
+            file.id3v1_tag = .Some(v1)
+        }
+        if stream_len >= 128 { stream_len -= 128 } else { stream_len = 0 }
+        end = id3v1_res.1
+    }
+
+    let l3 = audio_metadata.internal.find_lyrics3v2_size(data, end)
+    if l3 <= end { end -= l3 }
+    if l3 <= stream_len { stream_len -= l3 } else { stream_len = 0 }
+
+    let ape_res = find_footer(data, end, options)?
+    if ape_res.0 is .Some(at) {
+        file.ape_tag = .Some(at)
+    }
+    let ape_removed = end - ape_res.1
+    if ape_removed <= stream_len { stream_len -= ape_removed } else { stream_len = 0 }
+
+    if options.read_properties {
+        let pc = audio_metadata.internal.Cursor.at(data, after_mac)
+        file.properties = parse_ape_properties(mut pc, data, stream_len, data.len(), options.parsing_mode)?
+    }
+
+    file
+}
+
+priv fn parse_ape_properties(
+    mut c: audio_metadata.internal.Cursor,
+    data: [u8],
+    stream_len: u64,
+    file_length: u64,
+    parse_mode: audio_metadata.ParsingMode
+) -> Properties fails { audio_metadata.Error } {
+    let version = c.read_u16_le(data)?
+    let props = Properties { version }
+
+    let blocks_per_frame: u32 = 0
+    let final_frame_blocks: u32 = 0
+    let total_frames: u32 = 0
+    let channels_u16: u16 = 0
+
+    if version >= 3980 {
+        let desc = c.read_slice(data, 46)?
+        let desc_len = std.bytes.load_u32_le(desc, 2).to_u64()
+        if desc_len > 52 {
+            c.skip(desc_len - 52)?
+        }
+        let hdr = c.read_slice(data, 24)?
+        blocks_per_frame = std.bytes.load_u32_le(hdr, 4)
+        final_frame_blocks = std.bytes.load_u32_le(hdr, 8)
+        total_frames = std.bytes.load_u32_le(hdr, 12)
+        let bd_u16 = std.bytes.load_u16_le(hdr, 16)
+        props.bit_depth = if bd_u16 > 255 { 255 } else { bd_u16.to_u8() }
+        channels_u16 = std.bytes.load_u16_le(hdr, 18)
+        props.sample_rate = std.bytes.load_u32_le(hdr, 20)
+    } else {
+        let hdr = c.read_slice(data, 26)?
+        let comp_level = std.bytes.load_u16_le(hdr, 0)
+        let fmt_flags = std.bytes.load_u16_le(hdr, 2)
+        props.bit_depth = if (fmt_flags & 1) == 1 {
+            8
+        } else if (fmt_flags & 8) == 8 {
+            24
+        } else {
+            16
+        }
+        blocks_per_frame = if version >= 3950 {
+            73728 * 4
+        } else if version >= 3900 || (version >= 3800 && comp_level >= 4000) {
+            73728
+        } else {
+            9216
+        }
+        channels_u16 = std.bytes.load_u16_le(hdr, 4)
+        props.sample_rate = std.bytes.load_u32_le(hdr, 6)
+        total_frames = std.bytes.load_u32_le(hdr, 18)
+        final_frame_blocks = std.bytes.load_u32_le(hdr, 22)
+    }
+
+    if channels_u16 == 0 || channels_u16 > 32 {
+        if parse_mode is .Strict {
+            fail audio_metadata.Error.file_decoding(.Ape, "File has an invalid channel count (must be 1..=32)")
+        }
+        return props
+    }
+    props.channels = channels_u16.to_u8()
+    if total_frames == 0 {
+        if parse_mode is .Strict {
+            fail audio_metadata.Error.file_decoding(.Ape, "File contains no frames")
+        }
+        return props
+    }
+
+    let total_samples: u64 = final_frame_blocks.to_u64()
+    if total_frames > 1 {
+        total_samples += blocks_per_frame.to_u64() * (total_frames - 1).to_u64()
+    }
+    if props.sample_rate > 0 && total_samples > 0 {
+        let length_ms = (total_samples.to_f64() * 1000.0) / props.sample_rate.to_f64()
+        props.duration = audio_metadata.internal.duration_from_millis_clamped((length_ms + 0.5).to_u64())
+        if length_ms > 0.0 {
+            props.audio_bitrate = (stream_len.to_f64() * 8.0 / length_ms + 0.5).to_u32()
+            props.overall_bitrate = (file_length.to_f64() * 8.0 / length_ms + 0.5).to_u32()
+        }
+    }
+
+    props
+}

@@ -1,0 +1,422 @@
+namespace minimoon
+
+priv const SETTINGS_FORMAT_VERSION: u32 = 1
+
+/// Whether clients need a pairing code (MMP v1 §4).
+@derive(Copy, Eq, Show)
+pub enum AuthMode {
+    None
+    Pairing
+}
+
+pub fn AuthMode.as_str(mode: AuthMode) -> str {
+    match mode {
+        .None => "none"
+        .Pairing => "pairing"
+    }
+}
+
+pub fn AuthMode.from_str(s: str) -> AuthMode {
+    if s == "pairing" { .Pairing } else { .None }
+}
+
+/// A folder on disk the user shares.
+@derive(Eq, Show)
+pub struct SharedFolderSettings {
+    pub id: str
+    pub path: str
+    pub name: str
+    pub volume: VolumeIdentity = VolumeIdentity {}
+}
+
+/// Bumped content revisions (MMP v1 §5, `rev`).
+@derive(Eq, Show)
+pub struct RevSettings {
+    pub counter: u64 = 0
+    pub files: Map<str, Map<str, u64>> = Map.new()
+}
+
+/// A device paired with the server.
+@derive(Eq, Show)
+pub struct PairedDevice {
+    pub client_id: str
+    pub client_name: str
+    pub app: str
+    pub platform: str
+    pub token_hash: str
+    pub generation: u64
+    pub paired_at: u64
+    pub revoked: bool = false
+}
+
+/// Pairing state.
+@derive(Eq, Show)
+pub struct PairingSettings {
+    pub signing_key: Option<str> = .None
+    pub devices: Vec<PairedDevice> = []
+}
+
+/// Everything persisted in `settings.json` (camelCase compatible with the Rust server).
+@derive(Eq, Show)
+pub struct Settings {
+    pub format_version: u32 = SETTINGS_FORMAT_VERSION
+    pub server_id: str
+    pub name: Option<str> = .None
+    pub shared_folders: Vec<SharedFolderSettings> = []
+    pub revs: RevSettings = RevSettings {}
+    pub fsevents_event_id: Option<u64> = .None
+    pub auth: AuthMode = .None
+    pub pairing: PairingSettings = PairingSettings {}
+    pub keep_awake: bool = false
+}
+
+pub fn Settings.new() -> Settings needs { std.sys.Random } {
+    Settings {
+        format_version: SETTINGS_FORMAT_VERSION
+        server_id: new_uuid_v4()
+    }
+}
+
+pub fn Settings.path_in(data_dir: str) -> str {
+    std.path.join(data_dir, "settings.json")
+}
+
+/// Loads `settings.json`, or creates and saves a fresh one when missing.
+/// Never silently replaces an unparseable file (spec §8).
+pub fn Settings.load_or_create(data_dir: str) -> Settings needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let path = Settings.path_in(data_dir)
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, path: ep } => {
+            fail ServerError.new("can't read $path: ${io_error_message(std.sys.IoError { kind, path: ep })}")
+        }
+        std.Malformed { .. } => {
+            fail ServerError.new("can't parse $path: invalid UTF-8")
+        }
+    }
+    let .Some(text) = text_opt else {
+        let fresh = Settings.new()
+        fresh.save(data_dir)?
+        return fresh
+    }
+    let parsed = parse_settings_json(text) catch { e => fail ServerError.new("can't parse $path: ${e.message}") }
+    if parsed.format_version > SETTINGS_FORMAT_VERSION {
+        fail ServerError.new("$path was written by a newer server (format ${parsed.format_version})")
+    }
+    parsed
+}
+
+/// Writes `settings.json` atomically (`std.sys.Fs.write` does temp + fsync + atomic rename).
+pub fn Settings.save(s: Settings, data_dir: str) needs { std.sys.Fs } fails { ServerError } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail ServerError.new("can't create $data_dir: ${io_error_message(e)}") }
+    let json = encode_settings_json(s)
+    let bytes = std.bytes.of_str(json)
+    let path = Settings.path_in(data_dir)
+    std.sys.Fs.write(path, bytes) catch { e => fail ServerError.new("can't write $path: ${io_error_message(e)}") }
+}
+
+pub fn Settings.display_name(s: Settings) -> str needs { PlatformSys } {
+    if s.name is .Some(n) {
+        let trimmed = n.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    default_server_name()
+}
+
+pub fn Settings.folder_index(s: Settings, id: str) -> Option<u64> {
+    for i in 0..s.shared_folders.len() {
+        if s.shared_folders[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Settings.folder_cloned(s: Settings, id: str) -> Option<SharedFolderSettings> {
+    let idx = s.folder_index(id)?
+    .Some(s.shared_folders[idx].clone())
+}
+
+pub fn Settings.rev(s: Settings, folder_id: str, path: str) -> u64 {
+    let .Some(by_path) = s.revs.files.get_view(folder_id) else {
+        return 0
+    }
+    by_path.lookup(path) ?? 0
+}
+
+pub fn Settings.bump_rev(mut s: Settings, folder_id: str, path: str) -> u64 {
+    s.revs.counter += 1
+    let rev = s.revs.counter
+    let by_path = s.revs.files.remove(folder_id) ?? Map.new()
+    by_path.insert(path.clone(), rev)
+    s.revs.files.insert(folder_id.clone(), move by_path)
+    rev
+}
+
+pub fn Settings.prune_revs(mut s: Settings, folder_id: str, exists: str -> bool) -> bool {
+    let .Some(by_path) = s.revs.files.remove(folder_id) else {
+        return false
+    }
+    let before = by_path.len()
+    let kept: Map<str, u64> = Map.new()
+    let keys = by_path.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if exists(k) {
+            if by_path.lookup(k) is .Some(v) {
+                kept.insert(move k, v)
+            }
+        }
+    }
+    let changed = kept.len() != before
+    if !kept.is_empty() {
+        s.revs.files.insert(folder_id.clone(), move kept)
+    }
+    changed
+}
+
+pub fn Settings.unique_folder_name(s: Settings, base_in: str) -> str {
+    let trimmed = base_in.trim()
+    let base = if trimmed.is_empty() { "Folder" } else { trimmed }
+    if !folder_name_taken(s, base) {
+        return base
+    }
+    let n: u64 = 2
+    loop {
+        let cand = "$base $n"
+        if !folder_name_taken(s, cand) {
+            return cand
+        }
+        n += 1
+    }
+}
+
+priv fn folder_name_taken(s: Settings, name: str) -> bool {
+    for f in s.shared_folders {
+        if f.name == name { return true }
+    }
+    false
+}
+
+/// Default data directory shared with the Rust CLI and desktop app:
+/// macOS: `~/Library/Application Support/com.plastaq.sync-server/media-server`
+/// Linux: `$XDG_DATA_HOME` or `~/.local/share` + `/com.plastaq.sync-server/media-server`
+pub fn default_data_dir() -> str needs { std.sys.Env } fails { ServerError } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+            if !xdg.is_empty() {
+                return std.path.join(std.path.join(xdg, "com.plastaq.sync-server"), "media-server")
+            }
+        }
+        // macOS standard app-data directory
+        let mac_base = std.path.join(std.path.join(home, "Library"), "Application Support")
+        return std.path.join(std.path.join(mac_base, "com.plastaq.sync-server"), "media-server")
+    }
+    fail ServerError.new("no app-data folder on this system; pass --data-dir")
+}
+
+/// Host name without `.local` suffix.
+pub fn default_server_name() -> str needs { PlatformSys } {
+    let host = system_hostname()
+    if host.ends_with(".local") {
+        host[0..host.len() - 6].clone()
+    } else {
+        host
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manual camelCase JSON codec for `settings.json` (100% compatible with Rust)
+// ---------------------------------------------------------------------------
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+pub fn encode_settings_json(s: Settings) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"formatVersion\":")
+    out.push_u64(s.format_version.to_u64())
+    out.push_str(",\"serverId\":")
+    push_json_str(mut out, s.server_id)
+    if s.name is .Some(n) {
+        out.push_str(",\"name\":")
+        push_json_str(mut out, n)
+    }
+    out.push_str(",\"sharedFolders\":[")
+    for i in 0..s.shared_folders.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = s.shared_folders[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, f.id)
+        out.push_str(",\"path\":")
+        push_json_str(mut out, f.path)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, f.name)
+        out.push_str(",\"volume\":{\"mountPoint\":")
+        push_json_str(mut out, f.volume.mount_point)
+        out.push_str(",\"removable\":")
+        out.push_str(if f.volume.removable { "true" } else { "false" })
+        out.push_str("}}")
+    }
+    out.push_str("],\"revs\":{\"counter\":")
+    out.push_u64(s.revs.counter)
+    out.push_str(",\"files\":{")
+    let fkeys = s.revs.files.keys_view()
+    for i in 0..fkeys.len() {
+        if i > 0 { out.push_byte(',') }
+        let fk = fkeys[i]
+        push_json_str(mut out, fk)
+        out.push_str(":{")
+        if s.revs.files.get_view(fk) is .Some(pm) {
+            let pkeys = pm.keys_view()
+            for j in 0..pkeys.len() {
+                if j > 0 { out.push_byte(',') }
+                let pk = pkeys[j]
+                push_json_str(mut out, pk)
+                out.push_byte(':')
+                out.push_u64(pm.lookup(pk) ?? 0)
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+    if s.fsevents_event_id is .Some(eid) {
+        out.push_str(",\"fseventsEventId\":")
+        out.push_u64(eid)
+    }
+    out.push_str(",\"auth\":")
+    push_json_str(mut out, s.auth.as_str())
+    out.push_str(",\"pairing\":{")
+    let has_key = s.pairing.signing_key.is_some()
+    if s.pairing.signing_key is .Some(key) {
+        out.push_str("\"signingKey\":")
+        push_json_str(mut out, key)
+        out.push_byte(',')
+    }
+    let _ = has_key
+    out.push_str("\"devices\":[")
+    for i in 0..s.pairing.devices.len() {
+        if i > 0 { out.push_byte(',') }
+        let d = s.pairing.devices[i]
+        out.push_str("{\"clientId\":")
+        push_json_str(mut out, d.client_id)
+        out.push_str(",\"clientName\":")
+        push_json_str(mut out, d.client_name)
+        out.push_str(",\"app\":")
+        push_json_str(mut out, d.app)
+        out.push_str(",\"platform\":")
+        push_json_str(mut out, d.platform)
+        out.push_str(",\"tokenHash\":")
+        push_json_str(mut out, d.token_hash)
+        out.push_str(",\"generation\":")
+        out.push_u64(d.generation)
+        out.push_str(",\"pairedAt\":")
+        out.push_u64(d.paired_at)
+        out.push_str(",\"revoked\":")
+        out.push_str(if d.revoked { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("]},\"keepAwake\":")
+    out.push_str(if s.keep_awake { "true" } else { "false" })
+    out.push_byte('}')
+    let raw = out.to_str() ?? "{}"
+    std.json.format_pretty(raw) catch { _ => raw }
+}
+
+pub fn parse_settings_json(text: str) -> Settings fails { ServerError } {
+    try {
+        parse_settings_cursor(text)?
+    } catch {
+        std.json.Bad { .. } => fail ServerError.new("invalid JSON")
+        ServerError { message } => fail ServerError { message }
+    }
+}
+
+priv fn parse_settings_cursor(text: str) -> Settings fails { std.json.Bad, ServerError } {
+    let root = std.json.Cursor.new(text)
+    if root.kind()? != .Object {
+        fail ServerError.new("settings root must be a JSON object")
+    }
+    let format_version = root.u64_or("formatVersion", 1)?
+    let .Some(server_id) = root.opt_str("serverId")? else {
+        fail ServerError.new("missing serverId")
+    }
+    let name = root.opt_str("name")?
+    let shared_folders: Vec<SharedFolderSettings> = []
+    if root.opt_field("sharedFolders")? is .Some(fcur0) {
+        let fcur = fcur0
+        while fcur.next_elem()? is .Some(item) {
+            let id = item.str_or("id", "")?
+            let path = item.str_or("path", "")?
+            let fname = item.str_or("name", "")?
+            let mp: str = ""
+            let rem: bool = false
+            if item.opt_field("volume")? is .Some(vol) {
+                mp = vol.str_or("mountPoint", "")?
+                rem = vol.bool_or("removable", false)?
+            }
+            shared_folders.push(SharedFolderSettings {
+                id
+                path
+                name: fname
+                volume: VolumeIdentity { mount_point: mp, removable: rem }
+            })
+        }
+    }
+    let revs = RevSettings {}
+    if root.opt_field("revs")? is .Some(ro) {
+        revs.counter = ro.u64_or("counter", 0)?
+        if ro.opt_field("files")? is .Some(fo0) {
+            let fo = fo0
+            while fo.next_field()? is .Some(fentry) {
+                let fk = fentry.key_str()?
+                let pcur = fentry.value
+                let inner_map: Map<str, u64> = Map.new()
+                while pcur.next_field()? is .Some(pentry) {
+                    let pk = pentry.key_str()?
+                    let pv = pentry.value.as_u64()?
+                    inner_map.insert(move pk, pv)
+                }
+                revs.files.insert(move fk, move inner_map)
+            }
+        }
+    }
+    let fsevents_event_id = root.opt_u64("fseventsEventId")?
+    let auth = AuthMode.from_str(root.str_or("auth", "none")?)
+    let pairing = PairingSettings {}
+    if root.opt_field("pairing")? is .Some(po) {
+        pairing.signing_key = po.opt_str("signingKey")?
+        if po.opt_field("devices")? is .Some(dcur0) {
+            let dcur = dcur0
+            while dcur.next_elem()? is .Some(d) {
+                pairing.devices.push(PairedDevice {
+                    client_id: d.str_or("clientId", "")?
+                    client_name: d.str_or("clientName", "")?
+                    app: d.str_or("app", "")?
+                    platform: d.str_or("platform", "")?
+                    token_hash: d.str_or("tokenHash", "")?
+                    generation: d.u64_or("generation", 1)?
+                    paired_at: d.u64_or("pairedAt", 0)?
+                    revoked: d.bool_or("revoked", false)?
+                })
+            }
+        }
+    }
+    let keep_awake = root.bool_or("keepAwake", false)?
+    Settings {
+        format_version: format_version.to_u32()
+        server_id
+        name
+        shared_folders
+        revs
+        fsevents_event_id
+        auth
+        pairing
+        keep_awake
+    }
+}

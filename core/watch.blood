@@ -1,0 +1,105 @@
+namespace minimoon
+
+/// What the file watcher reported (MMP v1 §5 `rev` & §8 change detection).
+@derive(Eq, Show)
+pub enum WatchEvent {
+    Changed { path: str, write: bool }
+    Rescan { path: str }
+    HistoryDone
+}
+
+@derive(Eq, Show)
+pub struct WatchBatch {
+    pub events: Vec<WatchEvent> = []
+    pub latest_event_id: Option<u64> = .None
+}
+
+/// Handle to a running macOS FSEvents stream (no-op on platforms without FSEvents).
+pub linear struct FsWatcher {
+    priv handle: u64
+}
+
+pub fn FsWatcher.current_event_id() -> Option<u64> needs { PlatformSys } {
+    let id = PlatformSys.fsevents_current_id()
+    if id == 0 { .None } else { .Some(id) }
+}
+
+pub fn FsWatcher.start(roots: [str], since: Option<u64>) -> FsWatcher needs { PlatformSys } {
+    if roots.is_empty() {
+        return FsWatcher { handle: 0 }
+    }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..roots.len() {
+        buf.push_str(roots[i])
+        buf.push_byte(0)
+    }
+    let handle = PlatformSys.fsevents_start(buf, since ?? 0)
+    FsWatcher { handle }
+}
+
+pub fn FsWatcher.is_active(w: FsWatcher) -> bool {
+    w.handle != 0
+}
+
+pub fn FsWatcher.poll(w: FsWatcher) -> WatchBatch needs { PlatformSys } {
+    let batch = WatchBatch {}
+    if w.handle == 0 {
+        return batch
+    }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = PlatformSys.fsevents_poll(w.handle, mut buf.slice_mut(0, 65536))
+    if n <= 8 {
+        return batch
+    }
+    let total = n.to_u64()
+    let data = buf.view_range(0, total)
+    let latest = std.bytes.load_u64_le(data, 0)
+    if latest != 0 {
+        batch.latest_event_id = .Some(latest)
+    }
+    let pos: u64 = 8
+    while pos + 5 <= total {
+        let kind = data[pos]
+        let plen = std.bytes.load_u32_le(data, pos + 1).to_u64()
+        pos += 5
+        if pos + plen > total { break }
+        let path = std.text.from_utf8_lossy(data[pos..pos + plen])
+        pos += plen
+        match kind {
+            1 => batch.events.push(.Changed { path, write: false })
+            2 => batch.events.push(.Changed { path, write: true })
+            3 => batch.events.push(.Rescan { path })
+            4 => batch.events.push(.HistoryDone)
+            _ => ()
+        }
+    }
+    batch
+}
+
+pub fn FsWatcher.stop(move w: FsWatcher) needs { PlatformSys } {
+    let FsWatcher { handle } = move w
+    if handle != 0 {
+        PlatformSys.fsevents_stop(handle)
+    }
+}
+
+/// Handle to macOS DiskArbitration volume monitor.
+pub linear struct VolumeMonitor {
+    priv handle: u64
+}
+
+pub fn VolumeMonitor.start() -> VolumeMonitor needs { PlatformSys } {
+    VolumeMonitor { handle: PlatformSys.volume_monitor_start() }
+}
+
+pub fn VolumeMonitor.poll_changed(m: VolumeMonitor) -> bool needs { PlatformSys } {
+    if m.handle == 0 { return false }
+    PlatformSys.volume_monitor_poll(m.handle) != 0
+}
+
+pub fn VolumeMonitor.stop(move m: VolumeMonitor) needs { PlatformSys } {
+    let VolumeMonitor { handle } = move m
+    if handle != 0 {
+        PlatformSys.volume_monitor_stop(handle)
+    }
+}

@@ -1,0 +1,779 @@
+namespace audio_metadata
+
+test "overflow safety: id3v2.3 huge extended header, duration clamp, mul_div, f80" {
+    // ID3v2.3 header with extended header flag and body_size = 0xFFFF_FFFE
+    let id3_bad = std.bytes.Bytes.new()
+    id3_bad.push_str("ID3")
+    id3_bad.push_byte(3)
+    id3_bad.push_byte(0)
+    id3_bad.push_byte(0x40) // extended header
+    id3_bad.push_u32_be(0x0000_0040)
+    id3_bad.push_u32_be(0xFFFF_FFFE)
+    for _ in 0..16 { id3_bad.push_byte(0) }
+    let c = audio_metadata.internal.Cursor.new(id3_bad.view_of())
+    let res = try audio_metadata.id3v2.parse_header(mut c, id3_bad.view_of())
+    assert res.is_err()
+
+    // Duration clamping and overflow-safe mul_div
+    let d = audio_metadata.internal.duration_from_millis_clamped(std.u64.MAX)
+    assert d.ns > 0
+    let md = audio_metadata.internal.mul_div_round_u64(std.u64.MAX, 1000, 48000)
+    assert md > 0
+
+    // f80 overflow (shift = 961 with MSB set -> would overflow f64 to +Inf)
+    let f80_overflow: [u8; 10] = [0x44, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0]
+    assert audio_metadata.internal.f80_be_to_positive_f64(f80_overflow).is_none()
+
+    // f80 valid 48000 Hz: exp = 16383 + 15 = 16398 = 0x400E, mantissa = 48000 << (63 - 15) = 0xBB80 << 48
+    let f80_48k: [u8; 10] = [0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0]
+    let .Some(sr) = audio_metadata.internal.f80_be_to_positive_f64(f80_48k) else { assert false; return }
+    assert (sr + 0.5).to_u32() == 48000
+}
+
+test "mp4 extended data subatom does not underflow, gnre high byte, and covr alloc limit" {
+    // Extended-size `data` subatom (len_raw = 1, extended len = 16 -> 0 payload bytes left)
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_be(8 + 16)
+    buf.push_bytes([0xA9, 'n', 'a', 'm'])
+    buf.push_u32_be(1)
+    buf.push_str("data")
+    buf.push_u64_be(16)
+    let strict_res = try audio_metadata.mp4.parse_ilst(
+        buf.view_of(),
+        0,
+        buf.len(),
+        ParseOptions.new().with_parsing_mode(.Strict)
+    )
+    assert strict_res.is_err()
+    let relaxed_tag = audio_metadata.mp4.parse_ilst(
+        buf.view_of(),
+        0,
+        buf.len(),
+        ParseOptions.new().with_parsing_mode(.BestAttempt)
+    )?
+    assert relaxed_tag.is_empty()
+
+    // gnre with [0x01, 0x01] (= 257, out of range) must NOT become Blues
+    let gnre_buf = std.bytes.Bytes.new()
+    gnre_buf.push_u32_be(8 + 16 + 2)
+    gnre_buf.push_str("gnre")
+    gnre_buf.push_u32_be(16 + 2)
+    gnre_buf.push_str("data")
+    gnre_buf.push_u32_be(0)
+    gnre_buf.push_u32_be(0)
+    gnre_buf.push_bytes([0x01, 0x01])
+    let gnre_ilst = audio_metadata.mp4.parse_ilst(gnre_buf.view_of(), 0, gnre_buf.len(), ParseOptions.new())?
+    assert gnre_ilst.to_tag().genre().is_none()
+
+    // covr enforces max_allocation_size
+    let covr_buf = std.bytes.Bytes.new()
+    covr_buf.push_u32_be(8 + 16 + 16)
+    covr_buf.push_str("covr")
+    covr_buf.push_u32_be(16 + 16)
+    covr_buf.push_str("data")
+    covr_buf.push_u32_be(14)
+    covr_buf.push_u32_be(0)
+    for _ in 0..16 { covr_buf.push_byte(0x41) }
+    let covr_res = try audio_metadata.mp4.parse_ilst(
+        covr_buf.view_of(),
+        0,
+        covr_buf.len(),
+        ParseOptions.new().with_max_allocation_size(8)
+    )
+    assert covr_res.is_err()
+}
+
+test "id3v2.4 single unsynchronisation, v2.3 large compressed frame, extended header update flag, genres, and upgrades" {
+    // 1. ID3v2.4 with BOTH tag unsync flag (0x80) and frame unsync flag (0x0002):
+    //    literal [0xFF, 0x00] encoded as [0xFF, 0x00, 0x00] in PRIV frame must decode to [0xFF, 0x00]
+    let v24_body = std.bytes.Bytes.new()
+    let priv_raw: [u8; 6] = ['x', 0x00, 0xFF, 0x00, 0x00, 0x42]
+    v24_body.push_str("PRIV")
+    v24_body.push_u32_be(6)
+    v24_body.push_u16_be(0x0002) // frame unsync
+    v24_body.push_bytes(priv_raw)
+
+    let v24 = std.bytes.Bytes.new()
+    v24.push_str("ID3")
+    v24.push_byte(4)
+    v24.push_byte(0)
+    v24.push_byte(0x80) // tag unsync
+    v24.push_u32_be(v24_body.len().to_u32())
+    v24.push_bytes(v24_body.view_of())
+
+    let c24 = audio_metadata.internal.Cursor.new(v24.view_of())
+    let h24 = audio_metadata.id3v2.parse_header(mut c24, v24.view_of())?
+    let t24 = audio_metadata.id3v2.parse(mut c24, v24.view_of(), h24, ParseOptions.new())?
+    assert t24.len() == 1
+    let .Private { data: pdata, .. } = t24.frames[0] else { assert false; return }
+    assert pdata.len() == 3
+    assert pdata[0] == 0xFF && pdata[1] == 0x00 && pdata[2] == 0x42
+
+    // 2. ID3v2.3 compressed frame > 128 bytes (non-synchsafe u32 decompressed size) + grouping flag
+    let big_text = std.bytes.Bytes.new()
+    big_text.push_byte(3) // UTF-8
+    for _ in 0..200 { big_text.push_byte('A') }
+    let zbig = std.compress.deflate.deflate_zlib(big_text.view_of())
+    let v23_body = std.bytes.Bytes.new()
+    v23_body.push_str("TIT2")
+    v23_body.push_u32_be((4 + 1 + zbig.len()).to_u32())
+    v23_body.push_u16_be(0x0080 | 0x0020) // compression + grouping
+    v23_body.push_u32_be(201) // regular BE u32 (> 127)
+    v23_body.push_byte(0x07) // group id
+    v23_body.push_bytes(zbig.view_of())
+
+    let v23 = std.bytes.Bytes.new()
+    v23.push_str("ID3")
+    v23.push_byte(3)
+    v23.push_byte(0)
+    v23.push_byte(0)
+    let sz23 = v23_body.len().to_u32()
+    v23.push_u32_be((sz23 & 0x7F) | (((sz23 >> 7) & 0x7F) << 8))
+    v23.push_bytes(v23_body.view_of())
+    let c23 = audio_metadata.internal.Cursor.new(v23.view_of())
+    let h23 = audio_metadata.id3v2.parse_header(mut c23, v23.view_of())?
+    let t23 = audio_metadata.id3v2.parse(mut c23, v23.view_of(), h23, ParseOptions.new())?
+    let .Some(title23) = t23.to_tag().title() else { assert false; return }
+    assert title23.len() == 200
+
+    // 3. ID3v2.4 NUL-separated parenthesized genres
+    let gs = audio_metadata.id3v2.parse_genres("(17)\0(32)")
+    assert gs.len() == 2
+    assert gs[0] == "Rock"
+    assert gs[1] == "Classical"
+
+    // 4. ID3v2.2 frame upgrades TOA -> TOPE, TXT -> TEXT
+    assert audio_metadata.id3v2.upgrade_id3v22_id("TOA") == .Some("TOPE")
+    assert audio_metadata.id3v2.upgrade_id3v22_id("TXT") == .Some("TEXT")
+}
+
+test "ape MOVEMENTTOTAL maps to MovementTotal and not MovementNumber" {
+    let ape = audio_metadata.ape.Tag.new()
+    ape.insert(audio_metadata.ape.Item { key: "MOVEMENT", value: .Text { value: "2" } })
+    ape.insert(audio_metadata.ape.Item { key: "MOVEMENTTOTAL", value: .Text { value: "4" } })
+    let tag = ape.to_tag()
+    assert tag.get_string(.MovementNumber) == .Some("2")
+    assert tag.get_string(.MovementTotal) == .Some("4")
+}
+
+test "picture info from_png grayscale+alpha and minimal SOF0 jpeg" {
+    // Minimal PNG header: 8B sig + 4B len(13) + "IHDR" + width(100) + height(50) + depth(8) + color_type(4 = gray+alpha)
+    let png = std.bytes.Bytes.new()
+    png.push_bytes([0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A])
+    png.push_u32_be(13)
+    png.push_str("IHDR")
+    png.push_u32_be(100)
+    png.push_u32_be(50)
+    png.push_byte(8)
+    png.push_byte(4)
+    let pinfo = PictureInformation.from_png(png.view_of())?
+    assert pinfo.width == 100
+    assert pinfo.height == 50
+    assert pinfo.color_depth == 16
+
+    // Minimal JPEG with SOI immediately followed by SOF0 (no APP0 segment)
+    let jpg = std.bytes.Bytes.new()
+    jpg.push_bytes([0xFF, 0xD8, 0xFF, 0xC0])
+    jpg.push_u16_be(11) // length includes 2B length + 6B header + 3B component
+    jpg.push_byte(8) // precision
+    jpg.push_u16_be(240) // height
+    jpg.push_u16_be(320) // width
+    jpg.push_byte(3) // components
+    jpg.push_bytes([0, 0, 0])
+    let jinfo = PictureInformation.from_jpeg(jpg.view_of())?
+    assert jinfo.width == 320
+    assert jinfo.height == 240
+    assert jinfo.color_depth == 24
+}
+
+test "utf16 empty NUL frame, strict timestamp verify, and vorbis tracktotal dedup" {
+    // Empty NUL-only UTF-16 frame decodes to ""
+    let nul_u16: [u8; 2] = [0x00, 0x00]
+    let c = audio_metadata.internal.Cursor.new(nul_u16)
+    let dec = audio_metadata.internal.decode_text(
+        mut c,
+        nul_u16,
+        audio_metadata.internal.TextDecodeOptions.new().with_encoding(.UTF16)
+    )?
+    assert dec.content == ""
+
+    // Strict timestamp rejects month 0
+    let bad_ts = try Timestamp.parse("2024-00-01", .Strict)
+    assert bad_ts.is_err()
+
+    // Vorbis TRACKNUMBER=3/12 followed by TRACKTOTAL=12 does not duplicate TrackTotal
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(1)
+    raw.push_str("v")
+    raw.push_u32_le(2)
+    raw.push_u32_le(16)
+    raw.push_str("TRACKNUMBER=3/12")
+    raw.push_u32_le(13)
+    raw.push_str("TRACKTOTAL=12")
+    let vc = audio_metadata.ogg.read_vorbis_comments(raw.view_of(), ParseOptions.new())?
+    let tag = vc.to_tag()
+    assert tag.get_strings(.TrackTotal).len() == 1
+    assert tag.track() == .Some(3)
+    assert tag.track_total() == .Some(12)
+}
+
+test "wavpack multichannel 1B/6B/7B, custom sample rate persistence, and stream_length bound" {
+    // Helper-style inline test: Block 1 has custom sample rate (ID_SAMPLE_RATE = 0x27, rate = 96000)
+    // and 6-byte ID_MULTICHANNEL (0x0D: count=6, mask=0x0000003F).
+    // Block 2 (non-initial, non-final -> actually final) has standard sr_idx=0 (6000 Hz) in header;
+    // must NOT overwrite Block 1's custom 96000 Hz sample rate.
+    let wv = std.bytes.Bytes.new()
+
+    // Block 1: 32-byte header + meta (ID_SAMPLE_RATE: 2 + 4 = 6B, ID_MULTICHANNEL: 2 + 6 = 8B -> 14B)
+    wv.push_str("wvpk")
+    wv.push_u32_le(24 + 14) // ckSize = 24 + 14
+    wv.push_u16_le(0x0410) // version 4
+    wv.push_u16_le(0) // block_index_u8 / total_samples_u8
+    wv.push_u32_le(96000) // total_samples (1s at 96kHz)
+    wv.push_u32_le(0) // block_index
+    wv.push_u32_le(48000) // block_samples
+    // flags: initial=0x800, not-final=0, sr_idx=15 (custom = 0x0780_0000), stereo (mono=0)
+    wv.push_u32_le(0x0000_0800 | (15 << 23))
+    wv.push_u32_le(0) // crc
+    // Meta 1: ID_SAMPLE_RATE (0x27) | ID_ODD_SIZE(0x40)=0x67, words=2 (4 bytes, 3 actual bytes = 96000 = 0x017700)
+    wv.push_byte(0x27 | 0x40)
+    wv.push_byte(2)
+    wv.push_bytes([0x00, 0x77, 0x01, 0x00])
+    // Meta 2: ID_MULTICHANNEL (0x0D), words=3 (6 bytes, WavPack 5 extended):
+    // b0=(300-1)&0xFF=0x2B, b1=0, b2=0x01 (channels=300), b3..b6=24-bit LE mask 0x00003F
+    wv.push_byte(0x0D)
+    wv.push_byte(3)
+    wv.push_bytes([0x2B, 0x00, 0x01, 0x3F, 0x00, 0x00])
+
+    // Block 2: final block (0x1000) with standard sr_idx=0 in flags (must not overwrite 96000 Hz)
+    wv.push_str("wvpk")
+    wv.push_u32_le(24) // ckSize = 24 (no metadata)
+    wv.push_u16_le(0x0410)
+    wv.push_u16_le(0)
+    wv.push_u32_le(96000)
+    wv.push_u32_le(48000)
+    wv.push_u32_le(48000)
+    wv.push_u32_le(0x0000_1000) // final block, sr_idx = 0
+    wv.push_u32_le(0)
+
+    let parsed = audio_metadata.wavpack.read(wv.view_of(), ParseOptions.new())?
+    assert parsed.properties.sample_rate == 96000
+    assert parsed.properties.channels == 300
+    assert parsed.properties.to_file_properties().channels == .Some(255)
+    assert parsed.properties.channel_mask == audio_metadata.ChannelMask.new(0x3F)
+
+    // 2-block WavPack with 1-byte ID_MULTICHANNEL (count=3, odd size -> 2 bytes in stream)
+    let wv1 = std.bytes.Bytes.new()
+    wv1.push_str("wvpk")
+    wv1.push_u32_le(24 + 4)
+    wv1.push_u16_le(0x0410)
+    wv1.push_u16_le(0)
+    wv1.push_u32_le(44100)
+    wv1.push_u32_le(0)
+    wv1.push_u32_le(44100)
+    wv1.push_u32_le(0x0000_0800 | (8 << 23)) // initial, not final, 44100 Hz
+    wv1.push_u32_le(0)
+    wv1.push_byte(0x0D | 0x40) // ID_MULTICHANNEL | ID_ODD_SIZE
+    wv1.push_byte(1) // 1 word = 2 bytes, odd -> actual size 1 byte
+    wv1.push_bytes([3, 0])
+    // Block 2 (final)
+    wv1.push_str("wvpk")
+    wv1.push_u32_le(24)
+    wv1.push_u16_le(0x0410)
+    wv1.push_u16_le(0)
+    wv1.push_u32_le(44100)
+    wv1.push_u32_le(0)
+    wv1.push_u32_le(44100)
+    wv1.push_u32_le(0x0000_1000 | (8 << 23)) // final
+    wv1.push_u32_le(0)
+    let parsed1 = audio_metadata.wavpack.read(wv1.view_of(), ParseOptions.new())?
+    assert parsed1.properties.channels == 3
+}
+
+test "id3v2.3 encrypted/compressed frames, unsynced ext header, dirty footer bit, repeatable WOAR, empty TXXX" {
+    // 1. ID3v2.3 with tag unsync (0x80) + ext header (0x40) + dirty bit 4 (0x10 -> NOT a footer in v2.3!)
+    //    Extended header has 0xFF 0x00 0x00 which unsyncs to 0xFF 0x00 inside CRC/padding;
+    //    Followed by:
+    //    - uncompressed encrypted frame (flag 0x0040, no DLI, 1-byte enc method + 3-byte cipher)
+    //    - compressed+encrypted frame (flag 0x00C0, 4B DLI + 1B enc method + non-zlib garbage)
+    //    - two distinct WOAR frames (both must be preserved)
+    //    - empty UTF-16 TXXX frame ([0x01, 0x00, 0x00, 0x00, 0x00])
+    let body = std.bytes.Bytes.new()
+    // v2.3 extended header (size=6: 2B flags=0, 4B padding=0, plus an unsynced 0xFF 0x00 in flags? Use size=6, flags=0x0000, pad=0x00000000)
+    // Put 0xFF 0x00 0x01 inside ext_header padding so raw size=6 becomes 7 bytes before unsync!
+    body.push_u32_be(6) // ext header size (6)
+    body.push_u16_be(0) // ext flags (no CRC)
+    body.push_bytes([0x00, 0x00, 0xFF, 0x00, 0x01]) // unsynced 4-byte padding -> decodes to [0, 0, 0xFF, 0x01]
+
+    // Frame A: uncompressed encrypted TIT2 (flag 0x0040, len=4: method=0x22 + 3 bytes)
+    body.push_str("TIT2")
+    body.push_u32_be(4)
+    body.push_u16_be(0x0040)
+    body.push_bytes([0x22, 0xAA, 0xBB, 0xCC])
+
+    // Frame B: compressed + encrypted TALB (flag 0x00C0, len=8: 4B DLI + 1B method + 3B non-zlib ciphertext)
+    body.push_str("TALB")
+    body.push_u32_be(8)
+    body.push_u16_be(0x00C0)
+    body.push_u32_be(100)
+    body.push_bytes([0x33, 0xDE, 0xAD, 0xBE])
+
+    // Frame C1 & C2: two distinct WOAR URL frames
+    body.push_str("WOAR")
+    body.push_u32_be(11)
+    body.push_u16_be(0)
+    body.push_str("https://a.x")
+    body.push_str("WOAR")
+    body.push_u32_be(11)
+    body.push_u16_be(0)
+    body.push_str("https://b.x")
+
+    // Frame D: empty UTF-16 TXXX
+    body.push_str("TXXX")
+    body.push_u32_be(5)
+    body.push_u16_be(0)
+    body.push_bytes([0x01, 0x00, 0x00, 0x00, 0x00])
+
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("ID3")
+    raw.push_byte(3) // v2.3
+    raw.push_byte(0)
+    raw.push_byte(0x80 | 0x40 | 0x10) // unsync + ext header + dirty bit 4 (must NOT be footer in v2.3)
+    let bsz = body.len().to_u32()
+    raw.push_u32_be((bsz & 0x7F) | (((bsz >> 7) & 0x7F) << 8))
+    raw.push_bytes(body.view_of())
+
+    let c = audio_metadata.internal.Cursor.new(raw.view_of())
+    let hdr = audio_metadata.id3v2.parse_header(mut c, raw.view_of())?
+    assert !hdr.flags.footer
+    let tag = audio_metadata.id3v2.parse(mut c, raw.view_of(), hdr, ParseOptions.new())?
+    // Expect 2 encrypted Binary frames + 2 WOAR frames + 1 TXXX frame = 5 frames
+    assert tag.len() == 5
+    let generic = tag.to_tag()
+    let urls: Vec<str> = []
+    for i in 0..generic.items.len() {
+        if generic.items[i].item_key == .TrackArtistUrl {
+            if generic.items[i].item_value is .Locator { value } {
+                urls.push(value.clone())
+            }
+        }
+    }
+    assert urls.len() == 2
+    assert urls[0] == "https://a.x"
+    assert urls[1] == "https://b.x"
+}
+
+test "flac picture type > 255 maps to Other instead of truncating" {
+    let blk = std.bytes.Bytes.new()
+    blk.push_u32_be(0x103) // 259 -> low byte is 3 (CoverFront), must map to .Other!
+    blk.push_u32_be(9)
+    blk.push_str("image/png")
+    blk.push_u32_be(0) // desc
+    blk.push_u32_be(0)
+    blk.push_u32_be(0)
+    blk.push_u32_be(0)
+    blk.push_u32_be(0)
+    blk.push_u32_be(4)
+    blk.push_bytes([1, 2, 3, 4])
+    let pair = Picture.from_flac_bytes(blk.view_of(), false, .BestAttempt)?
+    assert pair.0.pic_type == .Other
+}
+
+test "mp4 quicktime ints, 4-byte trkn, rate popularimeter, and esds optional flags" {
+    // 1. ilst with 4-byte trkn, Signed8BitInteger (65) rtng, Unsigned8BitInteger (75) rate, Utf8Sort (4) title
+    let ilst_buf = std.bytes.Bytes.new()
+
+    // trkn with 4-byte payload [0, 0, 0, 7]
+    ilst_buf.push_u32_be(8 + 16 + 4)
+    ilst_buf.push_str("trkn")
+    ilst_buf.push_u32_be(16 + 4)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(0) // Reserved
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_bytes([0, 0, 0, 7])
+
+    // rate with Unsigned8BitInteger (75) = 80 (4 stars)
+    ilst_buf.push_u32_be(8 + 16 + 1)
+    ilst_buf.push_str("rate")
+    ilst_buf.push_u32_be(16 + 1)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(75)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_byte(80)
+
+    // ©nam with Utf8Sort (4)
+    ilst_buf.push_u32_be(8 + 16 + 4)
+    ilst_buf.push_bytes([0xA9, 'n', 'a', 'm'])
+    ilst_buf.push_u32_be(16 + 4)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(4)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_str("Test")
+
+    let ilst = audio_metadata.mp4.parse_ilst(ilst_buf.view_of(), 0, ilst_buf.len(), ParseOptions.new())?
+    let tag = ilst.to_tag()
+    assert tag.track() == .Some(7)
+    assert tag.track_total().is_none()
+    assert tag.title() == .Some("Test")
+    let ratings = tag.ratings()
+    assert ratings.len() == 1
+    assert ratings[0].rating == .Four
+
+    // 2. Minimal MP4 with esds having ES_Descriptor URL_Flag (0x40) + OCRstreamFlag (0x20)
+    let esds = std.bytes.Bytes.new()
+    let esds_payload = std.bytes.Bytes.new()
+    esds_payload.push_u32_be(0) // version/flags
+    // ES_Descriptor (0x03) with ES_ID=1, flags=0x60 (URL + OCR), url="ab", OCR=0x0002
+    esds_payload.push_bytes([0x03, 28, 0x00, 0x01, 0x60, 2, 'a', 'b', 0x00, 0x02])
+    // DecoderConfigDescriptor (0x04), obj=0x40 (AAC), 8B skipped, avgBitrate=128000
+    esds_payload.push_bytes([0x04, 17, 0x40, 0, 0, 0, 0, 0, 0, 0, 0])
+    esds_payload.push_u32_be(128000)
+    // DecoderSpecificInfo (0x05): AudioObjectType=2 (LC), freq_idx=3 (48000), chan=2 -> 0x11 0x90
+    esds_payload.push_bytes([0x05, 2, 0x11, 0x90])
+    esds.push_u32_be((8 + esds_payload.len()).to_u32())
+    esds.push_str("esds")
+    esds.push_bytes(esds_payload.view_of())
+
+    let mp4a = std.bytes.Bytes.new()
+    mp4a.push_u32_be((8 + 28 + esds.len()).to_u32())
+    mp4a.push_str("mp4a")
+    for _ in 0..16 { mp4a.push_byte(0) }
+    mp4a.push_u16_be(2) // channels
+    mp4a.push_u16_be(16) // sample size
+    mp4a.push_u32_be(0) // pre_defined + reserved
+    mp4a.push_u32_be(44100 << 16) // placeholder sr in sample entry (overridden by esds 48000)
+    mp4a.push_bytes(esds.view_of())
+
+    let stsd = std.bytes.Bytes.new()
+    stsd.push_u32_be((8 + 8 + mp4a.len()).to_u32())
+    stsd.push_str("stsd")
+    stsd.push_u32_be(0)
+    stsd.push_u32_be(1)
+    stsd.push_bytes(mp4a.view_of())
+
+    let stbl = std.bytes.Bytes.new()
+    stbl.push_u32_be((8 + stsd.len()).to_u32())
+    stbl.push_str("stbl")
+    stbl.push_bytes(stsd.view_of())
+
+    let minf = std.bytes.Bytes.new()
+    minf.push_u32_be((8 + stbl.len()).to_u32())
+    minf.push_str("minf")
+    minf.push_bytes(stbl.view_of())
+
+    let mdhd = std.bytes.Bytes.new()
+    mdhd.push_u32_be(8 + 24)
+    mdhd.push_str("mdhd")
+    mdhd.push_u32_be(0) // ver 0
+    mdhd.push_u32_be(0)
+    mdhd.push_u32_be(0)
+    mdhd.push_u32_be(48000) // timescale
+    mdhd.push_u32_be(48000) // duration = 1s
+    mdhd.push_u32_be(0)
+
+    let hdlr = std.bytes.Bytes.new()
+    hdlr.push_u32_be(8 + 16)
+    hdlr.push_str("hdlr")
+    hdlr.push_u32_be(0)
+    hdlr.push_u32_be(0)
+    hdlr.push_str("soun")
+    hdlr.push_u32_be(0)
+
+    let mdia = std.bytes.Bytes.new()
+    mdia.push_u32_be((8 + mdhd.len() + hdlr.len() + minf.len()).to_u32())
+    mdia.push_str("mdia")
+    mdia.push_bytes(mdhd.view_of())
+    mdia.push_bytes(hdlr.view_of())
+    mdia.push_bytes(minf.view_of())
+
+    let trak = std.bytes.Bytes.new()
+    trak.push_u32_be((8 + mdia.len()).to_u32())
+    trak.push_str("trak")
+    trak.push_bytes(mdia.view_of())
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_u32_be((8 + trak.len()).to_u32())
+    moov.push_str("moov")
+    moov.push_bytes(trak.view_of())
+
+    let mp4_file = std.bytes.Bytes.new()
+    mp4_file.push_u32_be(16)
+    mp4_file.push_str("ftypM4A ")
+    mp4_file.push_u32_be(0)
+    mp4_file.push_bytes(moov.view_of())
+    // Empty mdat followed by real mdat
+    mp4_file.push_u32_be(8)
+    mp4_file.push_str("mdat")
+    mp4_file.push_u32_be(16)
+    mp4_file.push_str("mdat")
+    mp4_file.push_u64_be(0)
+
+    let parsed_mp4 = audio_metadata.mp4.read(mp4_file.view_of(), ParseOptions.new())?
+    assert parsed_mp4.properties.sample_rate == 48000
+    assert parsed_mp4.properties.channels == 2
+    assert parsed_mp4.properties.audio_bitrate == 128
+}
+
+test "wav 4-bit ADPCM with fact chunk and RIFF IRTD popularimeter" {
+    // Minimal 4-bit IMA ADPCM WAV (format_tag=0x0011, bits_per_sample=4) with fact chunk + INFO IRTD
+    let body = std.bytes.Bytes.new()
+    body.push_str("WAVE")
+    // fmt chunk (16 bytes)
+    body.push_str("fmt ")
+    body.push_u32_le(16)
+    body.push_u16_le(0x0011) // IMA ADPCM
+    body.push_u16_le(1) // mono
+    body.push_u32_le(44100) // sample_rate
+    body.push_u32_le(22050) // bytes_per_second
+    body.push_u16_le(256) // block_align
+    body.push_u16_le(4) // bits_per_sample (NOT multiple of 8!)
+    // fact chunk
+    body.push_str("fact")
+    body.push_u32_le(4)
+    body.push_u32_le(44100) // 1 second
+    // data chunk
+    body.push_str("data")
+    body.push_u32_le(16)
+    for _ in 0..16 { body.push_byte(0) }
+    // LIST INFO with IRTD=100 (5 stars)
+    body.push_str("LIST")
+    body.push_u32_le(4 + 8 + 4)
+    body.push_str("INFO")
+    body.push_str("IRTD")
+    body.push_u32_le(4)
+    body.push_bytes(['1', '0', '0', 0])
+
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le(body.len().to_u32())
+    wav.push_bytes(body.view_of())
+
+    let parsed = audio_metadata.wav.read(wav.view_of(), ParseOptions.new())?
+    assert parsed.properties.bit_depth == 4
+    assert parsed.properties.duration.ns / 1_000_000 == 1000
+    let .Some(riff) = parsed.riff_info_tag else { assert false; return }
+    let ratings = riff.to_tag().ratings()
+    assert ratings.len() == 1
+    assert ratings[0].rating == .Five
+}
+
+test "ogg multiplexed stream serial filtering, opus mapping_family 255, probe multi-tag, and Tag.date fallback" {
+    // Build an Opus stream with an interleaved foreign Ogg page (serial=99) between OpusHead (serial=1) and OpusTags (serial=1)
+    let ogg = std.bytes.Bytes.new()
+    // Page 0 (serial=1): OpusHead with mapping_family=255, channels=2
+    ogg.push_str("OggS")
+    ogg.push_byte(0) // version
+    ogg.push_byte(0x02) // BOS
+    ogg.push_u64_le(0) // abgp
+    ogg.push_u32_le(1) // serial 1
+    ogg.push_u32_le(0) // seq 0
+    ogg.push_u32_le(0) // crc
+    ogg.push_byte(1) // 1 segment
+    ogg.push_byte(19) // 19 bytes
+    ogg.push_str("OpusHead")
+    ogg.push_byte(1) // version
+    ogg.push_byte(2) // channels
+    ogg.push_u16_le(0) // pre_skip
+    ogg.push_u32_le(48000) // input sr
+    ogg.push_u16_le(0) // gain
+    ogg.push_byte(255) // mapping_family = 255 (channel_mask must be .None)
+
+    // Interleaved foreign page (serial=99)
+    ogg.push_str("OggS")
+    ogg.push_byte(0)
+    ogg.push_byte(0x02)
+    ogg.push_u64_le(0)
+    ogg.push_u32_le(99) // foreign serial!
+    ogg.push_u32_le(0)
+    ogg.push_u32_le(0)
+    ogg.push_byte(1)
+    ogg.push_byte(4)
+    ogg.push_str("JUNK")
+
+    // Page 1 (serial=1): OpusTags with TITLE=MuxOK
+    let vc_pkt = std.bytes.Bytes.new()
+    vc_pkt.push_str("OpusTags")
+    vc_pkt.push_u32_le(1)
+    vc_pkt.push_str("v")
+    vc_pkt.push_u32_le(1)
+    vc_pkt.push_u32_le(11)
+    vc_pkt.push_str("TITLE=MuxOK")
+    ogg.push_str("OggS")
+    ogg.push_byte(0)
+    ogg.push_byte(0x04) // EOS
+    ogg.push_u64_le(48000) // 1s
+    ogg.push_u32_le(1) // serial 1
+    ogg.push_u32_le(1)
+    ogg.push_u32_le(0)
+    ogg.push_byte(1)
+    ogg.push_byte(vc_pkt.len().to_u8())
+    ogg.push_bytes(vc_pkt.view_of())
+
+    let opus = audio_metadata.ogg.read_opus(ogg.view_of(), ParseOptions.new())?
+    assert opus.properties.channel_mask.is_none()
+    let .Some(vc) = opus.vorbis_comments_tag else { assert false; return }
+    assert vc.to_tag().title() == .Some("MuxOK")
+
+    // Probe detects FLAC preceded by two consecutive ID3v2 tags, and APE preceded by leading APETAGEX
+    let multi_id3 = std.bytes.Bytes.new()
+    multi_id3.push_str("ID3")
+    multi_id3.push_bytes([3, 0, 0, 0, 0, 0, 0])
+    multi_id3.push_str("ID3")
+    multi_id3.push_bytes([4, 0, 0, 0, 0, 0, 0])
+    multi_id3.push_str("fLaC")
+    assert guess_file_type_from_bytes(multi_id3.view_of(), 1024) == .Some(.Flac)
+
+    let leading_ape = std.bytes.Bytes.new()
+    leading_ape.push_str("APETAGEX")
+    leading_ape.push_u32_le(2000)
+    leading_ape.push_u32_le(0) // header-only (no footer, 0 items)
+    leading_ape.push_u32_le(0)
+    leading_ape.push_u32_le(0xC000_0000) // header present + no footer
+    leading_ape.push_u64_le(0)
+    leading_ape.push_str("MAC ")
+    assert guess_file_type_from_bytes(leading_ape.view_of(), 1024) == .Some(.Ape)
+
+    // Tag.date() falls back to Year when RecordingDate is unparseable
+    let t = Tag.new(.VorbisComments)
+    t.push_text(.RecordingDate, "not-a-date")
+    t.push_text(.Year, "2024")
+    assert t.year() == .Some(2024)
+}
+
+test "pass3 regressions: multi-id3 flac, utf16 odd terminated, ogg 0-seg eos, wavpack dsd order, tipl nul padding, ape channels u16" {
+    // 1. FLAC preceded by two consecutive ID3v2 tags parses cleanly via read_from_bytes
+    let multi_flac = std.bytes.Bytes.new()
+    // ID3v2 #1: TIT2="One"
+    multi_flac.push_str("ID3")
+    multi_flac.push_bytes([3, 0, 0, 0, 0, 0, 14])
+    multi_flac.push_str("TIT2")
+    multi_flac.push_u32_be(4)
+    multi_flac.push_u16_be(0)
+    multi_flac.push_bytes([0, 'O', 'n', 'e'])
+    // ID3v2 #2: TALB="Two"
+    multi_flac.push_str("ID3")
+    multi_flac.push_bytes([3, 0, 0, 0, 0, 0, 14])
+    multi_flac.push_str("TALB")
+    multi_flac.push_u32_be(4)
+    multi_flac.push_u16_be(0)
+    multi_flac.push_bytes([0, 'T', 'w', 'o'])
+    // Minimal fLaC + STREAMINFO (last_block=1, type=0, len=34)
+    multi_flac.push_str("fLaC")
+    multi_flac.push_u32_be(0x8000_0022)
+    for _ in 0..10 { multi_flac.push_byte(0) }
+    // sr=44100 (0xAC44), ch=2 (1), bps=16 (15), total_hi=0 -> (0xAC44 << 12) | (1 << 9) | (15 << 4)
+    multi_flac.push_u32_be((44100 << 12) | (1 << 9) | (15 << 4))
+    multi_flac.push_u32_be(44100) // 1s
+    for _ in 0..16 { multi_flac.push_byte(0) }
+    let tf = read_from_bytes(multi_flac.view_of())?
+    assert tf.file_type == .Flac
+    let .Some(id3_t) = tf.tag(.Id3v2) else { assert false; return }
+    assert id3_t.title() == .Some("One")
+    assert id3_t.album() == .Some("Two")
+
+    // 2. Odd-length unterminated UTF-16 fails instead of dropping the trailing byte
+    let odd_u16: [u8; 3] = [0xFF, 0xFE, 0x41]
+    let uc = audio_metadata.internal.Cursor.new(odd_u16)
+    let odd_res = try audio_metadata.internal.decode_text(
+        mut uc,
+        odd_u16,
+        audio_metadata.internal.TextDecodeOptions.new().with_encoding(.UTF16).with_terminated(true)
+    )
+    assert odd_res.is_err()
+    assert uc.is_empty()
+
+    // 3. Ogg 0-segment EOS page carries final granule position
+    let ogg0 = std.bytes.Bytes.new()
+    ogg0.push_str("OggS")
+    ogg0.push_bytes([0, 0x02])
+    ogg0.push_u64_le(0)
+    ogg0.push_u32_le(7)
+    ogg0.push_u32_le(0)
+    ogg0.push_u32_le(0)
+    ogg0.push_bytes([1, 19])
+    ogg0.push_str("OpusHead")
+    ogg0.push_bytes([1, 2])
+    ogg0.push_u16_le(0)
+    ogg0.push_u32_le(48000)
+    ogg0.push_u16_le(0)
+    ogg0.push_byte(0)
+    // Page 1: OpusTags
+    let otags = std.bytes.Bytes.new()
+    otags.push_str("OpusTags")
+    otags.push_u32_le(0)
+    otags.push_u32_le(0)
+    ogg0.push_str("OggS")
+    ogg0.push_bytes([0, 0])
+    ogg0.push_u64_le(0)
+    ogg0.push_u32_le(7)
+    ogg0.push_u32_le(1)
+    ogg0.push_u32_le(0)
+    ogg0.push_bytes([1, otags.len().to_u8()])
+    ogg0.push_bytes(otags.view_of())
+    // Page 2: 0-segment EOS page with abgp = 96000 (2s at 48kHz)
+    ogg0.push_str("OggS")
+    ogg0.push_bytes([0, 0x04])
+    ogg0.push_u64_le(96000)
+    ogg0.push_u32_le(7)
+    ogg0.push_u32_le(2)
+    ogg0.push_u32_le(0)
+    ogg0.push_byte(0) // 0 segments!
+    let opus0 = audio_metadata.ogg.read_opus(ogg0.view_of(), ParseOptions.new())?
+    assert opus0.properties.duration.ns / 1_000_000 == 2000
+
+    // 4. WavPack ID_DSD before ID_NON_STANDARD_SAMPLE_RATE still multiplies the custom rate
+    let wv_dsd = std.bytes.Bytes.new()
+    wv_dsd.push_str("wvpk")
+    wv_dsd.push_u32_le(24 + 4 + 6) // ckSize
+    wv_dsd.push_u16_le(0x0410)
+    wv_dsd.push_u16_le(0)
+    wv_dsd.push_u32_le(352800)
+    wv_dsd.push_u32_le(0)
+    wv_dsd.push_u32_le(352800)
+    // initial + final + FLAG_DSD (0x8000_0000) + sr_idx=15 (custom)
+    wv_dsd.push_u32_le(0x8000_1800 | (15 << 23))
+    wv_dsd.push_u32_le(0)
+    // Meta 1: ID_DSD (0x0E), words=1 (2 bytes: mult_shift=3 -> *8, 1 byte dummy data)
+    wv_dsd.push_bytes([0x0E, 1, 3, 0])
+    // Meta 2: ID_NON_STANDARD_SAMPLE_RATE (0x27 | ODD=0x67), words=2 (3 bytes = 44100 = 0x00AC44)
+    wv_dsd.push_bytes([0x27 | 0x40, 2, 0x44, 0xAC, 0x00, 0x00])
+    let parsed_dsd = audio_metadata.wavpack.read(wv_dsd.view_of(), ParseOptions.new())?
+    assert parsed_dsd.properties.sample_rate == 44100 * 8
+
+    // 5. ID3v2 TIPL with trailing NUL padding does not emit spurious empty pairs
+    let tipl_body = std.bytes.Bytes.new()
+    tipl_body.push_str("TIPL")
+    tipl_body.push_u32_be(18)
+    tipl_body.push_u16_be(0)
+    tipl_body.push_byte(3) // UTF-8
+    tipl_body.push_str("producer")
+    tipl_body.push_byte(0)
+    tipl_body.push_str("Alice")
+    tipl_body.push_bytes([0, 0, 0]) // trailing NUL padding
+    let tipl_raw = std.bytes.Bytes.new()
+    tipl_raw.push_str("ID3")
+    tipl_raw.push_bytes([4, 0, 0])
+    tipl_raw.push_u32_be(tipl_body.len().to_u32())
+    tipl_raw.push_bytes(tipl_body.view_of())
+    let tc = audio_metadata.internal.Cursor.new(tipl_raw.view_of())
+    let th = audio_metadata.id3v2.parse_header(mut tc, tipl_raw.view_of())?
+    let ttag = audio_metadata.id3v2.parse(mut tc, tipl_raw.view_of(), th, ParseOptions.new())?
+    let .KeyValue { pairs, .. } = ttag.frames[0] else { assert false; return }
+    assert pairs.len() == 1
+    assert pairs[0].0 == "producer" && pairs[0].1 == "Alice"
+
+    // 6. APE header with channels = 257 (0x0101) is rejected in Strict mode instead of wrapping to 1
+    let bad_ape = std.bytes.Bytes.new()
+    bad_ape.push_str("MAC ")
+    bad_ape.push_u16_le(3990) // version >= 3980
+    for _ in 0..46 { bad_ape.push_byte(0) } // descriptor
+    bad_ape.push_u32_le(0) // compression/format
+    bad_ape.push_u32_le(73728) // blocks_per_frame
+    bad_ape.push_u32_le(100) // final_frame_blocks
+    bad_ape.push_u32_le(1) // total_frames
+    bad_ape.push_u16_le(16) // bit_depth
+    bad_ape.push_u16_le(257) // channels = 257 (low byte is 1!)
+    bad_ape.push_u32_le(44100) // sample_rate
+    let ape_err = try audio_metadata.ape.read(bad_ape.view_of(), ParseOptions.new().with_parsing_mode(.Strict))
+    assert ape_err.is_err()
+}

@@ -1,0 +1,130 @@
+namespace audio_metadata.internal
+
+/// Maximum milliseconds representable in `std.time.Duration` (`i64` nanoseconds).
+pub const MAX_DURATION_MS: u64 = 9_223_372_036_854
+
+/// Milliseconds guaranteed to fit in `std.time.Duration` (`i64` nanoseconds) without overflowing.
+pub type DurationMillis = u64 where self <= MAX_DURATION_MS
+
+/// Construct a `std.time.Duration` from validated `DurationMillis`.
+pub fn duration_from_millis(ms: DurationMillis) -> std.time.Duration ensures { d => d.ns >= 0 } {
+    std.time.millis(ms.to_i64())
+}
+
+/// Construct a `std.time.Duration` from milliseconds, clamping to `MAX_DURATION_MS` to prevent `i64` overflow traps.
+pub fn duration_from_millis_clamped(ms: u64) -> std.time.Duration ensures { d => d.ns >= 0 } {
+    let clamped: DurationMillis = if ms > MAX_DURATION_MS { MAX_DURATION_MS } else { ms }
+    duration_from_millis(clamped)
+}
+
+/// Saturating conversion from `u64` to `u32` (clamps values above `u32::MAX`).
+pub fn clamp_u64_to_u32(v: u64) -> u32 {
+    if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+}
+
+/// Rounded unsigned integer division `(a + b / 2) / b` without overflow or division by zero.
+pub fn div_round(a: u64, b: std.NonZeroU64) -> u64 {
+    let denom: u64 = b
+    let half = denom >> 1
+    if a > std.u64.MAX - half {
+        (a / denom) + (((a % denom) + half) / denom)
+    } else {
+        (a + half) / denom
+    }
+}
+
+/// Overflow-safe unsigned `(a * mul) / div` (floor) with guaranteed non-zero divisor.
+pub fn mul_div_u64(a: u64, mul: u64, div: std.NonZeroU64) -> u64 {
+    if a == 0 || mul == 0 {
+        return 0
+    }
+    let denom: u64 = div
+    if a <= std.u64.MAX / mul {
+        return (a * mul) / denom
+    }
+    let res = (a.to_f64() * mul.to_f64()) / denom.to_f64()
+    res.to_u64()
+}
+
+/// Overflow-safe unsigned rounded `(a * mul) / div` with guaranteed non-zero divisor.
+pub fn mul_div_round_u64(a: u64, mul: u64, div: std.NonZeroU64) -> u64 {
+    if a == 0 || mul == 0 {
+        return 0
+    }
+    if a <= std.u64.MAX / mul {
+        return div_round(a * mul, div)
+    }
+    let denom: u64 = div
+    let res = ((a.to_f64() * mul.to_f64()) / denom.to_f64()) + 0.5
+    res.to_u64()
+}
+
+/// Convert a 10-byte big-endian IEEE 754 80-bit extended precision float (used by AIFF) to `f64`.
+/// Returns `.None` for NaN, Infinity, overflow, or negative values.
+pub fn f80_be_to_positive_f64(bytes: [u8]) -> Option<f64> {
+    if bytes.len() < 10 {
+        return .None
+    }
+    let signed = (bytes[0] & 0x80) != 0
+    if signed {
+        return .None
+    }
+    let exponent = (((bytes[0] & 0x7F).to_u16() << 8) | bytes[1].to_u16()).to_i32()
+    let mantissa = std.bytes.load_u64_be(bytes, 2)
+    if exponent == 32767 {
+        return .None
+    }
+    if exponent == 0 && mantissa == 0 {
+        return .Some(0.0)
+    }
+    let shift = exponent - 16383 - 63
+    let val: f64 = mantissa.to_f64()
+    if shift > 0 {
+        if shift > 1023 {
+            return .None
+        }
+        let s = shift
+        while s > 0 {
+            val = val * 2.0
+            s -= 1
+        }
+        if !(val <= 1.7976931348623157e308) {
+            return .None
+        }
+    } else if shift < 0 {
+        let s = -shift
+        if s > 1138 {
+            return .Some(0.0)
+        }
+        while s > 0 {
+            val = val * 0.5
+            s -= 1
+        }
+    }
+    .Some(val)
+}
+
+/// Detect and return the size of a Lyrics3v2 tag immediately preceding `end` in `data`.
+/// Returns the number of bytes to subtract from `end` (0 if none present).
+pub fn find_lyrics3v2_size(data: [u8], end: u64) -> u64 {
+    if end < 15 || end > data.len() {
+        return 0
+    }
+    let sig_start = end - 9
+    if !std.bytes.eq(data[sig_start..end], b"LYRICS200") {
+        return 0
+    }
+    let size_slice = data[sig_start - 6..sig_start]
+    let size_res = try std.bytes.to_str(size_slice)
+    let .Ok(size_str) = size_res else {
+        return 0
+    }
+    let .Some(body_len) = parse_u64_opt(size_str) else {
+        return 0
+    }
+    if body_len > std.u64.MAX - 15 {
+        return 0
+    }
+    let total = body_len + 15
+    if total <= end { total } else { 0 }
+}

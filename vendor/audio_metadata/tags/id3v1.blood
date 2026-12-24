@@ -1,0 +1,344 @@
+namespace audio_metadata.id3v1
+
+/// All 192 standard ID3v1 genres.
+pub const GENRES: [str; 192] = [
+    "Blues",
+    "Classic rock",
+    "Country",
+    "Dance",
+    "Disco",
+    "Funk",
+    "Grunge",
+    "Hip-Hop",
+    "Jazz",
+    "Metal",
+    "New Age",
+    "Oldies",
+    "Other",
+    "Pop",
+    "R&B",
+    "Rap",
+    "Reggae",
+    "Rock",
+    "Techno",
+    "Industrial",
+    "Alternative",
+    "Ska",
+    "Death metal",
+    "Pranks",
+    "Soundtrack",
+    "Euro-Techno",
+    "Ambient",
+    "Trip-Hop",
+    "Vocal",
+    "Jazz & Funk",
+    "Fusion",
+    "Trance",
+    "Classical",
+    "Instrumental",
+    "Acid",
+    "House",
+    "Game",
+    "Sound clip",
+    "Gospel",
+    "Noise",
+    "Alternative Rock",
+    "Bass",
+    "Soul",
+    "Punk",
+    "Space",
+    "Meditative",
+    "Instrumental Pop",
+    "Instrumental Rock",
+    "Ethnic",
+    "Gothic",
+    "Darkwave",
+    "Techno-Industrial",
+    "Electronic",
+    "Pop-Folk",
+    "Eurodance",
+    "Dream",
+    "Southern Rock",
+    "Comedy",
+    "Cult",
+    "Gangsta",
+    "Top 40",
+    "Christian Rap",
+    "Pop/Funk",
+    "Jungle",
+    "Native US",
+    "Cabaret",
+    "New Wave",
+    "Psychedelic",
+    "Rave",
+    "Show tunes",
+    "Trailer",
+    "Lo-Fi",
+    "Tribal",
+    "Acid Punk",
+    "Acid Jazz",
+    "Polka",
+    "Retro",
+    "Musical",
+    "Rock \u{2019}n\u{2019} Roll",
+    "Hard Rock",
+    "Folk",
+    "Folk-Rock",
+    "National Folk",
+    "Swing",
+    "Fast Fusion",
+    "Bebop",
+    "Latin",
+    "Revival",
+    "Celtic",
+    "Bluegrass",
+    "Avantgarde",
+    "Gothic Rock",
+    "Progressive Rock",
+    "Psychedelic Rock",
+    "Symphonic Rock",
+    "Slow rock",
+    "Big Band",
+    "Chorus",
+    "Easy Listening",
+    "Acoustic",
+    "Humour",
+    "Speech",
+    "Chanson",
+    "Opera",
+    "Chamber music",
+    "Sonata",
+    "Symphony",
+    "Booty bass",
+    "Primus",
+    "Porn groove",
+    "Satire",
+    "Slow jam",
+    "Club",
+    "Tango",
+    "Samba",
+    "Folklore",
+    "Ballad",
+    "Power Ballad",
+    "Rhythmic Soul",
+    "Freestyle",
+    "Duet",
+    "Punk Rock",
+    "Drum Solo",
+    "A cappella",
+    "Euro-House",
+    "Dance Hall",
+    "Goa music",
+    "Drum & Bass",
+    "Club-House",
+    "Hardcore Techno",
+    "Terror",
+    "Indie",
+    "BritPop",
+    "Negerpunk",
+    "Polsk Punk",
+    "Beat",
+    "Christian Gangsta Rap",
+    "Heavy Metal",
+    "Black Metal",
+    "Crossover",
+    "Contemporary Christian",
+    "Christian rock",
+    "Merengue",
+    "Salsa",
+    "Thrash Metal",
+    "Anime",
+    "Jpop",
+    "Synthpop",
+    "Abstract",
+    "Art Rock",
+    "Baroque",
+    "Bhangra",
+    "Big beat",
+    "Breakbeat",
+    "Chillout",
+    "Downtempo",
+    "Dub",
+    "EBM",
+    "Eclectic",
+    "Electro",
+    "Electroclash",
+    "Emo",
+    "Experimental",
+    "Garage",
+    "Global",
+    "IDM",
+    "Illbient",
+    "Industro-Goth",
+    "Jam Band",
+    "Krautrock",
+    "Leftfield",
+    "Lounge",
+    "Math Rock",
+    "New Romantic",
+    "Nu-Breakz",
+    "Post-Punk",
+    "Post-Rock",
+    "Psytrance",
+    "Shoegaze",
+    "Space Rock",
+    "Trop Rock",
+    "World Music",
+    "Neoclassical",
+    "Audiobook",
+    "Audio theatre",
+    "Neue Deutsche Welle",
+    "Podcast",
+    "Indie-Rock",
+    "G-Funk",
+    "Dubstep",
+    "Garage Rock",
+    "Psybient"
+]
+
+/// A valid ID3v1 genre table index (`0..=191`).
+pub type GenreIndex = u8 where self < 192
+
+/// Look up an ID3v1 genre name by a validated `GenreIndex` (guaranteed in bounds).
+pub fn genre_name(index: GenreIndex) -> str {
+    GENRES[index.to_u64()].clone()
+}
+
+/// An ID3v1 / ID3v1.1 tag.
+@derive(Eq, Show)
+pub struct Tag {
+    pub title: Option<str> = .None
+    pub artist: Option<str> = .None
+    pub album: Option<str> = .None
+    pub year: Option<u16> = .None
+    pub comment: Option<str> = .None
+    pub track_number: Option<u8> = .None
+    pub genre: Option<u8> = .None
+}
+
+pub fn Tag.is_empty(t: Tag) -> bool {
+    t.title.is_none()
+        && t.artist.is_none()
+        && t.album.is_none()
+        && t.year.is_none()
+        && t.comment.is_none()
+        && t.track_number.is_none()
+        && t.genre.is_none()
+}
+
+pub fn Tag.genre_name(t: Tag) -> Option<str> {
+    let idx = GenreIndex.check(t.genre?)?
+    .Some(genre_name(idx))
+}
+
+/// Parse a 128-byte ID3v1 tag slice.
+pub fn parse(bytes: [u8], parse_mode: audio_metadata.ParsingMode) -> Tag fails { audio_metadata.Error } {
+    if bytes.len() < 128 {
+        fail audio_metadata.Error.fake_tag()
+    }
+    if !(bytes[0] == 'T' && bytes[1] == 'A' && bytes[2] == 'G') {
+        fail audio_metadata.Error.fake_tag()
+    }
+    let body = bytes[3..128]
+    let title = decode_id3v1_text(body[0..30])
+    let artist = decode_id3v1_text(body[30..60])
+    let album = decode_id3v1_text(body[60..90])
+    let year = parse_id3v1_year(body[90..94], parse_mode)?
+
+    let track_number: Option<u8> = .None
+    let comment: Option<str> = if body[122] == 0 && body[123] != 0 {
+        track_number = .Some(body[123])
+        decode_id3v1_text(body[94..122])
+    } else {
+        decode_id3v1_text(body[94..124])
+    }
+
+    let genre: Option<u8> = if GenreIndex.check(body[124]) is .Some(idx) {
+        let g: u8 = idx
+        .Some(g)
+    } else {
+        .None
+    }
+
+    Tag { title, artist, album, year, comment, track_number, genre }
+}
+
+/// Inspect the last 128 bytes of a file buffer for an ID3v1 tag.
+/// Returns `(.Some(tag), new_end_offset)` if found, or `(.None, end_offset)` otherwise.
+pub fn find(data: [u8], end: u64, parse_mode: audio_metadata.ParsingMode) -> (Option<Tag>, u64) fails { audio_metadata.Error } {
+    if end < 128 || end > data.len() {
+        return (.None, end)
+    }
+    let start = end - 128
+    if data[start] == 'T' && data[start + 1] == 'A' && data[start + 2] == 'G' {
+        let tag = parse(data[start..end], parse_mode)?
+        return (.Some(tag), start)
+    }
+    (.None, end)
+}
+
+/// Convert a Tag into a generic Tag.
+pub fn Tag.to_tag(t: Tag) -> audio_metadata.Tag {
+    let tag = audio_metadata.Tag.new(.Id3v1)
+    if t.title is .Some(v) {
+        tag.push_text(.TrackTitle, v)
+    }
+    if t.artist is .Some(v) {
+        tag.push_text(.TrackArtist, v)
+    }
+    if t.album is .Some(v) {
+        tag.push_text(.AlbumTitle, v)
+    }
+    if t.year is .Some(y) {
+        tag.push_text(.Year, audio_metadata.internal.format_zero_padded(y.to_u64(), 4))
+    }
+    if t.comment is .Some(v) {
+        tag.push_text(.Comment, v)
+    }
+    if t.track_number is .Some(n) {
+        tag.push_text(.TrackNumber, "$n")
+    }
+    if t.genre_name() is .Some(g) {
+        tag.push_text(.Genre, g)
+    }
+    tag
+}
+
+priv fn decode_id3v1_text(data: [u8]) -> Option<str> {
+    let first_null = data.len()
+    for i in 0..data.len() {
+        if data[i] == 0 {
+            first_null = i
+            break
+        }
+    }
+    if first_null == 0 {
+        return .None
+    }
+    let decoded = audio_metadata.internal.latin1_decode(data[..first_null])
+    // Preserve trailing spaces and only strip NULs to match reference ID3v1 behavior.
+    if decoded.is_empty() {
+        return .None
+    }
+    .Some(decoded)
+}
+
+priv fn parse_id3v1_year(input: [u8], parse_mode: audio_metadata.ParsingMode) -> Option<u16> fails { audio_metadata.Error } {
+    let digits: u64 = 0
+    let year: u16 = 0
+    for i in 0..input.len() {
+        let c = input[i]
+        if !audio_metadata.internal.is_ascii_digit(c) {
+            break
+        }
+        year = year * 10 + (c - '0').to_u16()
+        digits += 1
+    }
+    if digits != 4 {
+        if parse_mode is .Strict {
+            fail audio_metadata.Error.text_decode("ID3v1 year field contains non-ASCII digit characters")
+        }
+        return .None
+    }
+    .Some(year)
+}

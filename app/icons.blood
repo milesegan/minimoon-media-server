@@ -1,0 +1,144 @@
+namespace minimoon.app
+
+// Crisp GPU-drawn vector icons & tinted icon chips for MiniMoon Media Server.
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt { x, y }
+}
+
+priv fn stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink }
+}
+
+priv fn draw_rect_outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, st: ui.canvas.StrokeStyle) {
+    c.line(pt(x, y), pt(x + w, y), st)
+    c.line(pt(x + w, y), pt(x + w, y + h), st)
+    c.line(pt(x + w, y + h), pt(x, y + h), st)
+    c.line(pt(x, y + h), pt(x, y), st)
+}
+
+/// The cream crescent moon emblem in the header band (34×34 pt).
+pub fn draw_moon_emblem(mut v: ui.View<Msg>) {
+    v.stack("moon-mark", ui.Box {
+        w: .Fixed { pt: 34.0 }
+        h: .Fixed { pt: 34.0 }
+        style: v.style(ui.Style { corners: .Circle, clip_children: true })
+    }) { mut v =>
+        v.rect("moon-disc", ui.Box {
+            w: .Fixed { pt: 34.0 }
+            h: .Fixed { pt: 34.0 }
+            style: v.style(ui.Style { bg: .Some(color_moon()), corners: .Circle })
+        })
+        // Cutout circle matching the band gradient midpoint, shifted upper-right for an elegant crescent
+        v.col("moon-cut-wrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets { left: 11.0, top: 0.0, right: 0.0, bottom: 9.0 }
+        }) { mut v =>
+            v.rect("moon-cut", ui.Box {
+                w: .Fixed { pt: 26.0 }
+                h: .Fixed { pt: 26.0 }
+                style: v.style(ui.Style { bg: .Some(color_navy_top()), corners: .Circle })
+            })
+        }
+    }
+}
+
+/// Small 13×13 overlapping-squares copy icon beside the server address.
+pub fn draw_copy_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let st = stroke(ink, 1.5)
+        // Front square (bottom-right)
+        draw_rect_outline(mut c, 5.0, 5.0, 7.0, 7.0, st)
+        // Back square (top-left L-bracket)
+        c.line(pt(2.0, 9.0), pt(2.0, 2.0), st)
+        c.line(pt(2.0, 2.0), pt(9.0, 2.0), st)
+    }
+}
+
+/// 32×32 (or 44×44) squircle icon chip containing a crisp vector folder or external-drive icon.
+priv fn draw_folder_chip(key: str, removable: bool, offline: bool, large: bool, mut v: ui.View<Msg>) {
+    let chip_bg = if offline { color_chip_bg() } else { color_accent_tint() }
+    let ink = if offline { color_muted() } else { color_accent() }
+    let box_pt: f32 = if large { 44.0 } else { 32.0 }
+    let rad: f32 = if large { 11.0 } else { 8.0 }
+    let icon_pt: f32 = if large { 22.0 } else { 18.0 }
+
+    let chip_st = v.style(ui.Style { bg: .Some(chip_bg), radius: rad, corners: .Squircle })
+    v.col(key, ui.Box {
+        w: .Fixed { pt: box_pt }
+        h: .Fixed { pt: box_pt }
+        align: .Center
+        justify: .Center
+        style: chip_st
+    }) { mut v =>
+        v.canvas_static("glyph", ui.Size { w: icon_pt, h: icon_pt }) { mut c =>
+            let s = icon_pt / 18.0f32
+            let st = stroke(ink, 1.65f32 * s)
+            if removable {
+                // External / removable drive: rounded enclosure + drive slot + activity dot
+                draw_rect_outline(mut c, 2.0f32 * s, 5.0f32 * s, 14.0f32 * s, 8.5f32 * s, st)
+                c.line(pt(2.0f32 * s, 10.5f32 * s), pt(16.0f32 * s, 10.5f32 * s), stroke(ink, 1.2f32 * s))
+                // Small status indicator pip on right
+                c.line(pt(12.8f32 * s, 12.0f32 * s), pt(14.2f32 * s, 12.0f32 * s), stroke(ink, 1.8f32 * s))
+                // Subtle cable / eject caret above
+                c.tri_solid(pt(9.0f32 * s, 1.6f32 * s), pt(6.5f32 * s, 3.8f32 * s), pt(11.5f32 * s, 3.8f32 * s), ink, 0u32)
+            } else {
+                // Classic folder silhouette with top-left tab
+                c.line(pt(2.0f32 * s, 4.0f32 * s), pt(7.2f32 * s, 4.0f32 * s), st)
+                c.line(pt(7.2f32 * s, 4.0f32 * s), pt(8.8f32 * s, 6.0f32 * s), st)
+                c.line(pt(8.8f32 * s, 6.0f32 * s), pt(16.0f32 * s, 6.0f32 * s), st)
+                c.line(pt(16.0f32 * s, 6.0f32 * s), pt(16.0f32 * s, 14.2f32 * s), st)
+                c.line(pt(16.0f32 * s, 14.2f32 * s), pt(2.0f32 * s, 14.2f32 * s), st)
+                c.line(pt(2.0f32 * s, 14.2f32 * s), pt(2.0f32 * s, 4.0f32 * s), st)
+            }
+        }
+    }
+}
+
+/// 32×32 neutral squircle icon chip for a paired device, tailored by platform (phone / tablet / TV / laptop).
+pub fn draw_device_chip(key: str, platform: str, mut v: ui.View<Msg>) {
+    let chip_st = v.style(ui.Style { bg: .Some(color_chip_bg()), radius: 8.0, corners: .Squircle })
+    let ink = color_chip_text()
+    let plat = minimoon.ascii_lower(platform)
+
+    v.col(key, ui.Box {
+        w: .Fixed { pt: 32.0 }
+        h: .Fixed { pt: 32.0 }
+        align: .Center
+        justify: .Center
+        style: chip_st
+    }) { mut v =>
+        v.canvas_static("dev-glyph", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+            let st = stroke(ink, 1.6)
+            if plat == "tvos" {
+                // TV screen + stand
+                draw_rect_outline(mut c, 2.0, 3.5, 14.0, 9.5, st)
+                c.line(pt(6.0, 15.2), pt(12.0, 15.2), st)
+            } else if plat == "ipados" {
+                // Tablet rectangle + home indicator
+                draw_rect_outline(mut c, 3.2, 2.2, 11.6, 13.6, st)
+                c.line(pt(7.5, 13.8), pt(10.5, 13.8), stroke(ink, 1.4))
+            } else if plat == "macos" || plat == "windows" || plat == "linux" {
+                // Laptop screen + base
+                draw_rect_outline(mut c, 3.0, 3.5, 12.0, 8.5, st)
+                c.line(pt(1.5, 14.2), pt(16.5, 14.2), st)
+            } else {
+                // Phone (iOS / Android / default)
+                draw_rect_outline(mut c, 5.0, 2.0, 8.0, 14.0, st)
+                c.line(pt(7.8, 14.0), pt(10.2, 14.0), stroke(ink, 1.4))
+            }
+        }
+    }
+}
+
+/// Three horizontal dots icon for the folder actions toggle button.
+pub fn draw_more_icon(key: str, active: bool, mut v: ui.View<Msg>) {
+    let dot_col = if active { color_text() } else { color_muted() }
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, justify: .Center }) { mut v =>
+        v.rect("m0", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 3.0 }, style: dot_st })
+        v.rect("m1", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 3.0 }, style: dot_st })
+        v.rect("m2", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 3.0 }, style: dot_st })
+    }
+}

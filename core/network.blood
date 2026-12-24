@@ -1,0 +1,19 @@
+namespace minimoon
+
+pub const LISTEN_PORT: u16 = 41325
+
+pub fn listen_port() -> u16 {
+    LISTEN_PORT
+}
+
+/// Preferred private LAN IPv4 address for display (e.g. `192.168.1.44`).
+pub fn preferred_bind_ip() -> Option<str> needs { PlatformSys } {
+    platform_preferred_lan_ip()
+}
+
+pub fn is_usable_private_ipv4(a: u8, b: u8, _c: u8, _d: u8) -> bool {
+    if a == 10 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    false
+}

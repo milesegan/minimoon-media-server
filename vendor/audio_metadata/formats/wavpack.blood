@@ -1,0 +1,320 @@
+namespace audio_metadata.wavpack
+
+priv const BYTES_PER_SAMPLE_MASK: u32 = 3
+priv const BIT_DEPTH_SHL: u32 = 13
+priv const BIT_DEPTH_SHIFT_MASK: u32 = 0x1F << 13
+priv const FLAG_INITIAL_BLOCK: u32 = 0x800
+priv const FLAG_FINAL_BLOCK: u32 = 0x1000
+priv const FLAG_MONO: u32 = 0x0004
+priv const FLAG_DSD: u32 = 0x8000_0000
+priv const FLAG_HYBRID_COMPRESSION: u32 = 8
+
+priv const ID_FLAG_ODD_SIZE: u8 = 0x40
+priv const ID_FLAG_LARGE_SIZE: u8 = 0x80
+priv const ID_MULTICHANNEL: u8 = 0x0D
+priv const ID_NON_STANDARD_SAMPLE_RATE: u8 = 0x27
+priv const ID_DSD: u8 = 0x0E
+
+priv const MIN_STREAM_VERSION: u16 = 0x402
+priv const MAX_STREAM_VERSION: u16 = 0x410
+priv const WV_BLOCK_MAX_SIZE: u32 = 1_048_576
+
+priv const WV_SAMPLE_RATES: [u32; 16] = [
+    6000, 8000, 9600, 11025, 12000, 16000, 22050, 24000,
+    32000, 44100, 48000, 64000, 88200, 96000, 192000, 0
+]
+
+/// WavPack file audio properties.
+@derive(Copy, Eq, Show)
+pub struct Properties {
+    pub version: u16 = 0
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub sample_rate: u32 = 0
+    pub channels: u16 = 0
+    pub channel_mask: audio_metadata.ChannelMask = audio_metadata.ChannelMask { bits: 0 }
+    pub bit_depth: u8 = 0
+    pub lossless: bool = false
+}
+
+pub fn Properties.to_file_properties(p: Properties) -> audio_metadata.FileProperties {
+    let cm: Option<audio_metadata.ChannelMask> = if p.channel_mask.bits == 0 {
+        .None
+    } else {
+        .Some(p.channel_mask)
+    }
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: .Some(p.bit_depth),
+        channels: .Some(if p.channels > 255 { 255 } else { p.channels.to_u8() }),
+        channel_mask: cm
+    }
+}
+
+/// A parsed WavPack file.
+@derive(Eq, Show)
+pub struct File {
+    pub id3v1_tag: Option<audio_metadata.id3v1.Tag> = .None
+    pub ape_tag: Option<audio_metadata.ape.Tag> = .None
+    pub properties: Properties = Properties {}
+}
+
+pub fn File.to_tagged_file(f: File) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.ape_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    if f.id3v1_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.WavPack, f.properties.to_file_properties(), move tags)
+}
+
+/// Read a WavPack file from raw bytes.
+pub fn read(data: [u8], options: audio_metadata.ParseOptions) -> File fails { audio_metadata.Error } {
+    let end = data.len()
+    let id3v1_tag: Option<audio_metadata.id3v1.Tag> = .None
+    let ape_tag: Option<audio_metadata.ape.Tag> = .None
+
+    let id3v1_res = audio_metadata.id3v1.find(data, end, options.parsing_mode)?
+    if id3v1_res.0 is .Some(v1) {
+        if options.read_tags {
+            id3v1_tag = .Some(v1)
+        }
+        end = id3v1_res.1
+    }
+
+    let l3 = audio_metadata.internal.find_lyrics3v2_size(data, end)
+    if l3 <= end {
+        end -= l3
+    }
+
+    let ape_res = audio_metadata.ape.find_footer(data, end, options)?
+    if ape_res.0 is .Some(at) {
+        ape_tag = .Some(at)
+    }
+    let stream_length = ape_res.1
+
+    let properties = if options.read_properties {
+        parse_wavpack_properties(data, stream_length, options.parsing_mode)?
+    } else {
+        Properties {}
+    }
+
+    File { id3v1_tag, ape_tag, properties }
+}
+
+priv fn parse_wavpack_properties(
+    data: [u8],
+    stream_length: u64,
+    parse_mode: audio_metadata.ParsingMode
+) -> Properties fails { audio_metadata.Error } {
+    let props = Properties {}
+    let offset: u64 = 0
+    let total_samples: u32 = 0
+
+    let bound = if stream_length <= data.len() { stream_length } else { data.len() }
+
+    while offset + 32 <= bound {
+        if !std.bytes.eq(data[offset..offset + 4], b"wvpk") {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.unknown_format()
+            }
+            break
+        }
+        let block_size = std.bytes.load_u32_le(data, offset + 4)
+        if block_size < 24 || block_size > WV_BLOCK_MAX_SIZE {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.file_decoding(.WavPack, "WavPack block has an invalid size")
+            }
+            break
+        }
+        let version = std.bytes.load_u16_le(data, offset + 8)
+        let block_total_samples = std.bytes.load_u32_le(data, offset + 12)
+        let block_samples = std.bytes.load_u32_le(data, offset + 20)
+        let flags = std.bytes.load_u32_le(data, offset + 24)
+
+        let sr_idx = ((flags >> 23) & 0xF).to_u64()
+        let is_initial = (flags & FLAG_INITIAL_BLOCK) == FLAG_INITIAL_BLOCK
+        let is_final = (flags & FLAG_FINAL_BLOCK) == FLAG_FINAL_BLOCK
+        if is_initial || props.sample_rate == 0 {
+            props.sample_rate = WV_SAMPLE_RATES[sr_idx]
+        }
+
+        let needs_meta = sr_idx == 15 || (flags & FLAG_DSD) == FLAG_DSD || (is_initial && !is_final)
+
+        if needs_meta {
+            let meta_len = (block_size - 24).to_u64()
+            if offset + 32 + meta_len <= bound {
+                let res = try parse_wv_extended_meta(data[offset + 32..offset + 32 + meta_len], mut props, parse_mode)
+                if res is .Err(err) {
+                    if parse_mode is .Strict {
+                        fail err
+                    }
+                    break
+                }
+            } else if parse_mode is .Strict {
+                fail audio_metadata.Error.file_decoding(.WavPack, "Block size mismatch")
+            }
+            if sr_idx == 15 && props.sample_rate == 0 && parse_mode is .Strict {
+                fail audio_metadata.Error.file_decoding(.WavPack, "Expected custom sample rate")
+            }
+        }
+
+        if is_initial {
+            if version < MIN_STREAM_VERSION || version > MAX_STREAM_VERSION {
+                if parse_mode is .Strict {
+                    fail audio_metadata.Error.file_decoding(.WavPack, "Unsupported stream version encountered")
+                }
+                break
+            }
+            total_samples = block_total_samples
+            let raw_depth = ((flags & BYTES_PER_SAMPLE_MASK) + 1) * 8
+            let shift_bits = (flags & BIT_DEPTH_SHIFT_MASK) >> BIT_DEPTH_SHL
+            props.bit_depth = if raw_depth > shift_bits { (raw_depth - shift_bits).to_u8() } else { 0 }
+            props.version = version
+            props.lossless = (flags & FLAG_HYBRID_COMPRESSION) == 0
+
+            if is_final {
+                let is_mono = (flags & FLAG_MONO) != 0
+                props.channels = if is_mono { 1 } else { 2 }
+                props.channel_mask = if is_mono {
+                    audio_metadata.ChannelMask.mono()
+                } else {
+                    audio_metadata.ChannelMask.stereo()
+                }
+            }
+        }
+
+        if block_samples == 0 {
+            offset += block_size.to_u64() + 8
+            continue
+        }
+        if is_final {
+            break
+        }
+        offset += block_size.to_u64() + 8
+    }
+
+    if total_samples == std.u32.MAX {
+        return props
+    }
+    if total_samples == 0 || props.sample_rate == 0 {
+        if parse_mode is .Strict {
+            fail audio_metadata.Error.file_decoding(.WavPack, "Unable to calculate duration (sample count == 0 || sample rate == 0)")
+        }
+        return props
+    }
+
+    let length_ms = total_samples.to_f64() * 1000.0 / props.sample_rate.to_f64()
+    props.duration = audio_metadata.internal.duration_from_millis_clamped((length_ms + 0.5).to_u64())
+    if length_ms > 0.0 {
+        props.audio_bitrate = (stream_length.to_f64() * 8.0 / length_ms + 0.5).to_u32()
+        props.overall_bitrate = (data.len().to_f64() * 8.0 / length_ms + 0.5).to_u32()
+    }
+    props
+}
+
+priv type DsdShift = u8 where self <= 30
+
+priv fn parse_wv_extended_meta(
+    block: [u8],
+    mut props: Properties,
+    parse_mode: audio_metadata.ParsingMode
+) fails { audio_metadata.Error } {
+    let c = audio_metadata.internal.Cursor.new(block)
+    let dsd_mult_shift: Option<DsdShift> = .None
+    while c.remaining() >= 2 {
+        let id = c.read_u8(block)?
+        let size = c.read_u8(block)?.to_u64() << 1
+        if (id & ID_FLAG_LARGE_SIZE) != 0 {
+            if c.remaining() < 2 {
+                break
+            }
+            size += c.read_u8(block)?.to_u64() << 9
+            size += c.read_u8(block)?.to_u64() << 17
+        }
+        if size == 0 {
+            continue
+        }
+        if size > c.remaining() {
+            fail audio_metadata.Error.size_mismatch()
+        }
+        let odd = (id & ID_FLAG_ODD_SIZE) != 0
+        let content_len = if odd { size - 1 } else { size }
+        let sub_end = c.pos + content_len
+        let meta_id = id & 0x3F
+
+        if meta_id == ID_NON_STANDARD_SAMPLE_RATE {
+            if content_len < 3 {
+                fail audio_metadata.Error.file_decoding(.WavPack, "Invalid non-standard sample rate block")
+            }
+            props.sample_rate = c.read_u24_le(block)?
+        } else if meta_id == ID_DSD {
+            if content_len <= 1 {
+                fail audio_metadata.Error.file_decoding(.WavPack, "Invalid DSD block size")
+            }
+            let raw_shift = c.read_u8(block)?
+            let .Some(valid_shift) = DsdShift.check(raw_shift) else {
+                if parse_mode is .Strict {
+                    fail audio_metadata.Error.file_decoding(.WavPack, "Invalid sample rate multiplier")
+                }
+                break
+            }
+            dsd_mult_shift = .Some(valid_shift)
+        } else if meta_id == ID_MULTICHANNEL {
+            if content_len == 0 {
+                fail audio_metadata.Error.file_decoding(.WavPack, "Unable to extract channel information")
+            }
+            let ch_low = c.read_u8(block)?.to_u16()
+            props.channels = ch_low
+            match content_len {
+                1 => props.channel_mask = audio_metadata.ChannelMask.new(0)
+                2 => props.channel_mask = audio_metadata.ChannelMask.new(c.read_u8(block)?.to_u32())
+                3 => props.channel_mask = audio_metadata.ChannelMask.new(c.read_u16_le(block)?.to_u32())
+                4 => props.channel_mask = audio_metadata.ChannelMask.new(c.read_u24_le(block)?)
+                5 => props.channel_mask = audio_metadata.ChannelMask.new(c.read_u32_le(block)?)
+                6 => {
+                    // WavPack 5 extended channel info (6 bytes):
+                    // b0 = (channels-1) low 8, b1 = (max_streams-1) low 8,
+                    // b2 = ((channels-1) hi 4) | (((max_streams-1) hi 4) << 4),
+                    // b3..b6 = 24-bit LE channel mask.
+                    let _streams_low = c.read_u8(block)?
+                    let hi = (c.read_u8(block)? & 0xF).to_u16() << 8
+                    props.channels = (ch_low | hi) + 1
+                    props.channel_mask = audio_metadata.ChannelMask.new(c.read_u24_le(block)?)
+                }
+                7 => {
+                    // WavPack 5 extended channel info (7 bytes):
+                    // b0..b3 same 3-byte header, b3..b7 = 32-bit LE channel mask.
+                    let _streams_low = c.read_u8(block)?
+                    let hi = (c.read_u8(block)? & 0xF).to_u16() << 8
+                    props.channels = (ch_low | hi) + 1
+                    props.channel_mask = audio_metadata.ChannelMask.new(c.read_u32_le(block)?)
+                }
+                _ => fail audio_metadata.Error.file_decoding(.WavPack, "Invalid channel info size")
+            }
+        }
+
+        c.pos = sub_end
+        if odd && !c.is_empty() {
+            c.pos += 1
+        }
+    }
+
+    if dsd_mult_shift is .Some(shift) && props.sample_rate > 0 {
+        let scaled = props.sample_rate.to_u64() << shift.to_u64()
+        if scaled > std.u32.MAX.to_u64() {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.file_decoding(.WavPack, "DSD sample rate overflow")
+            }
+            props.sample_rate = std.u32.MAX
+        } else {
+            props.sample_rate = scaled.to_u32()
+        }
+    }
+}

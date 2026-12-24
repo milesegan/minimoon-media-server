@@ -1,0 +1,286 @@
+namespace minimoon
+
+/// An item's kind (MMP v1 §5).
+@derive(Copy, Eq, Hash, Show)
+pub enum ItemKind {
+    Audio
+    Video
+    Image
+    Subtitle
+    Lyrics
+    Other
+}
+
+pub fn ItemKind.as_str(k: ItemKind) -> str {
+    match k {
+        .Audio => "audio"
+        .Video => "video"
+        .Image => "image"
+        .Subtitle => "subtitle"
+        .Lyrics => "lyrics"
+        .Other => "other"
+    }
+}
+
+/// Which metadata reader handles a file.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReaderKind {
+    Audio
+    Video
+}
+
+/// Extension classification of a file.
+@derive(Eq, Show)
+pub struct FileType {
+    pub kind: ItemKind
+    pub mime: Option<str>
+    pub reader: Option<ReaderKind>
+}
+
+/// Classifies a file by its extension, case-insensitively.
+pub fn file_type(name: str) -> FileType {
+    let dot: Option<u64> = .None
+    let i: u64 = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i > 0 {
+                dot = .Some(i)
+            }
+            break
+        }
+    }
+    let .Some(pos) = dot else {
+        return FileType { kind: .Other, mime: .None, reader: .None }
+    }
+    if pos + 1 >= name.len() {
+        return FileType { kind: .Other, mime: .None, reader: .None }
+    }
+    let ext = ascii_lower(name[pos + 1..].clone())
+    match ext {
+        "mp3" => FileType { kind: .Audio, mime: .Some("audio/mpeg"), reader: .Some(.Audio) }
+        "m4a" | "m4b" | "m4r" => FileType { kind: .Audio, mime: .Some("audio/mp4"), reader: .Some(.Audio) }
+        "aac" => FileType { kind: .Audio, mime: .Some("audio/aac"), reader: .Some(.Audio) }
+        "flac" => FileType { kind: .Audio, mime: .Some("audio/flac"), reader: .Some(.Audio) }
+        "ogg" | "oga" => FileType { kind: .Audio, mime: .Some("audio/ogg"), reader: .Some(.Audio) }
+        "opus" => FileType { kind: .Audio, mime: .Some("audio/opus"), reader: .Some(.Audio) }
+        "spx" => FileType { kind: .Audio, mime: .Some("audio/ogg"), reader: .Some(.Audio) }
+        "wav" => FileType { kind: .Audio, mime: .Some("audio/wav"), reader: .Some(.Audio) }
+        "aif" | "aiff" | "aifc" => FileType { kind: .Audio, mime: .Some("audio/aiff"), reader: .Some(.Audio) }
+        "ape" => FileType { kind: .Audio, mime: .Some("audio/x-ape"), reader: .Some(.Audio) }
+        "wv" => FileType { kind: .Audio, mime: .Some("audio/x-wavpack"), reader: .Some(.Audio) }
+        "mpc" => FileType { kind: .Audio, mime: .Some("audio/x-musepack"), reader: .Some(.Audio) }
+        "dsf" => FileType { kind: .Audio, mime: .Some("audio/x-dsf"), reader: .None }
+        "wma" => FileType { kind: .Audio, mime: .Some("audio/x-ms-wma"), reader: .None }
+        "mka" => FileType { kind: .Audio, mime: .Some("audio/x-matroska"), reader: .None }
+        "caf" => FileType { kind: .Audio, mime: .Some("audio/x-caf"), reader: .None }
+        "mkv" => FileType { kind: .Video, mime: .Some("video/x-matroska"), reader: .Some(.Video) }
+        "webm" => FileType { kind: .Video, mime: .Some("video/webm"), reader: .Some(.Video) }
+        "mp4" => FileType { kind: .Video, mime: .Some("video/mp4"), reader: .Some(.Video) }
+        "m4v" => FileType { kind: .Video, mime: .Some("video/x-m4v"), reader: .Some(.Video) }
+        "mov" => FileType { kind: .Video, mime: .Some("video/quicktime"), reader: .Some(.Video) }
+        "avi" => FileType { kind: .Video, mime: .Some("video/x-msvideo"), reader: .None }
+        "ts" | "m2ts" | "mts" => FileType { kind: .Video, mime: .Some("video/mp2t"), reader: .None }
+        "mpg" | "mpeg" => FileType { kind: .Video, mime: .Some("video/mpeg"), reader: .None }
+        "wmv" => FileType { kind: .Video, mime: .Some("video/x-ms-wmv"), reader: .None }
+        "jpg" | "jpeg" => FileType { kind: .Image, mime: .Some("image/jpeg"), reader: .None }
+        "png" => FileType { kind: .Image, mime: .Some("image/png"), reader: .None }
+        "webp" => FileType { kind: .Image, mime: .Some("image/webp"), reader: .None }
+        "gif" => FileType { kind: .Image, mime: .Some("image/gif"), reader: .None }
+        "heic" => FileType { kind: .Image, mime: .Some("image/heic"), reader: .None }
+        "bmp" => FileType { kind: .Image, mime: .Some("image/bmp"), reader: .None }
+        "tif" | "tiff" => FileType { kind: .Image, mime: .Some("image/tiff"), reader: .None }
+        "srt" => FileType { kind: .Subtitle, mime: .Some("application/x-subrip"), reader: .None }
+        "ass" | "ssa" => FileType { kind: .Subtitle, mime: .Some("text/x-ssa"), reader: .None }
+        "vtt" => FileType { kind: .Subtitle, mime: .Some("text/vtt"), reader: .None }
+        "sup" | "idx" | "sub" => FileType { kind: .Subtitle, mime: .Some("application/octet-stream"), reader: .None }
+        "lrc" => FileType { kind: .Lyrics, mime: .Some("text/plain"), reader: .None }
+        _ => FileType { kind: .Other, mime: .None, reader: .None }
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Audio properties (`audio` in the wire schema).
+@derive(Copy, Eq, Show)
+pub struct AudioInfo {
+    pub duration_ms: Option<u64> = .None
+    pub sample_rate: Option<u32> = .None
+    pub bit_depth: Option<u32> = .None
+    pub bitrate: Option<u32> = .None
+    pub channels: Option<u32> = .None
+}
+
+/// Audio tags (`tags` on an audio item).
+@derive(Eq, Show)
+pub struct AudioTags {
+    pub title: Option<str> = .None
+    pub artist: Option<str> = .None
+    pub album_artist: Option<str> = .None
+    pub album: Option<str> = .None
+    pub genre: Option<str> = .None
+    pub work: Option<str> = .None
+    pub sort_artist: Option<str> = .None
+    pub sort_album_artist: Option<str> = .None
+    pub sort_album: Option<str> = .None
+    pub replaygain_track_gain: Option<str> = .None
+    pub replaygain_album_gain: Option<str> = .None
+    pub track_number: Option<u32> = .None
+    pub track_number_total: Option<u32> = .None
+    pub disk_number: Option<u32> = .None
+    pub disk_number_total: Option<u32> = .None
+    pub year: Option<u32> = .None
+    pub date_year: Option<u32> = .None
+    pub rating: Option<u32> = .None
+    pub compilation: bool = false
+    pub has_lyrics: bool = false
+    pub has_embedded_art: bool = false
+}
+
+@derive(Eq, Show)
+pub struct AudioRead {
+    pub audio: AudioInfo = AudioInfo {}
+    pub tags: AudioTags = AudioTags {}
+}
+
+/// Video container stream facts (`video` in the wire schema).
+@derive(Eq, Show)
+pub struct VideoInfo {
+    pub duration_ms: Option<u64> = .None
+    pub container: str = ""
+    pub streams: Vec<VideoStream> = []
+}
+
+/// One track of a video file.
+@derive(Eq, Show)
+pub struct VideoStream {
+    pub kind: str
+    pub track_number: Option<u64> = .None
+    pub codec: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub frame_rate: Option<f64> = .None
+    pub transfer: Option<str> = .None
+    pub dolby_vision_profile: Option<u8> = .None
+    pub hdr10_plus: Option<bool> = .None
+    pub channels: Option<u32> = .None
+    pub language: Option<str> = .None
+    pub title: Option<str> = .None
+    pub default_flag: Option<bool> = .None
+    pub forced: Option<bool> = .None
+}
+
+/// Container-level video tags (`tags` on a video item).
+@derive(Eq, Show)
+pub struct VideoTags {
+    pub title: Option<str> = .None
+    pub show: Option<str> = .None
+    pub season: Option<u32> = .None
+    pub episode: Option<u32> = .None
+    pub year: Option<u32> = .None
+    pub description: Option<str> = .None
+}
+
+pub fn VideoTags.is_empty(t: VideoTags) -> bool {
+    t.title.is_none()
+        && t.show.is_none()
+        && t.season.is_none()
+        && t.episode.is_none()
+        && t.year.is_none()
+        && t.description.is_none()
+}
+
+@derive(Eq, Show)
+pub struct VideoRead {
+    pub video: VideoInfo = VideoInfo {}
+    pub tags: VideoTags = VideoTags {}
+}
+
+/// An embedded picture: bytes and MIME type.
+@derive(Eq, Show)
+pub struct Picture {
+    pub data: Vec<u8>
+    pub mime: str
+}
+
+/// Why a metadata read failed (spec §8).
+@derive(Eq, Show)
+pub enum ReadError {
+    Temporary(str)
+    Unreadable(str)
+}
+
+pub fn ReadError.from_io(err: std.sys.IoError) -> ReadError {
+    match err.kind {
+        .Invalid | .UnexpectedEof => .Unreadable(io_error_message(err))
+        _ => .Temporary(io_error_message(err))
+    }
+}
+
+pub fn io_error_message(err: std.sys.IoError) -> str {
+    let kind_s = match err.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid input"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected end of file"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+    if err.path.is_empty() {
+        kind_s
+    } else {
+        "$kind_s: ${err.path}"
+    }
+}
+
+/// Generic server error type used by high-level APIs.
+@derive(Eq, Show)
+pub struct ServerError {
+    pub message: str
+}
+
+pub fn ServerError.new(message: str) -> ServerError {
+    ServerError { message: message.clone() }
+}

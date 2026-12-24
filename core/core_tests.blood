@@ -1,0 +1,384 @@
+namespace minimoon
+
+// Unit tests for core minimoon modules: ids, settings, index, scan, volume, sleep,
+// bonjour, readers (audio & video codec), published views, conditional HTTP, pairing, and art.
+
+test "ids are stable, distinct, and well-formed" {
+    provide { std.sys.Host } {
+        let u1 = new_uuid_v4()
+        let u2 = new_uuid_v4()
+        assert is_valid_uuid(u1)
+        assert is_valid_uuid(u2)
+        assert u1 != u2
+
+        let i1 = item_id(u1, "Albums/Track 01.flac")
+        let i2 = item_id(u1, "Albums/Track 01.flac")
+        let i3 = item_id(u1, "Albums/Track 02.flac")
+        let i4 = item_id(u2, "Albums/Track 01.flac")
+        assert i1 == i2
+        assert i1 != i3
+        assert i1 != i4
+        assert i1.len() == 16
+
+        let f1 = folder_id(u1, "Albums")
+        let f2 = folder_id(u1, "")
+        assert f1.len() == 16
+        assert f2.len() == 16
+        assert f1 != f2
+        assert f1 != i1
+
+        let etag1 = weak_etag(std.bytes.of_str("hello"))
+        let etag2 = weak_etag(std.bytes.of_str("world"))
+        assert etag1.starts_with("W/\"")
+        assert etag1 != etag2
+
+        let ce1 = content_etag(1024, 1700000000_000_000_000, 0)
+        let ce2 = content_etag(1024, 1700000000_000_000_000, 1)
+        assert ce1 != ce2
+        assert ce1.starts_with("\"")
+
+        assert ns_to_ms(1_500_000_000) == 1500
+        assert ns_to_ms(-500_000) == -1
+        let (dir, name) = split_path("Albums/Jazz/track.flac")
+        assert dir == "Albums/Jazz"
+        assert name == "track.flac"
+        assert split_name("standalone.mp3") == "standalone.mp3"
+    }
+}
+
+test "settings JSON round-trip, rev counters, and unique folder names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mmp-settings-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+
+        let s = Settings.load_or_create(dir.path())?
+        assert is_valid_uuid(s.server_id)
+        assert s.auth == .None
+        assert s.shared_folders.is_empty()
+
+        s.name = .Some("Studio Mini")
+        s.auth = .Pairing
+        s.keep_awake = true
+        s.pairing.signing_key = .Some("secret-key-xyz")
+        s.pairing.devices.push(PairedDevice {
+            client_id: "dev-1"
+            client_name: "Miles's Phone"
+            app: "MiniMoon"
+            platform: "ios"
+            token_hash: token_hash("tok-123")
+            generation: 2
+            paired_at: 1700000000
+            revoked: false
+        })
+        s.shared_folders.push(SharedFolderSettings {
+            id: new_uuid_v4()
+            name: "Music"
+            path: "/Volumes/Media/Music"
+            volume: VolumeIdentity { mount_point: "/Volumes/Media", removable: true }
+        })
+
+        let fid = s.shared_folders[0].id.clone()
+        let r1 = s.bump_rev(fid, "song.flac")
+        let r2 = s.bump_rev(fid, "song.flac")
+        assert r1 == 1
+        assert r2 == 2
+        assert s.rev(fid, "song.flac") == 2
+        assert s.rev(fid, "other.flac") == 0
+
+        assert s.unique_folder_name("Music") == "Music 2"
+        assert s.unique_folder_name("Movies") == "Movies"
+
+        s.save(dir.path())?
+        let reloaded = Settings.load_or_create(dir.path())?
+        assert reloaded == s
+
+        let pruned = reloaded.prune_revs(fid) { p => p == "other.flac" }
+        assert pruned
+        assert reloaded.rev(fid, "song.flac") == 0
+
+        // Corrupt settings.json must fail rather than silently overwriting
+        std.sys.write_text(Settings.path_in(dir.path()), "{not valid json")?
+        let bad = try Settings.load_or_create(dir.path())
+        assert bad.is_err()
+    }
+}
+
+test "sqlite index store round-trips snapshots and rebuilds on corruption" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mmp-index-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+
+        let db_path = dir.join("index.sqlite")?
+        let store = IndexStore.open(db_path)?
+        defer { IndexStore.close(move store) }
+        let fid = new_uuid_v4()
+        let rec = FileRecord {
+            size: 12345
+            mtime_ns: 1700000000_000_000_000
+            ctime_ns: .Some(1700000000_000_000_000)
+            reader_version: AUDIO_READER_VERSION
+            status: .Read
+            meta: .Some("{\"duration\":10}")
+        }
+        let changes: Vec<IndexChange> = [.Upsert { path: "Album/01.flac", record: rec.clone() }]
+        store.apply(fid, changes, 1700000000000)?
+        let loaded = store.load()?
+        assert loaded.len() == 1
+        let snap = loaded.get(fid)?
+        assert snap.files.len() == 1
+        assert snap.files.get("Album/01.flac")? == rec
+
+        store.reset_reader_versions()?
+        let loaded2 = store.load()?
+        assert loaded2.get(fid)?.files.get("Album/01.flac")?.reader_version == 0
+
+        store.remove_folder(fid)?
+        let loaded3 = store.load()?
+        assert loaded3.is_empty()
+    }
+}
+
+test "sqlite index store rebuilds on corruption" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mmp-index-corrupt-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db_path = dir.join("index.sqlite")?
+        std.sys.write_text(db_path, "not a sqlite file at all")?
+        let rebuilt = IndexStore.open(db_path)?
+        defer { IndexStore.close(move rebuilt) }
+        let empty = rebuilt.load()?
+        assert empty.is_empty()
+    }
+}
+
+test "scanner skips hidden files and symlinks and SafeFile blocks traversal" {
+    provide { std.sys.Host, PlatformSys } {
+        let dir = std.r#test.TempDir.with_prefix("mmp-scan-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "Albums"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".hidden_dir"))?
+        std.sys.write_text(std.path.join(root, "Albums/track.mp3"), "mp3bytes")?
+        std.sys.write_text(std.path.join(root, "Albums/.DS_Store"), "junk")?
+        std.sys.write_text(std.path.join(root, "Albums/Thumbs.db"), "junk")?
+        std.sys.write_text(std.path.join(root, "Albums/notes.txt"), "ignored")?
+        std.sys.write_text(std.path.join(root, ".hidden_dir/secret.mp3"), "hidden")?
+        std.sys.write_text(std.path.join(root, "cover.jpg"), "jpgbytes")?
+
+        let res = scan_folder(root)
+        assert res.errors.is_empty()
+        assert res.files.len() == 3
+        let paths: Set<str> = Set.new()
+        for f in res.files {
+            paths.insert(f.path.clone())
+        }
+        assert paths.contains("Albums/track.mp3")
+        assert paths.contains("Albums/notes.txt")
+        assert paths.contains("cover.jpg")
+        assert !paths.contains("Albums/.DS_Store")
+        assert !paths.contains("Albums/Thumbs.db")
+        assert !paths.contains(".hidden_dir/secret.mp3")
+
+        // Path traversal checks
+        assert !is_valid_relative_path("")
+        assert !is_valid_relative_path("../etc/passwd")
+        assert !is_valid_relative_path("Albums/../cover.jpg")
+        assert !is_valid_relative_path("/abs/path.mp3")
+        assert is_valid_relative_path("Albums/track.mp3")
+
+        // SafeFile opens valid file and rejects traversal
+        let sf = SafeFile.open(root, "Albums/track.mp3")?
+        defer { SafeFile.close(move sf) }
+        let buf = sf.read_exact_at(0, 8)?
+        assert std.text.from_utf8(buf)? == "mp3bytes"
+
+        let bad = try SafeFile.open(root, "../outside.mp3")
+        match move bad {
+            .Ok(f) => {
+                SafeFile.close(move f)
+                assert false
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+test "volume classification and sleep grace period" {
+    assert classify_removable(.Some(true), .Some(true), .Some(false), .Some(false)) == .Some(false)
+    assert classify_removable(.Some(true), .Some(false), .Some(true), .Some(false)) == .Some(true)
+    assert classify_removable(.Some(false), .None, .None, .None) == .Some(false)
+    assert classify_removable(.None, .None, .None, .None) == .None
+
+    let s = SleepState.new(1000)
+    assert !s.wants_awake(0)
+    s.started()
+    assert s.wants_awake(0)
+    s.finished(500)
+    assert s.wants_awake(1000)
+    assert s.wants_awake(1499)
+    assert !s.wants_awake(1500)
+    s.set_keep_awake(true)
+    assert s.wants_awake(999999)
+}
+
+test "bonjour label truncation respects UTF-8 and 63-byte limit" {
+    let short = truncate_bonjour_label("Living Room")
+    assert short == "Living Room"
+
+    let long_ascii = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let t = truncate_bonjour_label(long_ascii)
+    assert t.len() <= 63
+
+    // Multi-byte UTF-8 characters must not be split mid-codepoint
+    let emoji = "🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵🎵"
+    let te = truncate_bonjour_label(emoji)
+    assert te.len() <= 63
+    assert te.len() % 4 == 0
+}
+
+test "audio reader reads FLAC and MP3 fixtures" {
+    provide { std.sys.Host } {
+        let flac_res = read_audio("tests/fixtures/sinewave.flac")?
+        assert flac_res.audio.sample_rate == .Some(44100)
+        assert flac_res.audio.channels.is_some()
+        assert flac_res.audio.bit_depth == .Some(16)
+        assert flac_res.audio.duration_ms.is_some()
+        assert flac_res.tags.title == .None
+
+        let mp3_res = read_audio("tests/fixtures/untagged.mp3")?
+        assert mp3_res.audio.sample_rate.is_some()
+        assert mp3_res.audio.duration_ms.is_some()
+        assert mp3_res.tags.title == .None
+    }
+}
+
+test "video codec helpers parse AAC, AC-3, Dolby Vision, HDR10+, and frame rates" {
+    // AAC-LC 48kHz stereo: objectType=2 (00010), freqIdx=3 (0011), chan=2 (0010) -> 0x11 0x90
+    let aac_opt = AacConfig.parse([0x11u8, 0x90u8])
+    assert aac_opt.is_some()
+    let aac = aac_opt.unwrap_or(AacConfig { object_type: 0, channel_configuration: 0, sbr: false, parametric_stereo: .None })
+    assert aac.object_type == 2
+    assert aac.decoded_channels() == .Some(2)
+    assert aac_channels([0x11u8, 0x90u8], .None, false) == .Some(2)
+
+    // Dolby Vision profile 8, compatibility 1
+    let dv = DolbyVision.parse([1u8, 0u8, 0x10u8, 0x34u8, 0x10u8])
+    assert dv.is_some()
+    let dvv = dv.unwrap_or(DolbyVision { profile: 0, compatibility: 0 })
+    assert dvv.profile == 8
+    assert dvv.compatibility == 1
+    assert !dvv.implies_pq()
+    assert (DolbyVision { profile: 5, compatibility: 0 }).implies_pq()
+
+    // Transfer characteristic names
+    assert transfer_name(16) == .Some("pq")
+    assert transfer_name(18) == .Some("hlg")
+    assert transfer_name(1) == .Some("sdr")
+
+    // Frame rate snapping
+    let f23976 = snap_frame_rate(23.976023976)
+    assert f23976 > 23.97 && f23976 < 23.98
+    assert snap_frame_rate(24.0002) == 24.0
+    assert snap_frame_rate(29.9701) > 29.96 && snap_frame_rate(29.9701) < 29.98
+
+    // Leading year extraction
+    assert leading_year("2024-05-12") == .Some(2024)
+    assert leading_year("nope") == .None
+}
+
+test "HTTP conditional headers, ranges, gzip, and dates" {
+    assert none_match(.Some("\"abc\""), "\"abc\"")
+    assert none_match(.Some("W/\"abc\", \"def\""), "\"abc\"")
+    assert none_match(.Some("*"), "\"anything\"")
+    assert !none_match(.Some("\"xyz\""), "\"abc\"")
+
+    assert if_range_allows(.None, "\"abc\"")
+    assert if_range_allows(.Some("\"abc\""), "\"abc\"")
+    assert !if_range_allows(.Some("W/\"abc\""), "\"abc\"")
+    assert !if_range_allows(.Some("\"other\""), "\"abc\"")
+
+    assert parse_range(.None, 100) == .Whole
+    assert parse_range(.Some("bytes=0-9"), 100) == .Range { start: 0, end: 9 }
+    assert parse_range(.Some("bytes=50-"), 100) == .Range { start: 50, end: 99 }
+    assert parse_range(.Some("bytes=-20"), 100) == .Range { start: 80, end: 99 }
+    assert parse_range(.Some("bytes=50-999"), 100) == .Range { start: 50, end: 99 }
+    assert parse_range(.Some("bytes=100-110"), 100) == .Unsatisfiable
+    assert parse_range(.Some("bytes=0-1, 2-3"), 100) == .Whole
+
+    assert accepts_gzip(.Some("gzip, deflate, br"))
+    assert !accepts_gzip(.Some("gzip;q=0, identity"))
+    assert !accepts_gzip(.None)
+
+    assert format_http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+}
+
+test "pairing store rate limits, expires, locks after 5 bad codes, and verifies HMAC URLs" {
+    provide { std.sys.Host } {
+        let store = PairingStore.new()
+        let t0: u64 = 1_000_000_000_000
+
+        // Rate limit allows PAIRING_RATE_LIMIT attempts per window, then blocks next
+        for _ in 0..PAIRING_RATE_LIMIT {
+            assert store.allow("192.168.1.50", t0)
+        }
+        assert !store.allow("192.168.1.50", t0 + 1_000_000)
+        assert store.allow("192.168.1.50", t0 + PAIRING_RATE_WINDOW_NS + 1)
+
+        // Create pairing & lock after 5 wrong codes
+        let req = store.create_pairing("iPhone", "MiniMoon", "ios", t0)
+        assert req.code.len() == 6
+        let (seq1, polled) = store.poll_requests(0)
+        assert seq1 == 1
+        assert polled.len() == 1
+
+        let wrong = if req.code == "000000" { "111111" } else { "000000" }
+        for _ in 0..4u64 {
+            assert store.confirm(req.pairing_id, wrong, t0 + 1000) == .WrongCode
+        }
+        assert store.confirm(req.pairing_id, wrong, t0 + 2000) == .Locked
+        // Even the right code fails once locked
+        assert store.confirm(req.pairing_id, req.code, t0 + 3000) == .Locked
+
+        // Fresh pairing confirms cleanly
+        let req2 = store.create_pairing("iPad", "MiniMoon", "ipados", t0)
+        assert store.confirm(req2.pairing_id, req2.code, t0 + 1000) is .Accepted(_)
+
+        // HMAC signed content URL binds item, client, generation, expires
+        let key = std.bytes.of_str(new_signing_key())
+        let sig = sign_content_url(key, "item-1", "dev-1", 1, 9999999999)
+        assert verify_content_url_sig(key, "item-1", "dev-1", 1, 9999999999, sig)
+        assert !verify_content_url_sig(key, "item-2", "dev-1", 1, 9999999999, sig)
+        assert !verify_content_url_sig(key, "item-1", "dev-1", 2, 9999999999, sig)
+    }
+}
+
+test "art resizer converts PNG to JPEG without enlarging and validates maxSize" {
+    assert parse_max_size("") == .Ok(.None)
+    assert parse_max_size("maxSize=300") == .Ok(.Some(300))
+    assert parse_max_size("maxSize=0").is_err()
+    assert parse_max_size("maxSize=99999").is_err()
+    assert parse_max_size("maxSize=abc").is_err()
+
+    assert fit_dimensions(200, 100, 100) == (100, 50)
+    assert fit_dimensions(40, 30, 100) == (40, 30)
+
+    // Generate a 120x80 RGBA PNG and resize to maxSize=60
+    let pixels: Vec<u8> = Vec.with_capacity(120 * 80 * 4)
+    for _ in 0..(120u64 * 80u64) {
+        pixels.push(200)
+        pixels.push(80)
+        pixels.push(40)
+        pixels.push(255)
+    }
+    let img = image.Image { w: 120, h: 80, pixels }
+    let png = image.png_encode(img)?
+    let jpg_opt = resize_art_to_jpeg(png, 60)
+    assert jpg_opt.is_some()
+    let jpg = jpg_opt.unwrap_or([])
+    assert jpg.len() > 2
+    assert jpg[0] == 0xFF && jpg[1] == 0xD8
+    let decoded = image.decode(jpg, image.Caps.default())?
+    assert decoded.w == 60
+    assert decoded.h == 40
+}

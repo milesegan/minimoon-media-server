@@ -1,0 +1,4 @@
+Package {
+    name: "audio_metadata"
+    version: "0.1.0"
+}

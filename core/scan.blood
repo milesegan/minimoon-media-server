@@ -1,0 +1,126 @@
+namespace minimoon
+
+/// One file found by walking a shared folder (MMP v1 §5 & §9).
+@derive(Eq, Show)
+pub struct ScannedFile {
+    pub path: str
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: Option<i64> = .None
+}
+
+/// Failure to list a folder or stat a file.
+@derive(Eq, Show)
+pub struct ScanError {
+    pub path: str
+    pub message: str
+}
+
+/// Result of walking a shared folder.
+@derive(Eq, Show)
+pub struct ScanResult {
+    pub files: Vec<ScannedFile> = []
+    pub errors: Vec<ScanError> = []
+}
+
+/// Whether a file or folder name is hidden from clients (dot files + OS metadata files).
+pub fn is_hidden_name(name: str) -> bool {
+    if name.is_empty() { return true }
+    if name.byte(0) == '.' { return true }
+    let lower = ascii_lower(name)
+    lower == "desktop.ini"
+        || lower == "thumbs.db"
+        || lower == "$$recycle.bin"
+        || lower == "system volume information"
+        || lower.starts_with("albumartsmall")
+        || lower.starts_with("albumart_{")
+}
+
+/// Walks `root`, skipping hidden files and never following symbolic links (spec §9).
+pub fn scan_folder(root: str) -> ScanResult needs { std.sys.Fs } {
+    let result = ScanResult {}
+    let visited: Set<str> = Set.new()
+    if (try std.sys.Fs.stat(root)) is .Ok(st) {
+        visited.insert("${st.dev}:${st.inode}:${st.inode_hi}")
+    }
+    walk_dir(root, "", mut visited, mut result)
+    result.files.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    result
+}
+
+priv fn walk_dir(dir: str, relative: str, mut visited: Set<str>, mut result: ScanResult) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        err => {
+            if err.kind == .NotFound && !relative.is_empty() {
+                return
+            }
+            result.errors.push(ScanError { path: relative.clone(), message: io_error_message(err) })
+            return
+        }
+    }
+    for entry in entries {
+        let name = entry.name
+        if entry.hidden || is_hidden_name(name) {
+            continue
+        }
+        let child_rel = if relative.is_empty() { name.clone() } else { "$relative/$name" }
+        let child_path = std.path.join(dir, name)
+        let st = std.sys.Fs.lstat(child_path) catch {
+            err => {
+                if err.kind == .NotFound { continue }
+                result.errors.push(ScanError { path: child_rel, message: io_error_message(err) })
+                continue
+            }
+        }
+        if st.kind == .Symlink {
+            continue
+        }
+        if st.kind == .Dir {
+            let key = "${st.dev}:${st.inode}:${st.inode_hi}"
+            if !visited.insert(move key) {
+                continue
+            }
+            walk_dir(child_path, child_rel, mut visited, mut result)
+        } else if st.kind == .File {
+            let ctime_opt: Option<i64> = if st.changed.ns != 0 { .Some(st.changed.ns) } else { .None }
+            result.files.push(ScannedFile {
+                path: child_rel
+                size: st.len
+                mtime_ns: st.modified.ns
+                ctime_ns: ctime_opt
+            })
+        }
+    }
+}
+
+/// Validates index path components: no empty, `.`, `..`, backslash, or hidden parts.
+pub fn is_valid_relative_path(relative: str) -> bool {
+    if relative.is_empty() { return false }
+    let parts = relative.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || is_hidden_name(part) || part.contains("\\") {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves an index path inside `root`, refusing traversal, hidden names, and symlinks (spec §9).
+pub fn resolve_inside(root: str, relative: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_valid_relative_path(relative) { return .None }
+    let cur = root.clone()
+    let parts = relative.split("/")
+    for part in parts {
+        cur = std.path.join(cur, part)
+        let st = std.sys.Fs.lstat(cur) catch { _ => return .None }
+        if st.kind == .Symlink {
+            return .None
+        }
+    }
+    let final_st = std.sys.Fs.lstat(cur) catch { _ => return .None }
+    if final_st.kind == .File {
+        .Some(cur)
+    } else {
+        .None
+    }
+}

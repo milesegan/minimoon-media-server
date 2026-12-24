@@ -1,0 +1,398 @@
+namespace minimoon
+
+// End-to-end integration tests exercising a live MediaServer over TCP HTTP/1.1:
+// /v1/server, /v1/index (full, files, gzip, 304), /v1/items/{id}/content (ranges, conditional),
+// /v1/items/{id}/art (raw & resized JPEG), pairing, HMAC signed content URLs, revocation, and pause/resume.
+
+priv struct RawHttpResponse {
+    status: u16
+    headers: Map<str, str>
+    body: Vec<u8>
+}
+
+priv fn RawHttpResponse.header(r: RawHttpResponse, name_lower: str) -> Option<str> {
+    r.headers.lookup(name_lower)
+}
+
+priv fn http_request(
+    port: u16,
+    method: str,
+    target: str,
+    extra_headers: [(str, str)],
+    body: [u8],
+) -> RawHttpResponse needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        port
+    }
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let req = std.bytes.Bytes.with_capacity(256 + body.len())
+    req.push_str("$method $target HTTP/1.1\r\n")
+    req.push_str("Host: 127.0.0.1:$port\r\n")
+    req.push_str("Connection: close\r\n")
+    for (k, v) in extra_headers {
+        req.push_str("$k: $v\r\n")
+    }
+    if !body.is_empty() {
+        req.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    req.push_str("\r\n")
+    if !body.is_empty() {
+        req.push_bytes(body)
+    }
+    std.sys.Net.send(fd, req.view_of())?
+
+    let resp_buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut resp_buf, 65536)?
+        if n == 0 { break }
+    }
+    let raw = std.bytes.Bytes.into_vec(move resp_buf)
+    parse_raw_http_response(raw)
+}
+
+priv fn parse_raw_http_response(raw: [u8]) -> RawHttpResponse {
+    // Find \r\n\r\n
+    let split_at: u64 = raw.len()
+    let i: u64 = 0
+    while i + 3 < raw.len() {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            split_at = i
+            break
+        }
+        i += 1
+    }
+    let head_str = std.text.from_utf8_slice(raw[0..split_at]) catch { _ => "" }
+    let body_start = if split_at + 4 <= raw.len() { split_at + 4 } else { raw.len() }
+    let body: Vec<u8> = Vec.with_capacity(raw.len() - body_start)
+    for b in raw[body_start..raw.len()] {
+        body.push(b)
+    }
+    let lines = head_str.split("\r\n")
+    let status: u16 = 0
+    if !lines.is_empty() {
+        let parts = lines[0].split(" ")
+        if parts.len() >= 2 {
+            status = (std.num.parse_u64(parts[1]) catch { _ => 0 }).to_u16()
+        }
+    }
+    let headers: Map<str, str> = Map.new()
+    let li: u64 = 1
+    while li < lines.len() {
+        let line = lines[li]
+        let colon = try line.find(":")
+        if colon is .Ok(pos) {
+            let k = ascii_lower(line[0..pos].trim())
+            let v = line[(pos + 1)..line.len()].trim()
+            headers.insert(k, v)
+        }
+        li += 1
+    }
+    RawHttpResponse { status, headers, body }
+}
+
+priv fn wait_until_indexed(handle: ServerHandle, min_items: u64) needs { std.sys.Clock } {
+    let waited: u64 = 0
+    while waited < 10_000_000_000 {
+        let pub_snap = handle.library().published()
+        if pub_snap.items.len() >= min_items {
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        waited += 20_000_000
+    }
+}
+
+priv fn make_test_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for _ in 0..(w.to_u64() * h.to_u64()) {
+        pixels.push(40)
+        pixels.push(120)
+        pixels.push(220)
+        pixels.push(255)
+    }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+test "live HTTP server serves index, ranges, gzip, art, and pause/resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-int-data-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+        let media_dir = std.r#test.TempDir.with_prefix("mmp-int-media-")?
+        defer { let _ = try std.r#test.TempDir.close(move media_dir) }
+
+        // Copy real FLAC fixture + create a 100x80 PNG image in the media folder
+        let flac_bytes = std.sys.Fs.read("tests/fixtures/sinewave.flac")?
+        std.sys.Fs.write(media_dir.join("sinewave.flac")?, flac_bytes.clone())?
+        let png_bytes = make_test_png(100, 80)?
+        std.sys.Fs.write(media_dir.join("poster.png")?, png_bytes.clone())?
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+
+            let port_opt = handle.wait_until_listening(5_000_000_000)
+            assert port_opt.is_some()
+            let port = port_opt.unwrap_or(0)
+            assert port > 0
+
+            // Add folder and wait for indexing
+            let _ = handle.library().add_shared_folder(media_dir.path(), .Some("Test Media"))?
+            wait_until_indexed(handle, 2)
+
+            // 1. GET /v1/server
+            let r_srv = http_request(port, "GET", "/v1/server", [], [])?
+            assert r_srv.status == 200
+            let srv_text = std.text.from_utf8_slice(r_srv.body)?
+            assert srv_text.contains("\"protocol\":{\"major\":1,\"minor\":0")
+            assert srv_text.contains("\"auth\":\"none\"")
+
+            // 2. GET /v1/index (plain, 304, gzip, ?view=files, bad view)
+            let r_idx = http_request(port, "GET", "/v1/index", [], [])?
+            assert r_idx.status == 200
+            let etag = r_idx.header("etag").unwrap_or("")
+            assert etag.starts_with("W/\"")
+            let idx_text = std.text.from_utf8_slice(r_idx.body)?
+            assert idx_text.contains("sinewave.flac")
+            assert idx_text.contains("44100")
+            assert idx_text.contains("poster.png")
+
+            let r_304 = http_request(port, "GET", "/v1/index", [("If-None-Match", etag.clone())], [])?
+            assert r_304.status == 304
+            assert r_304.body.is_empty()
+
+            let r_gz = http_request(port, "GET", "/v1/index", [("Accept-Encoding", "gzip")], [])?
+            assert r_gz.status == 200
+            assert r_gz.header("content-encoding") == .Some("gzip")
+            let decomp = std.compress.gzip.decompress(r_gz.body, 1_000_000)?
+            assert decomp == r_idx.body
+
+            let r_files = http_request(port, "GET", "/v1/index?view=files", [], [])?
+            assert r_files.status == 200
+            let files_text = std.text.from_utf8_slice(r_files.body)?
+            assert !files_text.contains("\"audio\"")
+            assert files_text.contains("sinewave.flac")
+
+            let r_bad_view = http_request(port, "GET", "/v1/index?view=bogus", [], [])?
+            assert r_bad_view.status == 400
+
+            // Find item IDs via published snapshot
+            let pub_snap = handle.library().published()
+            let flac_id = ""
+            let png_id = ""
+            for id in pub_snap.items.keys_view() {
+                if pub_snap.items.get_view(id) is .Some(item) {
+                    if item.path == "sinewave.flac" { flac_id = id.clone() }
+                    if item.path == "poster.png" { png_id = id.clone() }
+                }
+            }
+            assert !flac_id.is_empty()
+            assert !png_id.is_empty()
+
+            // 3. Content streaming: full 200, HEAD, 206 byte range, suffix range, 416, If-Range
+            let r_full = http_request(port, "GET", "/v1/items/$flac_id/content", [], [])?
+            assert r_full.status == 200
+            assert r_full.body == flac_bytes
+            let content_et = r_full.header("etag").unwrap_or("")
+            assert content_et.starts_with("\"")
+
+            let r_head = http_request(port, "HEAD", "/v1/items/$flac_id/content", [], [])?
+            assert r_head.status == 200
+            assert r_head.body.is_empty()
+            assert r_head.header("content-length") == .Some("${flac_bytes.len()}")
+
+            let r_range = http_request(port, "GET", "/v1/items/$flac_id/content", [("Range", "bytes=0-15")], [])?
+            assert r_range.status == 206
+            assert r_range.body.len() == 16
+            assert r_range.header("content-range") == .Some("bytes 0-15/${flac_bytes.len()}")
+
+            let r_416 = http_request(port, "GET", "/v1/items/$flac_id/content", [("Range", "bytes=999999-")], [])?
+            assert r_416.status == 416
+
+            // Mismatched If-Range returns full 200 instead of 206
+            let r_ifr = http_request(
+                port,
+                "GET",
+                "/v1/items/$flac_id/content",
+                [("Range", "bytes=0-15"), ("If-Range", "\"stale-etag\"")],
+                [],
+            )?
+            assert r_ifr.status == 200
+            assert r_ifr.body.len() == flac_bytes.len()
+
+            // 4. Art endpoint: raw image item + resized JPEG (?maxSize=50)
+            let r_art = http_request(port, "GET", "/v1/items/$png_id/art", [], [])?
+            assert r_art.status == 200
+            assert r_art.body == png_bytes
+
+            let r_art_sm = http_request(port, "GET", "/v1/items/$png_id/art?maxSize=50", [], [])?
+            assert r_art_sm.status == 200
+            assert r_art_sm.header("content-type") == .Some("image/jpeg")
+            let dec = image.decode(r_art_sm.body, image.Caps.default())?
+            assert dec.w == 50
+            assert dec.h == 40
+
+            // 5. Method not allowed & 404
+            let r_405 = http_request(port, "DELETE", "/v1/server", [], [])?
+            assert r_405.status == 405
+            let r_404 = http_request(port, "GET", "/v1/items/nonexistent/content", [], [])?
+            assert r_404.status == 404
+        }
+    }
+}
+
+test "live HTTP pairing flow, signed content URLs, and device revocation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-pair-data-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+        let media_dir = std.r#test.TempDir.with_prefix("mmp-pair-media-")?
+        defer { let _ = try std.r#test.TempDir.close(move media_dir) }
+
+        let flac_bytes = std.sys.Fs.read("tests/fixtures/sinewave.flac")?
+        std.sys.Fs.write(media_dir.join("song.flac")?, flac_bytes.clone())?
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+
+            let port = handle.wait_until_listening(5_000_000_000).unwrap_or(0)
+            assert port > 0
+            let _ = handle.library().add_shared_folder(media_dir.path(), .Some("Music"))?
+            wait_until_indexed(handle, 1)
+
+            // Enable pairing mode
+            handle.set_auth_mode(.Pairing)?
+
+            // Unauthenticated /v1/index must be 401
+            let r_unauth = http_request(port, "GET", "/v1/index", [], [])?
+            assert r_unauth.status == 401
+
+            // POST /v1/pair starts a pairing challenge
+            let pair_body = std.bytes.of_str("{\"clientName\":\"Test Phone\",\"app\":\"MiniMoon\",\"platform\":\"ios\"}")
+            let r_pair = http_request(
+                port,
+                "POST",
+                "/v1/pair",
+                [("Content-Type", "application/json")],
+                pair_body,
+            )?
+            assert r_pair.status == 200
+            let pair_json = std.text.from_utf8_slice(r_pair.body)?
+            let pcur = std.json.Cursor.new(std.bytes.of_str(pair_json))
+            let pairing_id = pcur.field("pairingId")?.as_str()?
+
+            // Server UI polls the pairing code
+            let (_, reqs) = handle.poll_pairing_requests(0)
+            assert reqs.len() == 1
+            assert reqs[0].pairing_id == pairing_id
+            assert reqs[0].client_name == "Test Phone"
+            let code = reqs[0].code.clone()
+
+            // Confirm with the 6-digit code
+            let confirm_body = std.bytes.of_str("{\"code\":\"$code\"}")
+            let r_conf = http_request(
+                port,
+                "POST",
+                "/v1/pair/$pairing_id/confirm",
+                [("Content-Type", "application/json")],
+                confirm_body,
+            )?
+            assert r_conf.status == 200
+            let conf_json = std.text.from_utf8_slice(r_conf.body)?
+            let ccur = std.json.Cursor.new(std.bytes.of_str(conf_json))
+            let token = ccur.field("token")?.as_str()?
+            let client_id = ccur.field("clientId")?.as_str()?
+            assert !token.is_empty()
+            assert !client_id.is_empty()
+
+            // Authenticated /v1/index succeeds
+            let auth_hdr = "Bearer $token"
+            let r_idx = http_request(port, "GET", "/v1/index", [("Authorization", auth_hdr.clone())], [])?
+            assert r_idx.status == 200
+
+            // Request signed content URL and fetch it WITHOUT Authorization header
+            let pub_snap = handle.library().published()
+            let item_id_s = ""
+            for id in pub_snap.items.keys_view() {
+                item_id_s = id.clone()
+            }
+            let r_url = http_request(
+                port,
+                "GET",
+                "/v1/items/$item_id_s/content-url",
+                [("Authorization", auth_hdr.clone())],
+                [],
+            )?
+            assert r_url.status == 200
+            let ucur = std.json.Cursor.new(r_url.body)
+            let signed_path = ucur.field("url")?.as_str()?
+            assert signed_path.starts_with("/v1/c/$item_id_s?")
+
+            let r_signed = http_request(port, "GET", signed_path, [], [])?
+            assert r_signed.status == 200
+            assert r_signed.body == flac_bytes
+
+            // Tampered signature rejected
+            let r_tamper = http_request(port, "GET", "${signed_path}x", [], [])?
+            assert r_tamper.status == 401
+
+            // Revoke the device: both Bearer token and signed URL are immediately rejected
+            handle.revoke_device(client_id)?
+            let r_rev_tok = http_request(port, "GET", "/v1/index", [("Authorization", auth_hdr)], [])?
+            assert r_rev_tok.status == 401
+            let rev_body = std.text.from_utf8_slice(r_rev_tok.body)?
+            assert rev_body.contains("token_revoked")
+
+            let r_rev_sig = http_request(port, "GET", signed_path, [], [])?
+            assert r_rev_sig.status == 401
+        }
+    }
+}

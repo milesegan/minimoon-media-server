@@ -1,0 +1,217 @@
+namespace minimoon
+
+priv const INDEX_SCHEMA_VERSION: str = "1"
+
+/// How the last metadata read of a file went (MMP v1 §8).
+@derive(Copy, Eq, Show)
+pub enum ReadStatus {
+    Read
+    Temporary { attempts: u32, retry_at_ms: i64 }
+    Unreadable
+}
+
+priv fn status_to_cols(st: ReadStatus) -> (i64, i64, i64) {
+    match st {
+        .Read => (0, 0, 0)
+        .Temporary { attempts, retry_at_ms } => (1, attempts.to_i64(), retry_at_ms)
+        .Unreadable => (2, 0, 0)
+    }
+}
+
+priv fn status_from_cols(status: i64, attempts: i64, retry_at_ms: i64) -> ReadStatus {
+    match status {
+        1 => {
+            let a: u32 = if attempts < 0 { 0 } else if attempts > 1000000 { 1000000 } else { attempts.to_u32() }
+            .Temporary { attempts: a, retry_at_ms }
+        }
+        2 => .Unreadable
+        _ => .Read
+    }
+}
+
+/// One indexed file record.
+@derive(Eq, Show)
+pub struct FileRecord {
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: Option<i64> = .None
+    pub reader_version: u32 = 0
+    pub status: ReadStatus = .Read
+    pub meta: Option<str> = .None
+}
+
+/// One shared folder's published files, keyed by relative path.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub files: Map<str, FileRecord> = Map.new()
+}
+
+/// A delta to apply to one folder's snapshot.
+@derive(Eq, Show)
+pub enum IndexChange {
+    Upsert { path: str, record: FileRecord }
+    Delete { path: str }
+}
+
+/// SQLite-backed index store (`index.sqlite`) via `bsqlite`.
+pub linear struct IndexStore {
+    priv db: bsqlite.Database
+}
+
+pub fn IndexStore.open(path: str) -> IndexStore needs { std.sys.Fs } fails { ServerError } {
+    let existing = try { open_existing_index(path)? }
+    match move existing {
+        .Ok(store) => store
+        .Err(_) => {
+            // Rebuild index if corrupt or different schema version (spec §8).
+            let _ = try { std.sys.Fs.remove(path)? }
+            let _ = try { std.sys.Fs.remove("$path-wal")? }
+            let _ = try { std.sys.Fs.remove("$path-shm")? }
+            let _ = try { std.sys.Fs.remove("$path-journal")? }
+            open_existing_index(path)?
+        }
+    }
+}
+
+pub fn IndexStore.in_memory() -> IndexStore needs { std.sys.Fs } fails { ServerError } {
+    let db = bsqlite.Database.open_memory_rw() catch { e => fail ServerError.new("can't open in-memory index: $e") }
+    let res = try { create_index_schema(mut db)? }
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    IndexStore { db }
+}
+
+priv fn open_existing_index(path: str) -> IndexStore needs { std.sys.Fs } fails { ServerError } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir) catch { e => fail ServerError.new("can't create $dir: ${io_error_message(e)}") }
+        }
+    }
+    let db = bsqlite.Database.open_rw(path) catch { e => fail ServerError.new("can't open index at $path: $e") }
+    let check_res = try {
+        let _ = try db.exec("PRAGMA journal_mode=WAL")
+        let _ = try db.exec("PRAGMA synchronous=NORMAL")
+        let rows = db.query("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'info'") catch { e => fail ServerError.new("index query failed: $e") }
+        let has_info: bool = if rows.cell(0, 0) is .Some(v) { (v.as_i64() ?? 0) > 0 } else { false }
+        if has_info {
+            let vrows = db.query("SELECT value FROM info WHERE key = 'schema_version'") catch { e => fail ServerError.new("schema query failed: $e") }
+            let ver: Option<str> = if vrows.cell(0, 0) is .Some(v) { v.as_str() } else { .None }
+            if ver != .Some(INDEX_SCHEMA_VERSION) {
+                fail ServerError.new("index schema version mismatch")
+            }
+        } else {
+            create_index_schema(mut db)?
+        }
+    }
+    if check_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    IndexStore { db }
+}
+
+priv fn create_index_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { ServerError } {
+    let _ = db.exec("CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT NOT NULL)") catch { e => fail ServerError.new("create info failed: $e") }
+    let _ = db.exec("CREATE TABLE snapshots (folder TEXT PRIMARY KEY, scanned_at INTEGER NOT NULL)") catch { e => fail ServerError.new("create snapshots failed: $e") }
+    let _ = db.exec("CREATE TABLE files (folder TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER, reader_version INTEGER NOT NULL, status INTEGER NOT NULL, attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL, meta TEXT, PRIMARY KEY (folder, path))") catch { e => fail ServerError.new("create files failed: $e") }
+    let _ = db.exec_params("INSERT INTO info (key, value) VALUES ('schema_version', ?1)", [bsqlite.OwnedVal.text(INDEX_SCHEMA_VERSION)]) catch { e => fail ServerError.new("insert schema_version failed: $e") }
+}
+
+pub fn IndexStore.load(mut store: IndexStore) -> Map<str, Snapshot> needs { std.sys.Fs } fails { ServerError } {
+    let snapshots: Map<str, Snapshot> = Map.new()
+    let frows = store.db.query("SELECT folder FROM snapshots") catch { e => fail ServerError.new("load snapshots failed: $e") }
+    for r in 0..frows.len() {
+        if frows.cell(r, 0) is .Some(v) {
+            if v.as_str() is .Some(fid) {
+                snapshots.insert(fid, Snapshot {})
+            }
+        }
+    }
+    let rows = store.db.query("SELECT folder, path, size, mtime_ns, reader_version, status, attempts, retry_at, meta, ctime_ns FROM files") catch { e => fail ServerError.new("load files failed: $e") }
+    for r in 0..rows.len() {
+        let .Some(fv) = rows.cell(r, 0) else { continue }
+        let .Some(fid) = fv.as_str() else { continue }
+        let .Some(pv) = rows.cell(r, 1) else { continue }
+        let .Some(path) = pv.as_str() else { continue }
+        let sz_i = if rows.cell(r, 2) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let size: u64 = if sz_i < 0 { 0 } else { sz_i.to_u64() }
+        let mtime_ns = if rows.cell(r, 3) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let rv_i = if rows.cell(r, 4) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let reader_version: u32 = if rv_i < 0 { 0 } else { rv_i.to_u32() }
+        let st_i = if rows.cell(r, 5) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let att_i = if rows.cell(r, 6) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let ret_i = if rows.cell(r, 7) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let meta: Option<str> = if rows.cell(r, 8) is .Some(v) { v.as_str() } else { .None }
+        let ctime_ns: Option<i64> = if rows.cell(r, 9) is .Some(v) { v.as_i64() } else { .None }
+        let rec = FileRecord {
+            size
+            mtime_ns
+            ctime_ns
+            reader_version
+            status: status_from_cols(st_i, att_i, ret_i)
+            meta
+        }
+        if snapshots.remove(fid) is .Some(snap) {
+            snap.files.insert(path, move rec)
+            snapshots.insert(fid, move snap)
+        }
+    }
+    snapshots
+}
+
+pub fn IndexStore.apply(mut store: IndexStore, folder: str, changes: [IndexChange], scanned_at_ms: i64) needs { std.sys.Fs } fails { ServerError } {
+    store.db.transaction { mut db =>
+        for i in 0..changes.len() {
+            match changes[i] {
+                .Upsert { path, record } => {
+                    let (st_col, att_col, ret_col) = status_to_cols(record.status)
+                    let meta_val = if record.meta is .Some(m) { bsqlite.OwnedVal.text(m) } else { bsqlite.OwnedVal.Null }
+                    let ctime_val = if record.ctime_ns is .Some(c) { bsqlite.OwnedVal.Int(c) } else { bsqlite.OwnedVal.Null }
+                    let _ = db.exec_params(
+                        "INSERT INTO files (folder, path, size, mtime_ns, reader_version, status, attempts, retry_at, meta, ctime_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (folder, path) DO UPDATE SET size = excluded.size, mtime_ns = excluded.mtime_ns, reader_version = excluded.reader_version, status = excluded.status, attempts = excluded.attempts, retry_at = excluded.retry_at, meta = excluded.meta, ctime_ns = excluded.ctime_ns",
+                        [
+                            bsqlite.OwnedVal.text(folder),
+                            bsqlite.OwnedVal.text(path),
+                            bsqlite.OwnedVal.Int(record.size.to_i64()),
+                            bsqlite.OwnedVal.Int(record.mtime_ns),
+                            bsqlite.OwnedVal.Int(record.reader_version.to_i64()),
+                            bsqlite.OwnedVal.Int(st_col),
+                            bsqlite.OwnedVal.Int(att_col),
+                            bsqlite.OwnedVal.Int(ret_col),
+                            move meta_val,
+                            move ctime_val,
+                        ]
+                    )?
+                }
+                .Delete { path } => {
+                    let _ = db.exec_params(
+                        "DELETE FROM files WHERE folder = ?1 AND path = ?2",
+                        [bsqlite.OwnedVal.text(folder), bsqlite.OwnedVal.text(path)]
+                    )?
+                }
+            }
+        }
+        let _ = db.exec_params(
+            "INSERT INTO snapshots (folder, scanned_at) VALUES (?1, ?2) ON CONFLICT (folder) DO UPDATE SET scanned_at = excluded.scanned_at",
+            [bsqlite.OwnedVal.text(folder), bsqlite.OwnedVal.Int(scanned_at_ms)]
+        )?
+    } catch { e => fail ServerError.new("apply index changes failed: $e") }
+}
+
+pub fn IndexStore.remove_folder(mut store: IndexStore, folder: str) needs { std.sys.Fs } fails { ServerError } {
+    store.db.transaction { mut db =>
+        let _ = db.exec_params("DELETE FROM files WHERE folder = ?1", [bsqlite.OwnedVal.text(folder)])?
+        let _ = db.exec_params("DELETE FROM snapshots WHERE folder = ?1", [bsqlite.OwnedVal.text(folder)])?
+    } catch { e => fail ServerError.new("remove folder from index failed: $e") }
+}
+
+pub fn IndexStore.reset_reader_versions(mut store: IndexStore) needs { std.sys.Fs } fails { ServerError } {
+    let _ = store.db.exec("UPDATE files SET reader_version = 0") catch { e => fail ServerError.new("reset reader versions failed: $e") }
+}
+
+pub fn IndexStore.close(move store: IndexStore) needs { std.sys.Fs } {
+    let IndexStore { db } = move store
+    bsqlite.Database.close(move db)
+}

@@ -1,0 +1,370 @@
+namespace audio_metadata.wav
+
+/// A parsed RIFF INFO LIST tag (from a WAV file).
+@derive(Eq, Show)
+pub struct RiffInfoList {
+    pub items: Vec<(str, str)> = []
+}
+
+pub fn RiffInfoList.new() -> RiffInfoList {
+    RiffInfoList {}
+}
+
+pub fn RiffInfoList.len(r: RiffInfoList) -> u64 {
+    r.items.len()
+}
+
+pub fn RiffInfoList.is_empty(r: RiffInfoList) -> bool {
+    r.items.is_empty()
+}
+
+pub fn RiffInfoList.get(r: RiffInfoList, key: str) -> Option<str> {
+    for i in 0..r.items.len() {
+        if r.items[i].0 == key {
+            return .Some(r.items[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn verify_riff_info_key(key: str) -> bool {
+    if key.len() != 4 {
+        return false
+    }
+    for i in 0..4 {
+        let b = key.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse RIFF INFO subchunks from `data[start..end]`.
+pub fn parse_riff_info(
+    data: [u8],
+    start: u64,
+    end: u64,
+    mut tag: RiffInfoList,
+    options: audio_metadata.ParseOptions
+) fails { audio_metadata.Error } {
+    let parse_mode = options.parsing_mode
+    let clamped_end = if end <= data.len() { end } else { data.len() }
+    let pos = start
+    while pos + 8 <= clamped_end {
+        let fourcc = data[pos..pos + 4]
+        let chunk_size = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        pos += 8
+        let key_res = try audio_metadata.internal.utf8_decode(fourcc)
+        let key_str: str = match key_res {
+            .Ok(k) if verify_riff_info_key(k) => k
+            _ => {
+                if parse_mode is .Strict {
+                    fail audio_metadata.Error.file_decoding(.Wav, "RIFF INFO item key contains invalid characters")
+                }
+                if chunk_size > clamped_end - pos {
+                    break
+                }
+                pos += chunk_size
+                if chunk_size % 2 == 1 && pos < clamped_end {
+                    pos += 1
+                }
+                continue
+            }
+        }
+        if chunk_size > clamped_end - pos {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.size_mismatch()
+            }
+            break
+        }
+        audio_metadata.internal.check_alloc(chunk_size, options.max_allocation_size)?
+        let val_bytes = data[pos..pos + chunk_size]
+        pos += chunk_size
+        // RIFF chunks are word-aligned (padded with 1 byte if odd size)
+        if chunk_size % 2 == 1 && pos < clamped_end {
+            pos += 1
+        }
+        // Strip NUL terminator and everything after first NUL
+        let end_idx = std.bytes.find_byte(val_bytes, 0, val_bytes.len(), 0)
+        let trimmed = val_bytes[0..end_idx]
+        match try audio_metadata.internal.utf8_decode(trimmed) {
+            .Ok(val) => tag.items.push((key_str, val))
+            .Err(_) => {
+                if parse_mode is .Strict {
+                    fail audio_metadata.Error.file_decoding(.Wav, "Failed to read RIFF INFO item value")
+                }
+                // Non-UTF-8 system encoding in RIFF INFO: skip in relaxed/best-attempt
+            }
+        }
+    }
+}
+
+/// Convert a RiffInfoList into a generic Tag.
+pub fn RiffInfoList.to_tag(r: RiffInfoList) -> audio_metadata.Tag {
+    let tag = audio_metadata.Tag.new(.RiffInfo)
+    for i in 0..r.items.len() {
+        let k = r.items[i].0
+        let v = r.items[i].1
+        if audio_metadata.ItemKey.from_key(.RiffInfo, k) is .Some(item_key) {
+            if item_key is .Popularimeter {
+                if audio_metadata.internal.parse_u32_opt(v) is .Some(raw_val) && raw_val <= 255 {
+                    let popm = audio_metadata.Popularimeter.from_raw(.None, .RiffInfo, raw_val.to_u8(), 0)
+                    tag.push_text(.Popularimeter, popm.to_str())
+                }
+            } else {
+                tag.push_text(item_key, v)
+            }
+        }
+    }
+    tag
+}
+
+priv const FMT_PCM: u16 = 0x0001
+priv const FMT_IEEE_FLOAT: u16 = 0x0003
+priv const FMT_EXTENSIBLE: u16 = 0xFFFE
+
+/// WAV audio encoding format.
+@derive(Copy, Eq, Hash, Show)
+pub enum Format {
+    Pcm
+    IeeeFloat
+    Other { code: u16 }
+}
+
+/// WAV file audio properties.
+@derive(Copy, Eq, Show)
+pub struct Properties {
+    pub format: Format = .Other { code: 0 }
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub sample_rate: u32 = 0
+    pub bit_depth: u8 = 0
+    pub channels: u8 = 0
+    pub channel_mask: Option<audio_metadata.ChannelMask> = .None
+}
+
+pub fn Properties.to_file_properties(p: Properties) -> audio_metadata.FileProperties {
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: .Some(p.bit_depth),
+        channels: .Some(p.channels),
+        channel_mask: p.channel_mask
+    }
+}
+
+/// A parsed WAV file.
+@derive(Eq, Show)
+pub struct File {
+    pub properties: Properties = Properties {}
+    pub riff_info_tag: Option<RiffInfoList> = .None
+    pub id3v2_tag: Option<audio_metadata.id3v2.Tag> = .None
+}
+
+pub fn File.to_tagged_file(f: File) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.id3v2_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    if f.riff_info_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Wav, f.properties.to_file_properties(), move tags)
+}
+
+/// Read a WAV (RIFF WAVE) file from raw bytes.
+pub fn read(data: [u8], options: audio_metadata.ParseOptions) -> File fails { audio_metadata.Error } {
+    if data.len() < 12 {
+        fail audio_metadata.Error.file_decoding(.Wav, "WAV file is too short")
+    }
+    if !std.bytes.eq(data[0..4], b"RIFF") {
+        fail audio_metadata.Error.file_decoding(.Wav, "WAV file doesn't contain a RIFF chunk")
+    }
+    if !std.bytes.eq(data[8..12], b"WAVE") {
+        fail audio_metadata.Error.file_decoding(.Wav, "Found RIFF file, format is not WAVE")
+    }
+
+    let fmt_start: u64 = 0
+    let fmt_len: u64 = 0
+    let has_fmt = false
+    let stream_len: u32 = 0
+    let total_samples: u32 = 0
+
+    let riff_info = RiffInfoList.new()
+    let id3v2_tag: Option<audio_metadata.id3v2.Tag> = .None
+
+    let pos: u64 = 12
+    while pos + 8 <= data.len() {
+        let fourcc = data[pos..pos + 4]
+        let chunk_size = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let content_start = pos + 8
+        let rem = data.len() - content_start
+        let avail = if chunk_size <= rem { chunk_size } else { rem }
+        let next_pos = content_start + avail
+        if chunk_size % 2 == 1 && next_pos < data.len() {
+            next_pos += 1
+        }
+
+        if std.bytes.eq(fourcc, b"fmt ") && options.read_properties && !has_fmt {
+            fmt_start = content_start
+            fmt_len = avail
+            has_fmt = true
+        } else if std.bytes.eq(fourcc, b"fact") && options.read_properties && total_samples == 0 && avail >= 4 {
+            total_samples = std.bytes.load_u32_le(data, content_start)
+        } else if std.bytes.eq(fourcc, b"data") && options.read_properties && stream_len == 0 {
+            stream_len = avail.to_u32()
+        } else if std.bytes.eq(fourcc, b"LIST") {
+            if avail < 4 {
+                fail audio_metadata.Error.file_decoding(.Wav, "Invalid LIST chunk size")
+            }
+            if std.bytes.eq(data[content_start..content_start + 4], b"INFO") && options.read_tags {
+                if chunk_size > rem {
+                    fail audio_metadata.Error.size_mismatch()
+                }
+                parse_riff_info(data, content_start + 4, content_start + chunk_size, mut riff_info, options)?
+            }
+        } else if (std.bytes.eq(fourcc, b"ID3 ") || std.bytes.eq(fourcc, b"id3 ")) && options.read_tags {
+            if chunk_size > rem {
+                fail audio_metadata.Error.size_mismatch()
+            }
+            let chunk_slice = data[content_start..content_start + chunk_size]
+            let ic = audio_metadata.internal.Cursor.new(chunk_slice)
+            let hdr = audio_metadata.id3v2.parse_header(mut ic, chunk_slice)?
+            let parsed = audio_metadata.id3v2.parse(mut ic, chunk_slice, hdr, options)?
+            if id3v2_tag is .Some(_) {
+                let .Some(existing) = std.mem.take(mut id3v2_tag) else { pos = next_pos; continue }
+                existing.append_frames(move parsed)
+                id3v2_tag = .Some(existing)
+            } else {
+                id3v2_tag = .Some(parsed)
+            }
+        }
+
+        pos = next_pos
+    }
+
+    let properties = if options.read_properties {
+        if !has_fmt {
+            fail audio_metadata.Error.file_decoding(.Wav, "File does not contain a valid \"fmt \" chunk")
+        }
+        parse_wav_properties(data[fmt_start..fmt_start + fmt_len], total_samples, stream_len, data.len())?
+    } else {
+        Properties {}
+    }
+
+    let riff_opt: Option<RiffInfoList> = if riff_info.is_empty() { .None } else { .Some(riff_info) }
+    File { properties, riff_info_tag: riff_opt, id3v2_tag }
+}
+
+priv fn parse_wav_properties(
+    fmt: [u8],
+    total_samples_in: u32,
+    stream_len: u32,
+    file_length: u64
+) -> Properties fails { audio_metadata.Error } {
+    if fmt.len() < 16 {
+        fail audio_metadata.Error.file_decoding(.Wav, "File does not contain a valid \"fmt \" chunk")
+    }
+    if stream_len == 0 {
+        fail audio_metadata.Error.file_decoding(.Wav, "File does not contain a \"data\" chunk")
+    }
+
+    let format_tag = std.bytes.load_u16_le(fmt, 0)
+    let channels_u16 = std.bytes.load_u16_le(fmt, 2)
+    let sample_rate = std.bytes.load_u32_le(fmt, 4)
+    let bytes_per_second = std.bytes.load_u32_le(fmt, 8)
+    let block_align = std.bytes.load_u16_le(fmt, 12)
+    let bits_per_sample = std.bytes.load_u16_le(fmt, 14)
+
+    let valid_bps: u16 = 0
+    let channel_mask: Option<audio_metadata.ChannelMask> = .None
+
+    if format_tag == FMT_EXTENSIBLE {
+        if fmt.len() < 40 {
+            fail audio_metadata.Error.file_decoding(.Wav, "Extensible format identified, invalid \"fmt \" chunk size (< 40)")
+        }
+        valid_bps = std.bytes.load_u16_le(fmt, 18)
+        channel_mask = .Some(audio_metadata.ChannelMask.new(std.bytes.load_u32_le(fmt, 20)))
+        format_tag = std.bytes.load_u16_le(fmt, 24)
+    }
+
+    if channels_u16 == 0 || channels_u16 > 255 {
+        fail audio_metadata.Error.file_decoding(.Wav, "File contains invalid channel count (must be 1..=255)")
+    }
+
+    let channels = channels_u16.to_u8()
+    let bytes_per_sample = block_align / channels_u16
+    let bit_depth: u8 = if valid_bps > 0 {
+        if valid_bps > 255 { 255 } else { valid_bps.to_u8() }
+    } else if bits_per_sample > 0 {
+        if bits_per_sample > 255 { 255 } else { bits_per_sample.to_u8() }
+    } else {
+        let bits = bytes_per_sample.to_u32() * 8
+        if bits > 255 { 255 } else { bits.to_u8() }
+    }
+
+    let is_pcm = format_tag == FMT_PCM || format_tag == FMT_IEEE_FLOAT
+    let total_samples = total_samples_in
+    if !is_pcm && total_samples == 0 {
+        fail audio_metadata.Error.file_decoding(.Wav, "Non-PCM format identified, no \"fact\" chunk found")
+    }
+    if is_pcm {
+        if bits_per_sample % 8 != 0 {
+            fail audio_metadata.Error.file_decoding(.Wav, "Bits per sample is not a multiple of 8")
+        }
+        if bits_per_sample > 0 {
+            let denom = channels.to_u32() * (bits_per_sample / 8).to_u32()
+            if denom > 0 {
+                total_samples = stream_len / denom
+            }
+        }
+    }
+
+    let duration = std.time.Duration { ns: 0 }
+    let overall_bitrate: u32 = 0
+    let audio_bitrate: u32 = if bytes_per_second > 0 {
+        audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.div_round(bytes_per_second.to_u64() * 8, 1000))
+    } else {
+        0
+    }
+
+    let sr_u64 = sample_rate.to_u64()
+    let bps_u64 = bytes_per_second.to_u64()
+    if sr_u64 > 0 && total_samples > 0 {
+        let length_ms = audio_metadata.internal.mul_div_round_u64(total_samples.to_u64(), 1000, sr_u64)
+        duration = audio_metadata.internal.duration_from_millis_clamped(length_ms)
+        if length_ms > 0 {
+            overall_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_round_u64(file_length, 8, length_ms))
+            if audio_bitrate == 0 {
+                audio_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_round_u64(stream_len.to_u64(), 8, length_ms))
+            }
+        }
+    } else if stream_len > 0 && bps_u64 > 0 {
+        let length_ms = audio_metadata.internal.mul_div_round_u64(stream_len.to_u64(), 1000, bps_u64)
+        duration = audio_metadata.internal.duration_from_millis_clamped(length_ms)
+        if length_ms > 0 {
+            overall_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_round_u64(file_length, 8, length_ms))
+        }
+    }
+
+    let format: Format = match format_tag {
+        0x0001 => .Pcm
+        0x0003 => .IeeeFloat
+        other => .Other { code: other }
+    }
+
+    Properties {
+        format,
+        duration,
+        overall_bitrate,
+        audio_bitrate,
+        sample_rate,
+        bit_depth,
+        channels,
+        channel_mask
+    }
+}

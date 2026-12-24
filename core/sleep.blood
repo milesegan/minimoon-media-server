@@ -1,0 +1,57 @@
+namespace minimoon
+
+/// Tracks active streaming downloads and `keep_awake` to manage the OS idle-sleep assertion
+/// (MMP v1 §8, "Sleep").
+@derive(Copy)
+pub struct SleepState {
+    pub streaming: u64 = 0
+    pub last_end_ns: Option<u64> = .None
+    pub keep_awake: bool = false
+    pub grace_ns: u64 = 600_000_000_000u64 // 10 minutes
+    pub assertion_held: bool = false
+}
+
+pub fn SleepState.new(grace_ns: u64) -> SleepState {
+    SleepState { grace_ns }
+}
+
+pub fn SleepState.started(mut s: SleepState) {
+    s.streaming += 1
+}
+
+pub fn SleepState.finished(mut s: SleepState, now_ns: u64) {
+    if s.streaming > 0 {
+        s.streaming -= 1
+    }
+    s.last_end_ns = .Some(now_ns)
+}
+
+pub fn SleepState.set_keep_awake(mut s: SleepState, on: bool) {
+    s.keep_awake = on
+}
+
+pub fn SleepState.wants_awake(s: SleepState, now_ns: u64) -> bool {
+    if s.keep_awake || s.streaming > 0 {
+        return true
+    }
+    if s.last_end_ns is .Some(at) {
+        return now_ns >= at && (now_ns - at) < s.grace_ns
+    }
+    false
+}
+
+/// Reconciles the OS idle-sleep assertion with `SleepState.wants_awake`.
+pub fn SleepState.sync_assertion(mut s: SleepState, now_ns: u64) needs { PlatformSys } {
+    let want = s.wants_awake(now_ns)
+    if want != s.assertion_held {
+        PlatformSys.sleep_assertion_set(if want { 1 } else { 0 })
+        s.assertion_held = want
+    }
+}
+
+pub fn SleepState.release_assertion(mut s: SleepState) needs { PlatformSys } {
+    if s.assertion_held {
+        PlatformSys.sleep_assertion_set(0)
+        s.assertion_held = false
+    }
+}

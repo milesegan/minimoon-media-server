@@ -1,0 +1,121 @@
+namespace minimoon
+
+/// Low-level OS bridge for macOS/POSIX platform services (FSEvents, DiskArbitration, IOKit sleep,
+/// `openat(O_NOFOLLOW)`, `statfs`, `getifaddrs`, `gethostname`, `TIOCGWINSZ`).
+pub shareable extern service PlatformSys {
+    fn stdout_is_tty() -> i32 = "mmp_stdout_is_tty"
+    fn term_width() -> u32 = "mmp_term_width"
+    fn hostname(mut out: [u8]) -> i64 = "mmp_hostname"
+    fn open_inside(root: [u8], rel: [u8]) -> i32 = "mmp_open_inside"
+    fn pread_fd(fd: i32, offset: u64, mut out: [u8]) -> i64 = "mmp_pread_fd"
+    fn fstat_fd(fd: i32, mut out_size: u64, mut out_mtime_ns: i64) -> i32 = "mmp_fstat_fd"
+    fn close_fd(fd: i32) = "mmp_close_fd"
+    fn peer_ip(fd: i32, mut out: [u8]) -> i64 = "mmp_peer_ip"
+    fn preferred_lan_ip(mut out: [u8]) -> i64 = "mmp_preferred_lan_ip"
+    fn mount_point(path: [u8], mut out: [u8]) -> i64 = "mmp_mount_point"
+    fn is_removable(path: [u8]) -> i32 = "mmp_is_removable"
+    fn sleep_assertion_set(on: i32) = "mmp_sleep_assertion_set"
+    fn fsevents_current_id() -> u64 = "mmp_fsevents_current_id"
+    fn fsevents_start(paths_nul: [u8], since_id: u64) -> u64 = "mmp_fsevents_start"
+    fn fsevents_poll(handle: u64, mut out: [u8]) -> i64 = "mmp_fsevents_poll"
+    fn fsevents_stop(handle: u64) = "mmp_fsevents_stop"
+    fn volume_monitor_start() -> u64 = "mmp_volume_monitor_start"
+    fn volume_monitor_poll(handle: u64) -> i32 = "mmp_volume_monitor_poll"
+    fn volume_monitor_stop(handle: u64) = "mmp_volume_monitor_stop"
+}
+
+/// Owned file descriptor opened via component-by-component `O_NOFOLLOW`.
+pub linear struct SafeFile {
+    priv fd: i32
+}
+
+pub fn SafeFile.open(root: str, relative: str) -> SafeFile needs { PlatformSys } fails { ServerError } {
+    let fd = PlatformSys.open_inside(root, relative)
+    if fd < 0 {
+        fail ServerError.new("can't open $relative")
+    }
+    SafeFile { fd }
+}
+
+pub fn SafeFile.stat(f: SafeFile) -> (u64, i64) needs { PlatformSys } fails { ServerError } {
+    let size: u64 = 0
+    let mtime_ns: i64 = 0
+    let rc = PlatformSys.fstat_fd(f.fd, mut size, mut mtime_ns)
+    if rc < 0 {
+        fail ServerError.new("fstat failed")
+    }
+    (size, mtime_ns)
+}
+
+pub fn SafeFile.read_exact_at(f: SafeFile, offset: u64, len: u64) -> Vec<u8> needs { PlatformSys } fails { ServerError } {
+    let buf = std.bytes.Bytes.zeroed(len)
+    let got: u64 = 0
+    while got < len {
+        let n = PlatformSys.pread_fd(f.fd, offset + got, mut buf.slice_mut(got, len))
+        if n <= 0 {
+            fail ServerError.new("short read")
+        }
+        got += n.to_u64()
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn SafeFile.close(move f: SafeFile) needs { PlatformSys } {
+    let SafeFile { fd } = move f
+    PlatformSys.close_fd(fd)
+}
+
+pub fn stdout_is_tty() -> bool needs { PlatformSys } {
+    PlatformSys.stdout_is_tty() != 0
+}
+
+pub fn term_width() -> u64 needs { PlatformSys } {
+    PlatformSys.term_width().to_u64()
+}
+
+pub fn system_hostname() -> str needs { PlatformSys } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let n = PlatformSys.hostname(mut buf.slice_mut(0, 256))
+    if n <= 0 {
+        return "localhost"
+    }
+    let slice = buf.view_range(0, n.to_u64())
+    std.text.from_utf8_lossy(slice)
+}
+
+pub fn platform_preferred_lan_ip() -> Option<str> needs { PlatformSys } {
+    let buf = std.bytes.Bytes.zeroed(64)
+    let n = PlatformSys.preferred_lan_ip(mut buf.slice_mut(0, 64))
+    if n <= 0 {
+        return .None
+    }
+    let slice = buf.view_range(0, n.to_u64())
+    .Some(std.text.from_utf8_lossy(slice))
+}
+
+pub fn platform_mount_point(path: str) -> Option<str> needs { PlatformSys } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = PlatformSys.mount_point(path, mut buf.slice_mut(0, 4096))
+    if n <= 0 {
+        return .None
+    }
+    let slice = buf.view_range(0, n.to_u64())
+    .Some(std.text.from_utf8_lossy(slice))
+}
+
+pub fn platform_peer_ip(fd: std.os.Fd) -> str needs { PlatformSys } {
+    let raw = fd.borrow().raw_fd()
+    let buf = std.bytes.Bytes.zeroed(64)
+    let n = PlatformSys.peer_ip(raw, mut buf.slice_mut(0, 64))
+    if n <= 0 { return "127.0.0.1" }
+    std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+}
+
+pub fn platform_is_removable(path: str) -> Option<bool> needs { PlatformSys } {
+    let rc = PlatformSys.is_removable(path)
+    if rc < 0 {
+        .None
+    } else {
+        .Some(rc != 0)
+    }
+}

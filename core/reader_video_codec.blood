@@ -1,0 +1,354 @@
+namespace minimoon
+
+// Codec-level metadata helpers for video streams (MMP v1 §5):
+// H.273 transfer mapping, Dolby Vision config records (`dvcC`/`dvvC`/`dvwC`),
+// HDR10+ SEI detection in the first HEVC access unit, AAC AudioSpecificConfig decoded channels,
+// AC-3 / E-AC-3 channels, frame rate snapping/rounding, and leading year extraction.
+
+pub fn transfer_name(code: u16) -> Option<str> {
+    match code {
+        16 => .Some("pq")
+        18 => .Some("hlg")
+        0 | 2 | 3 => .None
+        _ => .Some("sdr")
+    }
+}
+
+/// Dolby Vision configuration record (`dvcC`, `dvvC`, or `dvwC`).
+@derive(Copy, Eq, Show)
+pub struct DolbyVision {
+    pub profile: u8
+    pub compatibility: u8
+}
+
+pub fn DolbyVision.parse(record: [u8]) -> Option<DolbyVision> {
+    if record.len() < 5 { return .None }
+    .Some(DolbyVision {
+        profile: record[2] >> 1
+        compatibility: record[4] >> 4
+    })
+}
+
+pub fn DolbyVision.implies_pq(dv: DolbyVision) -> bool {
+    dv.profile == 5 || (dv.profile == 10 && dv.compatibility == 0)
+}
+
+/// Extracts NAL length size (1..=4) from an `hvcC` configuration record.
+pub fn hevc_nal_length_size(hvcc: [u8]) -> u64 {
+    if hvcc.len() > 21 {
+        ((hvcc[21] & 3u8).to_u64()) + 1
+    } else {
+        4
+    }
+}
+
+/// Whether a length-prefixed HEVC access unit carries an HDR10+ SEI message
+/// (ITU-T T.35 Samsung 0xB5 0x003C 0x0001 app id 4).
+pub fn has_hdr10_plus(access_unit: [u8], nal_length_size: u64) -> bool {
+    if nal_length_size < 1 || nal_length_size > 4 { return false }
+    let pos: u64 = 0
+    while pos + nal_length_size <= access_unit.len() {
+        let len: u64 = 0
+        for i in 0..nal_length_size {
+            len = (len << 8) | access_unit[pos + i].to_u64()
+        }
+        pos += nal_length_size
+        if len < 2 || pos + len > access_unit.len() {
+            break
+        }
+        let nal_type = (access_unit[pos] >> 1) & 0x3Fu8
+        if nal_type == 39 {
+            let rbsp = unescape_nal(access_unit[pos + 2..pos + len])
+            if sei_has_hdr10_plus(rbsp) {
+                return true
+            }
+        }
+        pos += len
+    }
+    false
+}
+
+priv fn unescape_nal(nal: [u8]) -> Vec<u8> {
+    let rbsp: Vec<u8> = Vec.with_capacity(nal.len())
+    let zeros: u64 = 0
+    for i in 0..nal.len() {
+        let b = nal[i]
+        if zeros >= 2 && b == 3 {
+            zeros = 0
+            continue
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+        rbsp.push(b)
+    }
+    rbsp
+}
+
+priv fn sei_has_hdr10_plus(rbsp: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < rbsp.len() && rbsp[pos] != 0x80 {
+        let ptype = read_sei_val(rbsp, mut pos)
+        let .Some(pt) = ptype else { return false }
+        let psize = read_sei_val(rbsp, mut pos)
+        let .Some(ps) = psize else { return false }
+        if pos + ps > rbsp.len() { return false }
+        if pt == 4 && ps >= 6
+            && rbsp[pos] == 0xB5
+            && rbsp[pos + 1] == 0x00
+            && rbsp[pos + 2] == 0x3C
+            && rbsp[pos + 3] == 0x00
+            && rbsp[pos + 4] == 0x01
+            && rbsp[pos + 5] == 4
+        {
+            return true
+        }
+        pos += ps
+    }
+    false
+}
+
+priv fn read_sei_val(rbsp: [u8], mut pos: u64) -> Option<u64> {
+    let val: u64 = 0
+    while pos < rbsp.len() && rbsp[pos] == 0xFF {
+        val += 255
+        pos += 1
+    }
+    if pos >= rbsp.len() { return .None }
+    val += rbsp[pos].to_u64()
+    pos += 1
+    .Some(val)
+}
+
+/// Bit reader over a byte slice (big-endian).
+@derive(Copy)
+priv struct BitCursor {
+    pos: u64 = 0
+}
+
+priv fn BitCursor.remaining(c: BitCursor, data: [u8]) -> u64 {
+    let total = data.len() * 8
+    if c.pos >= total { 0 } else { total - c.pos }
+}
+
+priv fn BitCursor.peek(c: BitCursor, data: [u8], count: u64) -> Option<u32> {
+    if count > 32 || c.remaining(data) < count { return .None }
+    let val: u32 = 0
+    for off in 0..count {
+        let bit = c.pos + off
+        let byte = data[bit / 8]
+        val = (val << 1) | ((byte >> (7 - (bit % 8)).to_u8()) & 1u8).to_u32()
+    }
+    .Some(val)
+}
+
+priv fn BitCursor.read(mut c: BitCursor, data: [u8], count: u64) -> Option<u32> {
+    let v = c.peek(data, count)?
+    c.pos += count
+    .Some(v)
+}
+
+/// AAC AudioSpecificConfig (ISO/IEC 14496-3 §1.6.2.1).
+@derive(Copy, Eq, Show)
+pub struct AacConfig {
+    pub object_type: u8
+    pub channel_configuration: u8
+    pub sbr: bool
+    pub parametric_stereo: Option<bool>
+}
+
+pub fn AacConfig.parse(data: [u8]) -> Option<AacConfig> {
+    let c = BitCursor {}
+    let obj = read_aac_obj(mut c, data)?
+    let _ = read_aac_freq(mut c, data)?
+    let ch = c.read(data, 4)?.to_u8()
+    let sbr = false
+    let ps: Option<bool> = .None
+    let explicit_hier = obj == 5 || obj == 29
+    if explicit_hier {
+        sbr = true
+        if obj == 29 { ps = .Some(true) }
+        let _ = read_aac_freq(mut c, data)?
+        obj = read_aac_obj(mut c, data)?
+        if obj == 22 {
+            let _ = c.read(data, 4)?
+        }
+    }
+    let cfg = AacConfig { object_type: obj, channel_configuration: ch, sbr, parametric_stereo: ps }
+    let is_ga = (obj >= 1 && obj <= 4) || obj == 6 || obj == 7 || obj == 17 || (obj >= 19 && obj <= 23)
+    if !is_ga || ch == 0 || !skip_ga_config(mut c, data, obj) || explicit_hier {
+        return .Some(cfg)
+    }
+    if c.remaining(data) >= 16 && c.peek(data, 11) == .Some(0x2B7) {
+        let _ = c.read(data, 11)
+        if read_aac_obj(mut c, data) is .Some(5) {
+            if c.read(data, 1) is .Some(sbr_flag) {
+                cfg.sbr = sbr_flag == 1
+                if cfg.sbr {
+                    if read_aac_freq(mut c, data).is_some() {
+                        if c.remaining(data) >= 12 && c.peek(data, 11) == .Some(0x548) {
+                            let _ = c.read(data, 11)
+                            if c.read(data, 1) is .Some(ps_flag) {
+                                cfg.parametric_stereo = .Some(ps_flag == 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(cfg)
+}
+
+pub fn AacConfig.decoded_channels(cfg: AacConfig) -> Option<u32> {
+    let core: u32 = match cfg.channel_configuration {
+        1 => 1
+        2 => 2
+        3 => 3
+        4 => 4
+        5 => 5
+        6 => 6
+        7 => 8
+        11 => 7
+        12 | 14 => 8
+        13 => 24
+        _ => return .None
+    }
+    let stereo_from_ps = core == 1 && (cfg.parametric_stereo == .Some(true) || (cfg.sbr && cfg.parametric_stereo != .Some(false)))
+    .Some(if stereo_from_ps { 2 } else { core })
+}
+
+pub fn aac_channels(config: [u8], container_channels: Option<u32>, codec_id_says_sbr: bool) -> Option<u32> {
+    if !config.is_empty() {
+        if AacConfig.parse(config) is .Some(cfg) {
+            if cfg.decoded_channels() is .Some(ch) {
+                return .Some(ch)
+            }
+        }
+    }
+    if container_channels == .Some(1) && codec_id_says_sbr {
+        return .Some(2)
+    }
+    container_channels
+}
+
+priv fn read_aac_obj(mut c: BitCursor, data: [u8]) -> Option<u8> {
+    let obj = c.read(data, 5)?.to_u8()
+    if obj == 31 {
+        .Some(32u8 + c.read(data, 6)?.to_u8())
+    } else {
+        .Some(obj)
+    }
+}
+
+priv fn read_aac_freq(mut c: BitCursor, data: [u8]) -> Option<()> {
+    let idx = c.read(data, 4)?
+    if idx == 15 {
+        let _ = c.read(data, 24)?
+    }
+    .Some(())
+}
+
+priv fn skip_ga_config(mut c: BitCursor, data: [u8], obj: u8) -> bool {
+    if c.read(data, 1).is_none() { return false }
+    let .Some(depends) = c.read(data, 1) else { return false }
+    if depends == 1 {
+        if c.read(data, 14).is_none() { return false }
+    }
+    let .Some(ext) = c.read(data, 1) else { return false }
+    if obj == 6 || obj == 20 {
+        if c.read(data, 3).is_none() { return false }
+    }
+    if ext == 1 {
+        if obj == 22 {
+            if c.read(data, 16).is_none() { return false }
+        }
+        if obj == 17 || obj == 19 || obj == 20 || obj == 23 {
+            if c.read(data, 3).is_none() { return false }
+        }
+        if c.read(data, 1).is_none() { return false }
+    }
+    true
+}
+
+/// AC-3 audio coding mode channel count plus LFE.
+pub fn ac3_channels(acmod: u8, lfe: bool) -> u32 {
+    let full: [u32; 8] = [2, 1, 2, 3, 3, 4, 4, 5]
+    full[(acmod & 7u8).to_u64()] + (if lfe { 1 } else { 0 })
+}
+
+/// Extra channels from E-AC-3 `chan_loc` bitmask.
+pub fn eac3_dependent_channels(chan_loc: u16) -> u32 {
+    let pair: [bool; 9] = [true, true, false, false, true, true, true, false, false]
+    let sum: u32 = 0
+    for bit in 0..9u64 {
+        let mask: u16 = 1u16 << (8 - bit).to_u16()
+        if (chan_loc & mask) != 0 {
+            sum += if pair[bit] { 2 } else { 1 }
+        }
+    }
+    sum
+}
+
+/// Snaps a measured frame rate to the nearest standard rate within 0.2%.
+pub fn snap_frame_rate(rate: f64) -> f64 {
+    let standards: [f64; 15] = [
+        24000.0 / 1001.0,
+        24.0,
+        25.0,
+        30000.0 / 1001.0,
+        30.0,
+        48000.0 / 1001.0,
+        48.0,
+        50.0,
+        60000.0 / 1001.0,
+        60.0,
+        100.0,
+        120000.0 / 1001.0,
+        120.0,
+        144.0,
+        240.0,
+    ]
+    let best = rate
+    let best_dist = 0.002
+    for s in standards {
+        let diff = if rate >= s { rate - s } else { s - rate }
+        let dist = diff / s
+        if dist < best_dist {
+            best_dist = dist
+            best = s
+        }
+    }
+    best
+}
+
+/// Rounds frame rate to 3 decimal places (e.g. `23.976`).
+pub fn round_frame_rate(rate: f64) -> Option<f64> {
+    if rate <= 0.0 || rate != rate || rate > 10000.0 {
+        return .None
+    }
+    let scaled = (rate * 1000.0 + 0.5).to_u64()
+    .Some(scaled.to_f64() / 1000.0)
+}
+
+/// Leading 4-digit year from strings like `"2019"` or `"2019-05-01"`.
+pub fn leading_year(text: str) -> Option<u32> {
+    let t = text.trim()
+    if t.len() < 4 { return .None }
+    for i in 0..4u64 {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let y = std.num.parse_u64(t[0..4].clone()) catch { _ => return .None }
+    .Some(y.to_u32())
+}
+
+pub fn nonblank_video_text(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b != 0 { out.push_byte(b) }
+    }
+    let s = (out.to_str() ?? trimmed.clone()).trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}

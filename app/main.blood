@@ -1,0 +1,423 @@
+namespace minimoon.app
+
+// Native desktop UI application entrypoint for MiniMoon Media Server.
+// Runs the MediaServer in a scoped background task and renders the interactive
+// desktop window via Blood's `pkg/ui`, `pkg/ui/app`, and `pkg/ui/desktop`.
+
+priv struct AppLaunchArgs {
+    data_dir: Option<str> = .None
+    port: Option<u16> = .None
+}
+
+priv fn parse_launch_args(args: [str]) -> AppLaunchArgs {
+    let out = AppLaunchArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--data-dir" && i < args.len() {
+            out.data_dir = .Some(args[i].clone())
+            i += 1
+        } else if a == "--port" && i < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i])
+            if parsed is .Some(p) {
+                if p <= 65535 {
+                    out.port = .Some(p.to_u16())
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/usr/bin/pbcopy"
+        args: []
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 2_000_000_000
+    }
+    let child = std.sys.spawn_stdin(cmd) catch { std.sys.IoError { .. } => return false }
+    let ok = match try child.write_all(std.bytes.of_str(text)) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+    child.close_stdin()
+    if !ok {
+        std.sys.PipeChild.abort(move child)
+        return false
+    }
+    let res = try std.sys.PipeChild.close(move child)
+    res is .Ok(_)
+}
+
+priv fn wall_unix_secs() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    if wall.ns > 0 { (wall.ns / 1_000_000_000).to_u64() } else { 0 }
+}
+
+priv fn refresh_state(mut s: AppState, handle: minimoon.ServerHandle) needs { std.sys.Clock, minimoon.PlatformSys } {
+    let now_ns = std.sys.Clock.now()
+    let now_secs = wall_unix_secs()
+    let snap = snapshot_from_server(handle)
+    s.apply_snapshot(move snap, now_ns, now_secs)
+    let (new_seq, reqs) = handle.poll_pairing_requests(s.pair_seq)
+    s.pair_seq = new_seq
+    s.add_pairing_requests(reqs, now_ns)
+}
+
+priv fn run_desktop_app() -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+    minimoon.PlatformSys, mdns_sd.MdnsNet, ui.WindowHost, ui.desktop.Host
+} {
+    let launch = parse_launch_args(std.os.args())
+    let data_dir = match launch.data_dir {
+        .Some(d) => d
+        .None => minimoon.default_data_dir() catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 1
+            }
+        }
+    }
+
+    let srv_opts = minimoon.ServerOptions.new(minimoon.LibraryOptions.new(data_dir))
+    if launch.port is .Some(p) {
+        srv_opts.port = p
+    }
+
+    let created = try minimoon.MediaServer.create(srv_opts)
+    // If MediaServer creation fails (e.g. corrupt settings.json), still open the window
+    // and display the failure banner rather than silently exiting.
+    let init_state = AppState {
+        now_ns: std.sys.Clock.now()
+        now_unix_secs: wall_unix_secs()
+    }
+    init_state.snapshot.data_dir = data_dir.clone()
+    init_state.snapshot.default_name = minimoon.default_server_name()
+
+    match move created {
+        .Err(err) => {
+            init_state.phase = .Failed(err.message)
+            return ui.app.run("MiniMoon Media Server", 640.0, 760.0, move init_state, draw_app) { mut s, move msg, mut _cmds =>
+                match move msg {
+                    .ShowDataFolder => {
+                        ui.desktop.reveal_file(s.snapshot.data_dir) catch {
+                            e => s.show_toast("Couldn't reveal data folder: $e", .Error)
+                        }
+                    }
+                    .DismissToast => s.toast = .None
+                    _ => ()
+                }
+            }
+        }
+        .Ok((handle, runner)) => {
+            defer { minimoon.ServerHandle.release(move handle) }
+
+            let run_ch: std.sync.Channel<minimoon.ServerRunner> = std.sync.Channel.new(1)
+            defer { std.sync.Channel.close_drain(move run_ch) { move r => minimoon.ServerRunner.close(move r) } }
+            match move run_ch.try_send(move runner) {
+                .Ok(()) => ()
+                .Err(.Full { item }) => minimoon.ServerRunner.close(move item)
+                .Err(.Closed { item }) => minimoon.ServerRunner.close(move item)
+            }
+
+            refresh_state(mut init_state, handle)
+
+            let code: u8 = 0
+            scope {
+                let t_srv = fork {
+                    if (try run_ch.recv()) is .Ok(r) {
+                        minimoon.ServerRunner.run(move r)
+                    }
+                }
+                defer {
+                    handle.shutdown()
+                    let _ = std.tasks.Task.join_ok(move t_srv)
+                }
+
+                let r = ui.app.Runner.open<ui.app.Main, Msg>()
+                defer r.close()
+                r.set_idle_wait_ms(250)
+
+                let state = move init_state
+                let last_poll_ns: u64 = 0
+                let opened = false
+                let win_spec = ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.app.Size { w: 640.0, h: 760.0 }
+                        min: .Some(ui.app.Size { w: 540.0, h: 480.0 })
+                    }
+                }
+                while r.next(
+                    mut state,
+                    { _s, mut sh => sh.window_with(ui.app.MAIN, "MiniMoon Media Server", win_spec) },
+                    { _id, s, mut v => draw_app(s, mut v) },
+                    { mut s, move msg, mut cmds => handle_message(mut s, move msg, mut cmds, handle) },
+                ) {
+                    if !opened {
+                        if !r.is_open(ui.app.MAIN) {
+                            code = 2
+                            break
+                        }
+                        opened = true
+                    }
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= last_poll_ns + 350_000_000u64 {
+                        last_poll_ns = now_ns
+                        let prev_snap = state.snapshot.clone()
+                        let prev_phase = state.phase.clone()
+                        let prev_pair_len = state.pairings.len()
+                        let had_toast = state.toast.is_some()
+                        refresh_state(mut state, handle)
+                        let changed = state.snapshot != prev_snap
+                            || state.phase != prev_phase
+                            || state.pairings.len() != prev_pair_len
+                            || !state.pairings.is_empty()
+                            || (had_toast && state.toast.is_none())
+                        if changed {
+                            r.invalidate(ui.app.MAIN)
+                        }
+                    }
+                }
+            }
+            code
+        }
+    }
+}
+
+priv fn handle_message(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    handle: minimoon.ServerHandle,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, minimoon.PlatformSys, ui.desktop.Host } {
+    s.now_ns = std.sys.Clock.now()
+    s.now_unix_secs = wall_unix_secs()
+
+    match move msg {
+        .Tick => {
+            refresh_state(mut s, handle)
+            cmds.after(std.time.Duration { ns: 500_000_000 }, .Tick)
+        }
+        .CopyAddress => {
+            if s.snapshot.address is .Some(addr) {
+                if copy_to_clipboard(addr) {
+                    s.show_toast("Copied $addr", .Info)
+                } else {
+                    s.show_toast("Couldn't copy address to clipboard", .Error)
+                }
+            }
+        }
+        .TogglePause => {
+            let next = !handle.is_paused()
+            handle.set_paused(next)
+            refresh_state(mut s, handle)
+            s.show_toast(if next { "Sharing paused" } else { "Sharing resumed" }, .Info)
+        }
+        .AddFolder => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Choose a folder to share")
+                prompt: .Some("Share Folder")
+                can_choose_files: false
+                can_choose_directories: true
+                allows_multiple: false
+            }
+            let picked = ui.desktop.open_files(opts) catch {
+                e => {
+                    s.show_toast("Couldn't open folder picker: $e", .Error)
+                    return
+                }
+            }
+            if picked is .Some(paths) {
+                for p in paths {
+                    match try handle.library().add_shared_folder(p, .None) {
+                        .Ok(_) => s.show_toast("Added folder", .Info)
+                        .Err(e) => s.show_toast(e.message, .Error)
+                    }
+                }
+                refresh_state(mut s, handle)
+            }
+        }
+        .ToggleFolderActions(id) => {
+            if s.expanded_actions_id == .Some(id.clone()) {
+                s.expanded_actions_id = .None
+            } else {
+                s.expanded_actions_id = .Some(id)
+            }
+        }
+        .BeginRename(id) => {
+            s.expanded_actions_id = .None
+            for f in s.snapshot.folders {
+                if f.id == id {
+                    s.renaming_id = .Some(id.clone())
+                    s.rename_draft = f.name.clone()
+                    break
+                }
+            }
+        }
+        .EditRename(text) => {
+            s.rename_draft = text
+        }
+        .CommitRename => {
+            if s.renaming_id is .Some(id) {
+                let trimmed = s.rename_draft.trim()
+                if trimmed.is_empty() {
+                    s.show_toast("Folder name can't be empty", .Error)
+                } else {
+                    match try handle.library().rename_shared_folder(id, trimmed) {
+                        .Ok(()) => {
+                            s.renaming_id = .None
+                            s.rename_draft = ""
+                            refresh_state(mut s, handle)
+                            s.show_toast("Renamed folder to \"$trimmed\"", .Info)
+                        }
+                        .Err(e) => s.show_toast(e.message, .Error)
+                    }
+                }
+            }
+        }
+        .CancelRename => {
+            s.renaming_id = .None
+            s.rename_draft = ""
+        }
+        .RescanFolder(id) => {
+            s.expanded_actions_id = .None
+            handle.library().rescan(.Some(id))
+            refresh_state(mut s, handle)
+            s.show_toast("Rescanning folder…", .Info)
+        }
+        .OpenFolder(path) => {
+            s.expanded_actions_id = .None
+            let _ = ui.desktop.reveal_file(path) catch {
+                e => s.show_toast("Couldn't reveal folder: $e", .Error)
+            }
+        }
+        .AskRemoveFolder { id, name } => {
+            s.expanded_actions_id = .None
+            s.confirm = .Some(.StopSharing { id, name })
+        }
+        .ToggleErrors(id) => {
+            if s.expanded_errors.contains(id) {
+                let _ = s.expanded_errors.remove(id)
+            } else {
+                let _ = s.expanded_errors.insert(id)
+            }
+        }
+        .ToggleAuth => {
+            let next_mode: minimoon.AuthMode = if s.snapshot.auth == .Pairing { .None } else { .Pairing }
+            match try handle.set_auth_mode(next_mode) {
+                .Ok(()) => {
+                    refresh_state(mut s, handle)
+                    s.show_toast(
+                        if next_mode == .Pairing { "Pairing code required for new devices" } else { "Open to this network" },
+                        .Info,
+                    )
+                }
+                .Err(e) => s.show_toast(e.message, .Error)
+            }
+        }
+        .AskRevokeDevice { client_id, name } => {
+            s.confirm = .Some(.RevokeDevice { client_id, name })
+        }
+        .EditServerName(text) => {
+            s.name_draft = text
+            s.name_dirty = true
+        }
+        .SaveServerName => {
+            let trimmed = s.name_draft.trim()
+            let new_name: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+            match try handle.set_name(new_name) {
+                .Ok(()) => {
+                    s.name_dirty = false
+                    refresh_state(mut s, handle)
+                    s.show_toast("Server name updated", .Info)
+                }
+                .Err(e) => s.show_toast(e.message, .Error)
+            }
+        }
+        .ToggleKeepAwake => {
+            let next = !s.snapshot.keep_awake
+            match try handle.set_keep_awake(next) {
+                .Ok(()) => {
+                    refresh_state(mut s, handle)
+                    s.show_toast(
+                        if next { "Computer will stay awake while app is open" } else { "Computer can sleep when idle" },
+                        .Info,
+                    )
+                }
+                .Err(e) => s.show_toast(e.message, .Error)
+            }
+        }
+        .RescanAll => {
+            handle.library().rescan(.None)
+            refresh_state(mut s, handle)
+            s.show_toast("Rescanning all folders…", .Info)
+        }
+        .AskReindexAll => {
+            s.confirm = .Some(.ReindexAll)
+        }
+        .ShowDataFolder => {
+            let _ = ui.desktop.reveal_file(s.snapshot.data_dir) catch {
+                e => s.show_toast("Couldn't reveal data folder: $e", .Error)
+            }
+        }
+        .DismissPairing(id) => {
+            s.dismiss_pairing(id)
+        }
+        .ConfirmYes => {
+            let kind = std.mem.take(mut s.confirm)
+            if kind is .Some(k) {
+                match move k {
+                    .StopSharing { id, name } => {
+                        match try handle.library().remove_shared_folder(id) {
+                            .Ok(()) => {
+                                refresh_state(mut s, handle)
+                                s.show_toast("Stopped sharing \"$name\"", .Info)
+                            }
+                            .Err(e) => s.show_toast(e.message, .Error)
+                        }
+                    }
+                    .RevokeDevice { client_id, name } => {
+                        match try handle.revoke_device(client_id) {
+                            .Ok(()) => {
+                                refresh_state(mut s, handle)
+                                s.show_toast("Revoked \"$name\"", .Info)
+                            }
+                            .Err(e) => s.show_toast(e.message, .Error)
+                        }
+                    }
+                    .ReindexAll => {
+                        handle.library().reindex_everything()
+                        refresh_state(mut s, handle)
+                        s.show_toast("Reindexing all files…", .Info)
+                    }
+                }
+            }
+        }
+        .ConfirmNo => {
+            s.confirm = .None
+        }
+        .DismissToast => {
+            s.toast = .None
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        minimoon.PlatformSys,
+        mdns_sd.MdnsNet.Live,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+    } {
+        run_desktop_app()
+    }
+}

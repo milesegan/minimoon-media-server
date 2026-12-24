@@ -1,0 +1,216 @@
+namespace audio_metadata
+
+/// Text encoding used in ID3v2 frames.
+@derive(Copy, Eq, Hash, Show)
+pub enum TextEncoding {
+    /// ISO-8859-1 (Latin-1)
+    Latin1
+    /// UTF-16 with a byte order mark
+    UTF16
+    /// UTF-16 big endian (no BOM)
+    UTF16BE
+    /// UTF-8
+    UTF8
+}
+
+pub fn TextEncoding.from_u8(byte: u8) -> Option<TextEncoding> {
+    match byte {
+        0 => .Some(.Latin1)
+        1 => .Some(.UTF16)
+        2 => .Some(.UTF16BE)
+        3 => .Some(.UTF8)
+        _ => .None
+    }
+}
+
+pub fn TextEncoding.as_u8(enc: TextEncoding) -> u8 {
+    match enc {
+        .Latin1 => 0
+        .UTF16 => 1
+        .UTF16BE => 2
+        .UTF8 => 3
+    }
+}
+
+/// A format-agnostic metadata tag parsed from an audio file.
+@derive(Eq, Show)
+pub struct Tag {
+    pub tag_type: TagType
+    pub pictures: Vec<Picture> = []
+    pub items: Vec<TagItem> = []
+}
+
+pub fn Tag.new(tag_type: TagType) -> Tag {
+    Tag { tag_type }
+}
+
+pub fn Tag.item_count(t: Tag) -> u64 {
+    t.items.len()
+}
+
+pub fn Tag.picture_count(t: Tag) -> u64 {
+    t.pictures.len()
+}
+
+pub fn Tag.len(t: Tag) -> u64 {
+    t.items.len() + t.pictures.len()
+}
+
+pub fn Tag.is_empty(t: Tag) -> bool {
+    t.items.is_empty() && t.pictures.is_empty()
+}
+
+pub fn Tag.push_item(mut t: Tag, move item: TagItem) {
+    t.items.push(move item)
+}
+
+pub fn Tag.push_text(mut t: Tag, key: ItemKey, value: str) {
+    t.items.push(TagItem.text(key, value))
+}
+
+pub fn Tag.push_picture(mut t: Tag, move pic: Picture) {
+    t.pictures.push(move pic)
+}
+
+/// Borrow the first TagItem matching `key`.
+pub fn Tag.get_view(t: view Tag, key: ItemKey) -> Option<view TagItem> from { t } {
+    for i in 0..t.items.len() {
+        if t.items[i].item_key == key {
+            return t.items.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Get the first text value matching `key`.
+pub fn Tag.get_string(t: Tag, key: ItemKey) -> Option<str> {
+    for i in 0..t.items.len() {
+        if t.items[i].item_key == key {
+            if t.items[i].item_value is .Text { value } {
+                return .Some(value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Get all text values matching `key`.
+pub fn Tag.get_strings(t: Tag, key: ItemKey) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..t.items.len() {
+        if t.items[i].item_key == key {
+            if t.items[i].item_value is .Text { value } {
+                out.push(value.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Get the first binary value matching `key`. If `convert` is true, also returns UTF-8 bytes of Text/Locator items.
+pub fn Tag.get_binary(t: Tag, key: ItemKey, convert: bool) -> Option<Vec<u8>> {
+    for i in 0..t.items.len() {
+        if t.items[i].item_key == key {
+            match t.items[i].item_value {
+                .Binary { value } => return .Some(value.clone())
+                .Text { value } if convert => return .Some(std.bytes.of_str(value))
+                .Locator { value } if convert => return .Some(std.bytes.of_str(value))
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+/// Accessor: track title.
+pub fn Tag.title(t: Tag) -> Option<str> {
+    t.get_string(.TrackTitle)
+}
+
+/// Accessor: track artist.
+pub fn Tag.artist(t: Tag) -> Option<str> {
+    t.get_string(.TrackArtist)
+}
+
+/// Accessor: album title.
+pub fn Tag.album(t: Tag) -> Option<str> {
+    t.get_string(.AlbumTitle)
+}
+
+/// Accessor: genre.
+pub fn Tag.genre(t: Tag) -> Option<str> {
+    t.get_string(.Genre)
+}
+
+/// Accessor: comment.
+pub fn Tag.comment(t: Tag) -> Option<str> {
+    t.get_string(.Comment)
+}
+
+/// Accessor: track number.
+pub fn Tag.track(t: Tag) -> Option<u32> {
+    let s = t.get_string(.TrackNumber)?
+    audio_metadata.internal.parse_u32_opt(s)
+}
+
+/// Accessor: total track count.
+pub fn Tag.track_total(t: Tag) -> Option<u32> {
+    let s = t.get_string(.TrackTotal)?
+    audio_metadata.internal.parse_u32_opt(s)
+}
+
+/// Accessor: disc number.
+pub fn Tag.disk(t: Tag) -> Option<u32> {
+    let s = t.get_string(.DiscNumber)?
+    audio_metadata.internal.parse_u32_opt(s)
+}
+
+/// Accessor: total disc count.
+pub fn Tag.disk_total(t: Tag) -> Option<u32> {
+    let s = t.get_string(.DiscTotal)?
+    audio_metadata.internal.parse_u32_opt(s)
+}
+
+/// Accessor: recording date parsed as a Timestamp (falls back to Year if absent or unparseable).
+pub fn Tag.date(t: Tag) -> Option<Timestamp> {
+    if t.get_string(.RecordingDate) is .Some(raw) {
+        let parsed = try Timestamp.parse(raw, .Relaxed)
+        if parsed is .Ok(.Some(ts)) {
+            return .Some(ts)
+        }
+    }
+    let year_raw = t.get_string(.Year)?
+    let parsed_year = try Timestamp.parse(year_raw, .Relaxed)
+    match parsed_year {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+/// Accessor: 4-digit year from `date()`.
+pub fn Tag.year(t: Tag) -> Option<u32> {
+    let ts = t.date()?
+    .Some(ts.year.to_u32())
+}
+
+/// Accessor: all parsed Popularimeter ratings.
+pub fn Tag.ratings(t: Tag) -> Vec<Popularimeter> {
+    let out: Vec<Popularimeter> = []
+    let raw = t.get_strings(.Popularimeter)
+    for i in 0..raw.len() {
+        if Popularimeter.from_str(raw[i]) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Return true if the tag contains an item with the given key.
+pub fn Tag.contains(t: Tag, key: ItemKey) -> bool {
+    for i in 0..t.items.len() {
+        if t.items[i].item_key == key {
+            return true
+        }
+    }
+    false
+}

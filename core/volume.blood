@@ -1,0 +1,69 @@
+namespace minimoon
+
+/// Where a shared folder's volume is mounted and whether it lives on a removable/external drive.
+@derive(Eq, Show)
+pub struct VolumeIdentity {
+    pub mount_point: str = ""
+    pub removable: bool = false
+}
+
+pub fn VolumeIdentity.of(path: str) -> VolumeIdentity needs { PlatformSys } fails { ServerError } {
+    let .Some(mp) = platform_mount_point(path) else {
+        fail ServerError.new("can't determine volume mount point for $path")
+    }
+    let rem = platform_is_removable(path) ?? false
+    VolumeIdentity { mount_point: mp, removable: rem }
+}
+
+/// Why a shared folder is currently unavailable.
+@derive(Eq, Show)
+pub enum Unavailable {
+    Missing
+    Unreadable(str)
+    WrongVolume { expected: str, found: str }
+}
+
+pub fn Unavailable.describe(u: Unavailable) -> str {
+    match u {
+        .Missing => "the folder is missing"
+        .Unreadable(e) => "the folder can't be read: $e"
+        .WrongVolume { expected, found } => "the folder's volume isn't mounted (expected $expected, found $found)"
+    }
+}
+
+/// Checks that `path` exists, is a directory, can be listed, and is still on `expected.mount_point`.
+pub fn check_volume(path: str, expected: VolumeIdentity) -> Result<(), Unavailable> needs { std.sys.Fs, PlatformSys } {
+    let resolved = std.sys.Fs.resolve(path) catch { _ => return .Err(.Missing) }
+    let st = std.sys.Fs.stat(resolved) catch { _ => return .Err(.Missing) }
+    if st.kind != .Dir {
+        return .Err(.Missing)
+    }
+    let _ = std.sys.Fs.list(resolved) catch { e => return .Err(.Unreadable(io_error_message(e))) }
+    if expected.mount_point.is_empty() {
+        return .Ok(())
+    }
+    let .Some(found) = platform_mount_point(resolved) else {
+        return .Err(.Unreadable("can't read volume mount point"))
+    }
+    if found != expected.mount_point {
+        return .Err(.WrongVolume { expected: expected.mount_point.clone(), found })
+    }
+    .Ok(())
+}
+
+/// Classifies macOS CFURL volume properties (exposed for unit testing parity).
+pub fn classify_removable(
+    is_local: Option<bool>,
+    is_internal: Option<bool>,
+    is_removable: Option<bool>,
+    is_ejectable: Option<bool>,
+) -> Option<bool> {
+    if is_local == .Some(false) { return .Some(false) }
+    if is_removable == .Some(true) || is_ejectable == .Some(true) || is_internal == .Some(false) {
+        return .Some(true)
+    }
+    if is_local.is_some() || is_internal.is_some() || is_removable.is_some() || is_ejectable.is_some() {
+        return .Some(false)
+    }
+    .None
+}

@@ -1,0 +1,205 @@
+namespace audio_metadata.id3v2
+
+/// The ID3v2 major version.
+@derive(Copy, Eq, Hash, Show)
+pub enum Version {
+    V2
+    V3
+    V4
+}
+
+/// Flags that apply to an entire ID3v2 tag.
+@derive(Copy, Eq, Show)
+pub struct Flags {
+    pub unsynchronisation: bool = false
+    pub experimental: bool = false
+    pub footer: bool = false
+    pub crc: bool = false
+    pub restrictions: Option<u8> = .None
+}
+
+/// A 28-bit ID3v2 synchsafe integer (`0..=0x0FFF_FFFF`).
+pub type SynchsafeU32 = u32 where self <= 0x0FFF_FFFF
+
+/// Parsed ID3v2 header metadata.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub version: Version
+    pub flags: Flags
+    /// Tag payload size (excluding the 10-byte header and optional 10-byte footer).
+    pub size: SynchsafeU32
+    /// Size of the extended header already consumed from the stream (0 if absent or deferred for unsynced v2.3).
+    pub extended_size: u32
+    /// True when an ID3v2.3 tag has both unsynchronisation and extended-header flags set,
+    /// so the extended header must be parsed after unsynchronisation is removed.
+    pub deferred_v3_extended: bool = false
+}
+
+/// Total byte length of the ID3v2 tag in the stream (header + payload + optional footer).
+pub fn Header.full_tag_size(h: Header) -> u64 ensures { sz => sz >= 10 } {
+    let footer_len: u64 = if h.flags.footer { 10 } else { 0 }
+    10 + h.size.to_u64() + footer_len
+}
+
+/// Unsynchronise a 32-bit big-endian synchsafe integer (4 x 7-bit bytes -> 28-bit value).
+pub fn unsynch_u32(n: u32) -> SynchsafeU32 {
+    let out: u32 = 0
+    let mask: u32 = 0x7F000000
+    while mask != 0 {
+        out >>= 1
+        out |= n & mask
+        mask >>= 8
+    }
+    SynchsafeU32(out & 0x0FFF_FFFF)
+}
+
+/// Remove ID3v2 unsynchronisation (`0xFF 0x00` -> `0xFF`) from a byte slice.
+pub fn unsynchronize_bytes(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let prev_ff = false
+    for i in 0..src.len() {
+        let b = src[i]
+        if prev_ff {
+            prev_ff = false
+            if b == 0 {
+                continue
+            }
+        }
+        out.push_byte(b)
+        if b == 0xFF {
+            prev_ff = true
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse an ID3v2 header (and optional extended header) from cursor `c`.
+/// On success, `c.pos` points to the start of the first frame.
+pub fn parse_header(mut c: audio_metadata.internal.Cursor, data: [u8]) -> Header fails { audio_metadata.Error } {
+    let header = c.read_slice(data, 10)?
+    if !(header[0] == 'I' && header[1] == 'D' && header[2] == '3') {
+        fail audio_metadata.Error.fake_tag()
+    }
+
+    let version: Version = match header[3] {
+        2 => .V2
+        3 => .V3
+        4 => .V4
+        major => fail audio_metadata.Error.id3v2(.BadId3v2Version { major, minor: header[4] })
+    }
+
+    let flags_byte = header[5]
+    if version is .V2 && (flags_byte & 0x40) == 0x40 {
+        fail audio_metadata.Error.id3v2(.V2Compression)
+    }
+
+    let is_v3_or_v4 = version is .V3 | .V4
+    let flags = Flags {
+        unsynchronisation: (flags_byte & 0x80) == 0x80,
+        experimental: is_v3_or_v4 && (flags_byte & 0x20) == 0x20,
+        // Footer flag (0x10) only exists in ID3v2.4
+        footer: (version is .V4) && (flags_byte & 0x10) == 0x10,
+        crc: false,
+        restrictions: .None
+    }
+
+    let size = unsynch_u32(std.bytes.load_u32_be(header, 6))
+    let extended_size: u32 = 0
+    let deferred_v3_extended = false
+
+    let has_extended = is_v3_or_v4 && (flags_byte & 0x40) == 0x40
+    if has_extended {
+        if version is .V3 && flags.unsynchronisation {
+            // In ID3v2.3, tag-level unsynchronisation covers the extended header too,
+            // so parse it after unsynchronisation is removed in `parse`.
+            deferred_v3_extended = true
+        } else if version is .V4 {
+            let ext_start = c.pos
+            let raw_ext = c.read_u32_be(data)?
+            let ext: u32 = unsynch_u32(raw_ext)
+            extended_size = ext
+            if extended_size < 6 || extended_size > size {
+                fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+            }
+            let target = ext_start + extended_size.to_u64()
+            if target > data.len() {
+                fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+            }
+            let _num_flag_bytes = c.read_u8(data)?
+            let ext_flags = c.read_u8(data)?
+            if (ext_flags & 0x40) == 0x40 {
+                if c.pos + 1 > target {
+                    fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+                }
+                let update_len = c.read_u8(data)?.to_u64()
+                if c.pos + update_len > target {
+                    fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+                }
+                c.skip(update_len)?
+            }
+            if (ext_flags & 0x20) == 0x20 {
+                if c.pos + 6 > target {
+                    fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+                }
+                flags.crc = true
+                c.skip(6)?
+            }
+            if (ext_flags & 0x10) == 0x10 {
+                if c.pos + 2 > target {
+                    fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+                }
+                let _data_len = c.read_u8(data)?
+                flags.restrictions = .Some(c.read_u8(data)?)
+            }
+            if c.pos > target {
+                fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+            }
+            if c.pos < target {
+                c.seek(target)?
+            }
+        } else {
+            let ext_res = parse_v3_extended_header(mut c, data, size)?
+            extended_size = ext_res.0
+            flags.crc = ext_res.1
+        }
+    }
+
+    Header { version, flags, size, extended_size, deferred_v3_extended }
+}
+
+/// Parse an ID3v2.3 extended header from `c` (returning `(total_ext_size, has_crc)`).
+priv fn parse_v3_extended_header(
+    mut c: audio_metadata.internal.Cursor,
+    data: [u8],
+    max_size: u32
+) -> (u32, bool) fails { audio_metadata.Error } {
+    let ext_start = c.pos
+    let body_size = c.read_u32_be(data)?
+    if body_size < 6 || body_size > std.u32.MAX - 4 {
+        fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+    }
+    let extended_size = body_size + 4
+    if extended_size > max_size {
+        fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+    }
+    let target = ext_start + extended_size.to_u64()
+    if target > data.len() {
+        fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+    }
+    let ext_flags = c.read_u16_be(data)?
+    let _padding_size = c.read_u32_be(data)?
+    let has_crc = (ext_flags & 0x8000) == 0x8000
+    if has_crc {
+        if c.pos + 4 > target {
+            fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+        }
+        c.skip(4)?
+    }
+    if c.pos > target {
+        fail audio_metadata.Error.id3v2(.BadExtendedHeaderSize)
+    }
+    if c.pos < target {
+        c.seek(target)?
+    }
+    (extended_size, has_crc)
+}

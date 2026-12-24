@@ -1,0 +1,24 @@
+Package {
+    name: "minimoon.app"
+    version: "1.0.7"
+    entry: "minimoon.app.main"
+    deps: [
+        Dep {
+            name: "minimoon"
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+            allow_ffi: true
+        }
+        Dep {
+            name: "mdns_sd"
+            source: .Git {
+                url: "https://github.com/milesegan/mdns-sd.git"
+                branch: "main"
+            }
+            caps: [.Clock, .Net, .Random, .Scheduler]
+            allow_ffi: true
+        }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}

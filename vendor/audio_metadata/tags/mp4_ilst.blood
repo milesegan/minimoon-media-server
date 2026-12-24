@@ -1,0 +1,681 @@
+namespace audio_metadata.mp4
+
+pub const WELL_KNOWN_TYPE_SET: u8 = 0
+pub const ATOM_HEADER_LEN: u64 = 8
+
+/// QuickTime / MP4 well-known data type indicators.
+@derive(Copy, Eq, Hash, Show)
+pub enum DataType {
+    Reserved
+    Utf8
+    Utf16
+    SJis
+    Utf8Sort
+    Utf16Sort
+    Gif
+    Jpeg
+    Png
+    BeSignedInteger
+    BeUnsignedInteger
+    BeFloat32
+    BeFloat64
+    Bmp
+    QuicktimeMetadata
+    Signed8BitInteger
+    Be16BitSignedInteger
+    Be32BitSignedInteger
+    Be64BitSignedInteger
+    Unsigned8BitInteger
+    Be16BitUnsignedInteger
+    Be32BitUnsignedInteger
+    Be64BitUnsignedInteger
+    Other { code: u32 }
+}
+
+pub fn DataType.from_u32(v: u32) -> DataType {
+    match v {
+        0 => .Reserved
+        1 => .Utf8
+        2 => .Utf16
+        3 => .SJis
+        4 => .Utf8Sort
+        5 => .Utf16Sort
+        12 => .Gif
+        13 => .Jpeg
+        14 => .Png
+        21 => .BeSignedInteger
+        22 => .BeUnsignedInteger
+        23 => .BeFloat32
+        24 => .BeFloat64
+        27 => .Bmp
+        28 => .QuicktimeMetadata
+        65 => .Signed8BitInteger
+        66 => .Be16BitSignedInteger
+        67 => .Be32BitSignedInteger
+        74 => .Be64BitSignedInteger
+        75 => .Unsigned8BitInteger
+        76 => .Be16BitUnsignedInteger
+        77 => .Be32BitUnsignedInteger
+        78 => .Be64BitUnsignedInteger
+        code => .Other { code }
+    }
+}
+
+/// An MP4 atom identifier (4-byte FourCC or freeform `----:mean:name`).
+@derive(Eq, Hash, Show)
+pub enum AtomIdent {
+    Fourcc { bytes: [u8; 4] }
+    Freeform { mean: str, name: str }
+}
+
+pub fn AtomIdent.to_key_str(ident: AtomIdent) -> str {
+    match ident {
+        .Fourcc { bytes } => audio_metadata.internal.latin1_decode(bytes)
+        .Freeform { mean, name } => "----:$mean:$name"
+    }
+}
+
+/// Parsed MP4 atom header metadata.
+@derive(Eq, Show)
+pub struct AtomInfo {
+    pub start: u64
+    pub len: u64
+    pub extended: bool
+    pub ident: AtomIdent
+}
+
+pub fn AtomInfo.header_size(info: AtomInfo) -> u64 {
+    if info.extended { 16 } else { 8 }
+}
+
+pub fn AtomInfo.end(info: AtomInfo) -> u64 {
+    info.start + info.len
+}
+
+priv fn is_valid_ident_byte(b: u8) -> bool {
+    (b >= ' ' && b <= '~') || b == 0xA9
+}
+
+/// Read the next MP4 atom header within `data[c.pos..bound_end]`.
+/// Leaves `c.pos` at the start of the atom's payload (after header, and after `mean`/`name` for freeform atoms).
+pub fn read_atom_info(
+    mut c: audio_metadata.internal.Cursor,
+    data: [u8],
+    bound_end: u64,
+    parse_mode: audio_metadata.ParsingMode
+) -> Option<AtomInfo> fails { audio_metadata.Error } {
+    read_atom_info_bounded(mut c, data, bound_end, parse_mode, audio_metadata.DEFAULT_MAX_ALLOCATION_SIZE)?
+}
+
+priv fn read_atom_info_bounded(
+    mut c: audio_metadata.internal.Cursor,
+    data: [u8],
+    bound_end: u64,
+    parse_mode: audio_metadata.ParsingMode,
+    max_alloc: u64
+) -> Option<AtomInfo> fails { audio_metadata.Error } {
+    if c.pos >= bound_end {
+        return .None
+    }
+    let rem = bound_end - c.pos
+    if rem < ATOM_HEADER_LEN {
+        if parse_mode is .Strict {
+            fail audio_metadata.Error.size_mismatch()
+        }
+        c.pos = bound_end
+        return .None
+    }
+
+    let start = c.pos
+    let len_raw = c.read_u32_be(data)?.to_u64()
+    let id_slice = c.read_slice(data, 4)?
+    let id_bytes: [u8; 4] = [id_slice[0], id_slice[1], id_slice[2], id_slice[3]]
+
+    let valid_id = is_valid_ident_byte(id_bytes[0])
+        && is_valid_ident_byte(id_bytes[1])
+        && is_valid_ident_byte(id_bytes[2])
+        && is_valid_ident_byte(id_bytes[3])
+    if !valid_id {
+        c.pos = bound_end
+        if parse_mode is .Strict {
+            fail audio_metadata.Error.bad_atom("Encountered an atom with invalid characters")
+        }
+        return .None
+    }
+
+    let extended = false
+    let len: u64 = if len_raw == 0 {
+        bound_end - start
+    } else if len_raw == 1 {
+        extended = true
+        if bound_end - c.pos < 8 {
+            fail audio_metadata.Error.bad_atom("Truncated extended atom length")
+        }
+        c.read_u64_be(data)?
+    } else {
+        len_raw
+    }
+
+    let hdr_sz: u64 = if extended { 16 } else { 8 }
+    if len < hdr_sz {
+        c.pos = bound_end
+        fail audio_metadata.Error.bad_atom("Found an invalid length (< header size)")
+    }
+
+    if len > bound_end - start {
+        let is_free = id_bytes[0] == 'f' && id_bytes[1] == 'r' && id_bytes[2] == 'e' && id_bytes[3] == 'e'
+        let skippable = (!(parse_mode is .Strict) && is_free) || (parse_mode is .Relaxed)
+        c.pos = bound_end
+        if skippable {
+            return .None
+        }
+        fail audio_metadata.Error.size_mismatch()
+    }
+
+    let ident: AtomIdent = if id_bytes[0] == '-' && id_bytes[1] == '-' && id_bytes[2] == '-' && id_bytes[3] == '-' {
+        parse_freeform_ident(mut c, data, start + len, parse_mode, max_alloc)?
+    } else {
+        .Fourcc { bytes: id_bytes }
+    }
+
+    .Some(AtomInfo { start, len, extended, ident })
+}
+
+priv fn parse_freeform_ident(
+    mut c: audio_metadata.internal.Cursor,
+    data: [u8],
+    atom_end: u64,
+    parse_mode: audio_metadata.ParsingMode,
+    max_alloc: u64
+) -> AtomIdent fails { audio_metadata.Error } {
+    let mean = read_freeform_subchunk(mut c, data, atom_end, b"mean", parse_mode, max_alloc)?
+    let name = read_freeform_subchunk(mut c, data, atom_end, b"name", parse_mode, max_alloc)?
+    .Freeform { mean, name }
+}
+
+priv fn read_freeform_subchunk(
+    mut c: audio_metadata.internal.Cursor,
+    data: [u8],
+    atom_end: u64,
+    expected: [u8; 4],
+    parse_mode: audio_metadata.ParsingMode,
+    max_alloc: u64
+) -> str fails { audio_metadata.Error } {
+    if atom_end - c.pos < 12 {
+        fail audio_metadata.Error.bad_atom("Found an incomplete freeform identifier")
+    }
+    let chunk_len = c.read_u32_be(data)?.to_u64()
+    let tag = c.read_slice(data, 4)?
+    if !std.bytes.eq(tag, expected) {
+        fail audio_metadata.Error.bad_atom("Expected mean/name chunk in freeform atom")
+    }
+    if chunk_len < 12 || chunk_len > atom_end - (c.pos - 8) {
+        fail audio_metadata.Error.bad_atom("Invalid mean/name chunk length in freeform atom")
+    }
+    // Skip 4-byte version/flags
+    c.skip(4)?
+    let text_len = chunk_len - 12
+    audio_metadata.internal.check_alloc(text_len, max_alloc)?
+    let text_bytes = c.read_slice(data, text_len)?
+    match try audio_metadata.internal.utf8_decode(text_bytes) {
+        .Ok(s) => s
+        .Err(err) => {
+            if parse_mode is .Strict {
+                fail err
+            }
+            audio_metadata.internal.latin1_decode(text_bytes)
+        }
+    }
+}
+
+/// Parental advisory rating (`rtng` atom).
+@derive(Copy, Eq, Hash, Show)
+pub enum AdvisoryRating {
+    Inoffensive
+    Explicit
+    Clean
+}
+
+pub fn AdvisoryRating.from_u8(v: u8) -> Option<AdvisoryRating> {
+    match v {
+        0 => .Some(.Inoffensive)
+        1 | 4 => .Some(.Explicit)
+        2 => .Some(.Clean)
+        _ => .None
+    }
+}
+
+pub fn AdvisoryRating.as_u8(r: AdvisoryRating) -> u8 {
+    match r {
+        .Inoffensive => 0
+        .Explicit => 1
+        .Clean => 2
+    }
+}
+
+/// Value stored inside an MP4 `ilst` atom.
+@derive(Eq, Hash, Show)
+pub enum AtomData {
+    Utf8 { value: str }
+    Utf16 { value: str }
+    Picture { picture: audio_metadata.Picture }
+    SignedInteger { value: i32 }
+    UnsignedInteger { value: u32 }
+    Bool { value: bool }
+    Unknown { code: DataType, data: Vec<u8> }
+}
+
+/// An MP4 metadata atom inside `ilst`.
+@derive(Eq, Show)
+pub struct Atom {
+    pub ident: AtomIdent
+    pub values: Vec<AtomData>
+}
+
+/// Parsed MP4 iTunes-style `ilst` tag.
+@derive(Eq, Show)
+pub struct Ilst {
+    pub atoms: Vec<Atom> = []
+}
+
+pub fn Ilst.new() -> Ilst {
+    Ilst {}
+}
+
+pub fn Ilst.len(t: Ilst) -> u64 {
+    t.atoms.len()
+}
+
+pub fn Ilst.is_empty(t: Ilst) -> bool {
+    t.atoms.is_empty()
+}
+
+pub fn Ilst.contains_fourcc(t: Ilst, fourcc: [u8; 4]) -> bool {
+    let target = AtomIdent.Fourcc { bytes: fourcc }
+    for i in 0..t.atoms.len() {
+        if t.atoms[i].ident == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse an `ilst` atom's payload from `data[start..end]`.
+pub fn parse_ilst(
+    data: [u8],
+    start: u64,
+    end: u64,
+    options: audio_metadata.ParseOptions
+) -> Ilst fails { audio_metadata.Error } {
+    let clamped_end = if end <= data.len() { end } else { data.len() }
+    let c = audio_metadata.internal.Cursor.at(data, start)
+    let parse_mode = options.parsing_mode
+    let tag = Ilst.new()
+    let upgraded_gnres: Vec<AtomData> = []
+
+    while c.pos < clamped_end {
+        let next_opt = read_atom_info_bounded(mut c, data, clamped_end, parse_mode, options.max_allocation_size)?
+        let .Some(atom) = next_opt else {
+            break
+        }
+        let atom_end = atom.end()
+
+        if atom.ident is .Fourcc { bytes } {
+            if std.bytes.eq(bytes, b"free") || std.bytes.eq(bytes, b"skip") {
+                c.pos = atom_end
+                continue
+            }
+            if std.bytes.eq(bytes, b"covr") {
+                if options.read_cover_art {
+                    parse_covr(mut c, data, atom_end, parse_mode, options.max_allocation_size, mut tag)?
+                }
+                c.pos = atom_end
+                continue
+            }
+            if std.bytes.eq(bytes, b"gnre") {
+                let raw_list = parse_data_subatoms(mut c, data, atom_end, parse_mode, options.max_allocation_size)?
+                if options.implicit_conversions {
+                    for i in 0..raw_list.len() {
+                        let content = raw_list[i].1.view_of()
+                        if content.len() >= 2 {
+                            let index = std.bytes.load_u16_be(content, 0).to_u64()
+                            if index > 0 && index <= 256 {
+                                if audio_metadata.id3v1.GenreIndex.check((index - 1).to_u8()) is .Some(idx) {
+                                    upgraded_gnres.push(.Utf8 { value: audio_metadata.id3v1.genre_name(idx) })
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let vals: Vec<AtomData> = []
+                    for i in 0..raw_list.len() {
+                        vals.push(.Unknown { code: raw_list[i].0, data: raw_list[i].1.clone() })
+                    }
+                    if !vals.is_empty() {
+                        tag.atoms.push(Atom { ident: atom.ident.clone(), values: vals })
+                    }
+                }
+                c.pos = atom_end
+                continue
+            }
+            if std.bytes.eq(bytes, b"plID") {
+                let raw_list = parse_data_subatoms(mut c, data, atom_end, parse_mode, options.max_allocation_size)?
+                let vals: Vec<AtomData> = []
+                for i in 0..raw_list.len() {
+                    if raw_list[i].1.len() == 8 {
+                        vals.push(.Unknown { code: raw_list[i].0, data: raw_list[i].1.clone() })
+                    }
+                }
+                if !vals.is_empty() {
+                    tag.atoms.push(Atom { ident: atom.ident.clone(), values: vals })
+                }
+                c.pos = atom_end
+                continue
+            }
+            if std.bytes.eq(bytes, b"cpil") || std.bytes.eq(bytes, b"hdvd")
+                || std.bytes.eq(bytes, b"pcst") || std.bytes.eq(bytes, b"pgap")
+                || std.bytes.eq(bytes, b"shwm") {
+                let raw_list = parse_data_subatoms(mut c, data, atom_end, parse_mode, options.max_allocation_size)?
+                if !raw_list.is_empty() {
+                    let content = raw_list[0].1.view_of()
+                    let is_true = for j in 0..content.len() {
+                        if content[j] != 0 {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    let vals: Vec<AtomData> = []
+                    vals.push(.Bool { value: is_true })
+                    tag.atoms.push(Atom { ident: atom.ident.clone(), values: vals })
+                }
+                c.pos = atom_end
+                continue
+            }
+        }
+
+        let raw_list = parse_data_subatoms(mut c, data, atom_end, parse_mode, options.max_allocation_size)?
+        let vals: Vec<AtomData> = []
+        let ok = for i in 0..raw_list.len() {
+            let interpreted = try interpret_atom_data(raw_list[i].0, raw_list[i].1.view_of())
+            match interpreted {
+                .Ok(d) => vals.push(move d)
+                .Err(err) => {
+                    if parse_mode is .Strict {
+                        fail err
+                    }
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if ok && !vals.is_empty() {
+            tag.atoms.push(Atom { ident: atom.ident.clone(), values: vals })
+        }
+        c.pos = atom_end
+    }
+
+    if options.implicit_conversions && !upgraded_gnres.is_empty() {
+        let gen_fourcc: [u8; 4] = [0xA9, 'g', 'e', 'n']
+        if !tag.contains_fourcc(gen_fourcc) {
+            tag.atoms.push(Atom { ident: .Fourcc { bytes: gen_fourcc }, values: upgraded_gnres })
+        }
+    }
+
+    tag
+}
+
+priv fn parse_data_subatoms(
+    mut c: audio_metadata.internal.Cursor,
+    data: [u8],
+    atom_end: u64,
+    parse_mode: audio_metadata.ParsingMode,
+    max_alloc: u64
+) -> Vec<(DataType, Vec<u8>)> fails { audio_metadata.Error } {
+    let out: Vec<(DataType, Vec<u8>)> = []
+    while c.pos < atom_end {
+        let next_opt = read_atom_info_bounded(mut c, data, atom_end, parse_mode, max_alloc)?
+        let .Some(sub) = next_opt else {
+            break
+        }
+        let sub_end = sub.end()
+        let is_data = match sub.ident {
+            .Fourcc { bytes } => std.bytes.eq(bytes, b"data")
+            _ => false
+        }
+        if !is_data {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.bad_atom("Expected atom \"data\" to follow name")
+            }
+            c.pos = sub_end
+            continue
+        }
+        if sub_end - c.pos < 8 {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.bad_atom("Data atom is too small")
+            }
+            c.pos = sub_end
+            break
+        }
+        let type_set = c.read_u8(data)?
+        if type_set != WELL_KNOWN_TYPE_SET {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.bad_atom("Unknown type set in data atom")
+            }
+            c.pos = sub_end
+            continue
+        }
+        let dt_code = c.read_u24_be(data)?
+        let dt = DataType.from_u32(dt_code)
+        // Skip 4-byte locale
+        c.skip(4)?
+        let content_len = sub_end - c.pos
+        if content_len > 0 {
+            audio_metadata.internal.check_alloc(content_len, max_alloc)?
+            let payload = c.read_vec(data, content_len)?
+            out.push((dt, payload))
+        }
+        c.pos = sub_end
+    }
+    out
+}
+
+priv fn parse_covr(
+    mut c: audio_metadata.internal.Cursor,
+    data: [u8],
+    atom_end: u64,
+    parse_mode: audio_metadata.ParsingMode,
+    max_alloc: u64,
+    mut tag: Ilst
+) fails { audio_metadata.Error } {
+    let raw_list = parse_data_subatoms(mut c, data, atom_end, parse_mode, max_alloc)?
+    let vals: Vec<AtomData> = []
+    for i in 0..raw_list.len() {
+        let dt = raw_list[i].0
+        let mime: Option<audio_metadata.MimeType> = match dt {
+            .Reserved => .None
+            .Gif => .Some(.Gif)
+            .Jpeg => .Some(.Jpeg)
+            .Png => .Some(.Png)
+            .Bmp => .Some(.Bmp)
+            _ => {
+                if parse_mode is .Strict {
+                    fail audio_metadata.Error.bad_atom("\"covr\" atom has an unknown type")
+                }
+                continue
+            }
+        }
+        let pic = audio_metadata.Picture {
+            pic_type: .Other,
+            mime_type: mime,
+            description: .None,
+            data: raw_list[i].1.clone()
+        }
+        vals.push(.Picture { picture: pic })
+    }
+    if !vals.is_empty() {
+        tag.atoms.push(Atom { ident: .Fourcc { bytes: ['c', 'o', 'v', 'r'] }, values: vals })
+    }
+}
+
+priv fn interpret_atom_data(dt: DataType, content: [u8]) -> AtomData fails { audio_metadata.Error } {
+    match dt {
+        .Utf8 | .Utf8Sort => .Utf8 { value: audio_metadata.internal.utf8_decode(content)? }
+        .Utf16 | .Utf16Sort => .Utf16 { value: audio_metadata.internal.utf16_decode_bytes(content, true)? }
+        .BeSignedInteger => .SignedInteger { value: parse_be_signed_int(content)? }
+        .Signed8BitInteger => {
+            if content.len() != 1 {
+                fail audio_metadata.Error.bad_atom("Unexpected atom size for signed 8-bit integer")
+            }
+            .SignedInteger { value: content[0].to_i8().to_i32() }
+        }
+        .Be16BitSignedInteger => {
+            if content.len() != 2 {
+                fail audio_metadata.Error.bad_atom("Unexpected atom size for BE 16-bit signed integer")
+            }
+            .SignedInteger { value: std.bytes.load_i16_be(content, 0).to_i32() }
+        }
+        .Be32BitSignedInteger => {
+            if content.len() != 4 {
+                fail audio_metadata.Error.bad_atom("Unexpected atom size for BE 32-bit signed integer")
+            }
+            .SignedInteger { value: std.bytes.load_i32_be(content, 0) }
+        }
+        .BeUnsignedInteger => .UnsignedInteger { value: parse_be_unsigned_int(content)? }
+        .Unsigned8BitInteger => {
+            if content.len() != 1 {
+                fail audio_metadata.Error.bad_atom("Unexpected atom size for unsigned 8-bit integer")
+            }
+            .UnsignedInteger { value: content[0].to_u32() }
+        }
+        .Be16BitUnsignedInteger => {
+            if content.len() != 2 {
+                fail audio_metadata.Error.bad_atom("Unexpected atom size for BE 16-bit unsigned integer")
+            }
+            .UnsignedInteger { value: std.bytes.load_u16_be(content, 0).to_u32() }
+        }
+        .Be32BitUnsignedInteger => {
+            if content.len() != 4 {
+                fail audio_metadata.Error.bad_atom("Unexpected atom size for BE 32-bit unsigned integer")
+            }
+            .UnsignedInteger { value: std.bytes.load_u32_be(content, 0) }
+        }
+        _ => .Unknown { code: dt, data: audio_metadata.internal.slice_to_vec(content) }
+    }
+}
+
+priv fn parse_be_unsigned_int(bytes: [u8]) -> u32 fails { audio_metadata.Error } {
+    match bytes.len() {
+        1 => bytes[0].to_u32()
+        2 => std.bytes.load_u16_be(bytes, 0).to_u32()
+        3 => std.bytes.load_u24_be(bytes, 0)
+        4 => std.bytes.load_u32_be(bytes, 0)
+        _ => fail audio_metadata.Error.bad_atom("Unexpected atom size for BE unsigned integer")
+    }
+}
+
+priv fn parse_be_signed_int(bytes: [u8]) -> i32 fails { audio_metadata.Error } {
+    match bytes.len() {
+        1 => bytes[0].to_i8().to_i32()
+        2 => std.bytes.load_i16_be(bytes, 0).to_i32()
+        3 => std.bytes.load_i24_be(bytes, 0)
+        4 => std.bytes.load_i32_be(bytes, 0)
+        _ => fail audio_metadata.Error.bad_atom("Unexpected atom size for BE signed integer")
+    }
+}
+
+/// Convert an MP4 Ilst tag into a generic Tag.
+pub fn Ilst.to_tag(t: Ilst) -> audio_metadata.Tag {
+    let tag = audio_metadata.Tag.new(.Mp4Ilst)
+    for i in 0..t.atoms.len() {
+        let atom = t.atoms[i]
+        let key_str = atom.ident.to_key_str()
+
+        for j in 0..atom.values.len() {
+            let val = atom.values[j]
+            match val {
+                .Picture { picture } => {
+                    tag.push_picture(picture.clone())
+                }
+                .Utf8 { value } | .Utf16 { value } => {
+                    if audio_metadata.ItemKey.from_key(.Mp4Ilst, key_str) is .Some(ik) {
+                        if ik is .Popularimeter {
+                            if audio_metadata.internal.parse_u32_opt(value) is .Some(raw_val) && raw_val <= 255 {
+                                let popm = audio_metadata.Popularimeter.from_raw(.None, .Mp4Ilst, raw_val.to_u8(), 0)
+                                tag.push_text(.Popularimeter, popm.to_str())
+                            }
+                        } else {
+                            tag.push_text(ik, value)
+                        }
+                    }
+                }
+                .Bool { value } => {
+                    if audio_metadata.ItemKey.from_key(.Mp4Ilst, key_str) is .Some(ik) {
+                        tag.push_text(ik, if value { "1" } else { "0" })
+                    }
+                }
+                .SignedInteger { value } => {
+                    if atom.ident is .Fourcc { bytes } && std.bytes.eq(bytes, b"rtng") {
+                        if value >= 0 && value <= 255 {
+                            if AdvisoryRating.from_u8(value.to_u8()) is .Some(r) {
+                                let code = r.as_u8()
+                                tag.push_text(.ParentalAdvisory, "$code")
+                            }
+                        }
+                    } else if audio_metadata.ItemKey.from_key(.Mp4Ilst, key_str) is .Some(ik) {
+                        if ik is .Popularimeter {
+                            if value >= 0 && value <= 255 {
+                                let popm = audio_metadata.Popularimeter.from_raw(.None, .Mp4Ilst, value.to_u8(), 0)
+                                tag.push_text(.Popularimeter, popm.to_str())
+                            }
+                        } else {
+                            tag.push_text(ik, "$value")
+                        }
+                    }
+                }
+                .UnsignedInteger { value } => {
+                    if atom.ident is .Fourcc { bytes } && std.bytes.eq(bytes, b"rtng") {
+                        if value <= 255 {
+                            if AdvisoryRating.from_u8(value.to_u8()) is .Some(r) {
+                                let code = r.as_u8()
+                                tag.push_text(.ParentalAdvisory, "$code")
+                            }
+                        }
+                    } else if audio_metadata.ItemKey.from_key(.Mp4Ilst, key_str) is .Some(ik) {
+                        if ik is .Popularimeter {
+                            if value <= 255 {
+                                let popm = audio_metadata.Popularimeter.from_raw(.None, .Mp4Ilst, value.to_u8(), 0)
+                                tag.push_text(.Popularimeter, popm.to_str())
+                            }
+                        } else {
+                            tag.push_text(ik, "$value")
+                        }
+                    }
+                }
+                .Unknown { code: .Reserved, data } => {
+                    if data.len() >= 4 && atom.ident is .Fourcc { bytes } {
+                        let dview = data.view_of()
+                        if std.bytes.eq(bytes, b"trkn") {
+                            let cur = std.bytes.load_u16_be(dview, 2)
+                            if cur > 0 { tag.push_text(.TrackNumber, "$cur") }
+                            if data.len() >= 6 {
+                                let tot = std.bytes.load_u16_be(dview, 4)
+                                if tot > 0 { tag.push_text(.TrackTotal, "$tot") }
+                            }
+                        } else if std.bytes.eq(bytes, b"disk") {
+                            let cur = std.bytes.load_u16_be(dview, 2)
+                            if cur > 0 { tag.push_text(.DiscNumber, "$cur") }
+                            if data.len() >= 6 {
+                                let tot = std.bytes.load_u16_be(dview, 4)
+                                if tot > 0 { tag.push_text(.DiscTotal, "$tot") }
+                            }
+                        }
+                    }
+                }
+                .Unknown { .. } => {}
+            }
+        }
+    }
+    tag
+}

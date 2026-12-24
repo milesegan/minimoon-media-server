@@ -1,0 +1,864 @@
+namespace minimoon.app
+
+// Native desktop UI view hierarchy for MiniMoon Media Server.
+// Faithfully matches the original MiniMoon visual language (floating rounded navy band,
+// cream moon & resume CTA, tinted squircle icon chips, two-line right-aligned folder status,
+// side-by-side pairing cards with indigo digit tiles, quiet footer links, and high-contrast toasts).
+
+pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: v.style(ui.Style { bg: .Some(color_bg()) })
+    }) { mut v =>
+        v.col("window-chrome", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            // Fixed titlebar safe-area strip so content never underlaps macOS traffic-light controls
+            // (pkg/ui uses fullSizeContentView with a transparent titlebar).
+            v.row("titlebar-bar", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 38.0 }
+                align: .Center
+                justify: .Center
+                pad: ui.Insets.xy(80.0, 0.0)
+            }) { mut v =>
+                v.text(
+                    "titlebar-title",
+                    "MiniMoon Media Server",
+                    v.style(ui.Style {
+                        color: .Some(color_subtle())
+                        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, align: ui.TextAlign.Center }
+                        text_trim: .Cap
+                    }),
+                )
+            }
+
+            v.scroll("main-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("page", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 20.0
+                    pad: ui.Insets { left: 20.0, top: 4.0, right: 20.0, bottom: 24.0 }
+                }) { mut v =>
+                    // Top cluster: floating navy band + any status banners / live pairing cards (10pt rhythm)
+                    v.col("top-cluster", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        draw_header_band(state, mut v)
+                        draw_banners(state, mut v)
+                        draw_pairing_cards(state, mut v)
+                    }
+
+                    draw_folders_section(state, mut v)
+                    draw_devices_section(state, mut v)
+                    draw_server_section(state, mut v)
+                    draw_footer(mut v)
+                }
+            }
+        }
+
+        if state.confirm is .Some(kind) {
+            draw_confirm_modal(kind, mut v)
+        }
+        if state.toast is .Some(toast) {
+            draw_toast(toast, mut v)
+        }
+    }
+}
+
+priv fn draw_header_band(state: AppState, mut v: ui.View<Msg>) {
+    v.col("header-band", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 13.0
+        pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 14.0 }
+        style: v.style(style_band())
+    }) { mut v =>
+        // Top row: Crescent Moon + Name + Live Status (with glow halo) + Pause/Resume Sharing button
+        v.row("header-top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 14.0 }) { mut v =>
+            v.row("brand-left", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                draw_moon_emblem(mut v)
+                v.col("identity", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    let title_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), font: font_band_title() })
+                    v.text("server-name", state.snapshot.display_name, title_st)
+
+                    let (dot_color, is_live, status_text) = match state.phase {
+                        .Starting => (color_navy_label(), false, "Starting…")
+                        .Failed(_) => (color_down(), false, "Couldn't start")
+                        .Running => {
+                            if state.snapshot.paused {
+                                (color_amber(), false, "Paused")
+                            } else {
+                                (color_live(), true, "Sharing")
+                            }
+                        }
+                    }
+                    v.row("status-row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        if is_live {
+                            // 14pt translucent halo with 8pt live green core
+                            let halo_st = v.style(ui.Style { bg: .Some(color_live_halo()), corners: .Circle })
+                            v.col("status-halo", ui.Box {
+                                w: .Fixed { pt: 14.0 }
+                                h: .Fixed { pt: 14.0 }
+                                align: .Center
+                                justify: .Center
+                                style: halo_st
+                            }) { mut v =>
+                                let dot_st = v.style(ui.Style { bg: .Some(dot_color), corners: .Circle })
+                                v.rect("status-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                            }
+                        } else {
+                            let dot_st = v.style(ui.Style { bg: .Some(dot_color), corners: .Circle })
+                            v.rect("status-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                        }
+                        let st_lbl = v.style(ui.Style { color: .Some(color_navy_state()), font: font_body() })
+                        v.text("status-label", status_text, st_lbl)
+                    }
+                }
+            }
+
+            if state.phase == .Running {
+                let pause_label = if state.snapshot.paused { "Resume Sharing" } else { "Pause Sharing" }
+                v.button_box(
+                    "pause-btn",
+                    pause_label,
+                    .Hug,
+                    .Hug,
+                    v.style(if state.snapshot.paused { style_band_resume_btn() } else { style_band_pause_btn() }),
+                    .TogglePause,
+                )
+            }
+        }
+
+        // Bottom figures strip: 1pt translucent rule + Address (click-to-copy), Playing now, Library
+        let sep_st = v.style(ui.Style { bg: .Some(color_navy_rule()) })
+        v.rect("header-sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+
+        v.row("figures", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
+            let fig_lbl_st = v.style(ui.Style { color: .Some(color_navy_label()), font: font_small() })
+            let fig_val_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), font: font_figure_value() })
+            let fig_none_st = v.style(ui.Style { color: .Some(color_navy_label()), font: font_figure_muted() })
+
+            // Figure 1: Address (scheme stripped + copy icon, click copies full URL)
+            v.col("fig-addr", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("fig-addr-lbl", "Address", fig_lbl_st)
+                if state.snapshot.paused {
+                    v.text("fig-addr-paused", "Off while paused", fig_none_st)
+                } else if state.snapshot.address is .Some(addr) {
+                    let addr_btn_st = v.style(ui.Style {
+                        pad: ui.Insets.xy(6.0, 2.0)
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.10))
+                        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.16))
+                        radius: 6.0
+                        corners: .Squircle
+                    })
+                    let addr_txt_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), font: font_address() })
+                    v.row("addr-copy-btn", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: addr_btn_st }) { mut v =>
+                        v.on_click(.CopyAddress)
+                        v.text("fig-addr-val", strip_http_scheme(addr), addr_txt_st)
+                        draw_copy_icon("copy-ic", color_navy_label(), mut v)
+                    }
+                } else {
+                    v.text("fig-addr-none", "Not available", fig_none_st)
+                }
+            }
+
+            // Figure 2: Playing now
+            let active_streams = if state.snapshot.paused { 0u64 } else { state.snapshot.active_downloads }
+            v.col("fig-playing", ui.Box { w: .Fixed { pt: 135.0 }, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("fig-play-lbl", "Playing now", fig_lbl_st)
+                let play_st = if active_streams == 0 { fig_none_st } else { fig_val_st }
+                v.text("fig-play-val", format_streams(active_streams), play_st)
+            }
+
+            // Figure 3: Library
+            v.col("fig-library", ui.Box { w: .Fixed { pt: 145.0 }, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("fig-lib-lbl", "Library", fig_lbl_st)
+                if state.snapshot.shared_folder_count == 0 {
+                    v.text("fig-lib-none", "Nothing shared", fig_none_st)
+                } else {
+                    v.text("fig-lib-val", format_files(state.snapshot.total_files), fig_val_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_banners(state: AppState, mut v: ui.View<Msg>) {
+    if state.phase is .Failed(err_msg) {
+        let err_st = v.style(ui.Style {
+            bg: .Some(color_danger_bg())
+            border: .Some(color_danger_border())
+            border_w: 1.0
+            radius: 12.0
+            corners: .Squircle
+            fade_enter: true
+        })
+        v.col("err-banner", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets.xy(16.0, 12.0), style: err_st }) { mut v =>
+            let h_st = v.style(ui.Style { color: .Some(color_danger()), font: font_row_title() })
+            let b_st = v.style(ui.Style { color: .Some(color_text()), font: font_small() })
+            v.text("err-banner-title", "Server couldn't start", h_st)
+            v.text("err-banner-body", err_msg, b_st)
+        }
+    }
+    if state.phase == .Running && state.snapshot.paused {
+        let amb_st = v.style(ui.Style {
+            bg: .Some(color_amber_bg())
+            border: .Some(color_amber_border())
+            border_w: 1.0
+            radius: 12.0
+            corners: .Squircle
+            fade_enter: true
+        })
+        v.col("paused-banner", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 2.0
+            pad: ui.Insets.xy(16.0, 11.0)
+            style: amb_st
+        }) { mut v =>
+            let t_st = v.style(ui.Style { color: .Some(color_amber()), font: font_row_title() })
+            let d_st = v.style(ui.Style { color: .Some(color_text()), font: font_small() })
+            v.text("paused-h", "Sharing is paused", t_st)
+            v.text("paused-d", "Devices on your network can't browse or play your files until you resume.", d_st)
+        }
+    }
+}
+
+priv fn draw_pairing_cards(state: AppState, mut v: ui.View<Msg>) {
+    if state.pairings.is_empty() { return }
+    let card_st = v.style(ui.Style {
+        bg: .Some(color_card())
+        border: .Some(color_accent_fill())
+        border_w: 1.5
+        radius: 14.0
+        corners: .Squircle
+        shadow_blur: 12.0
+        shadow_dy: 2.0
+        shadow_alpha: 0.22
+        fade_enter: true
+    })
+    let tile_st = v.style(ui.Style {
+        bg: .Some(color_accent_tint())
+        radius: 7.0
+        corners: .Squircle
+    })
+    let digit_txt_st = v.style(ui.Style {
+        color: .Some(color_code_text())
+        font: font_code_digit()
+        text_trim: .Cap
+    })
+    let title_st = v.style(ui.Style { color: .Some(color_text()), font: font_pairing_title() })
+    let sub_st = v.style(ui.Style { color: .Some(color_muted()), font: font_small() })
+    let close_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(color_hover())
+        pressed_bg: .Some(color_pressed())
+        color: .Some(color_muted())
+        hover_color: .Some(color_text())
+        radius: 6.0
+        corners: .Squircle
+        font: ui.Font { size_pt: 16.0, face: ui.FACE_MEDIUM, explicit_face: true, align: ui.TextAlign.Center }
+        text_trim: .Cap
+    })
+
+    v.col("pairing-list", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        for i in 0..state.pairings.len() {
+            let p = state.pairings[i]
+            let rem_ns: u64 = if p.expires_at_ns > state.now_ns { p.expires_at_ns - state.now_ns } else { 0 }
+            let rem_secs = (rem_ns + 999_999_999u64) / 1_000_000_000u64
+            let frac = rem_ns.to_f64().to_f32() / p.lifetime_ns.to_f64().to_f32()
+            let clamped = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+
+            // Side-by-side layout matching pairing.css: left info + countdown, right 6 digit tiles + ×
+            v.row_ix(i, ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+                gap: 16.0
+                pad: ui.Insets { left: 18.0, top: 14.0, right: 10.0, bottom: 14.0 }
+                style: card_st
+            }) { mut v =>
+                v.col("p-who", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("p-name", "${p.client_name} wants to connect", title_st)
+                    v.text("p-meta", "Enter this code in ${p.app} on ${format_platform(p.platform)}", sub_st)
+                    v.row("p-time-row", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        align: .Center
+                        gap: 8.0
+                        pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 }
+                    }) { mut v =>
+                        draw_slim_bar("p-bar", 110.0, clamped, color_accent_fill(), mut v)
+                        v.text("p-time", format_time_left(rem_secs), sub_st)
+                    }
+                }
+
+                v.row("p-code-close", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    // 6 digits in 2 groups of 3 (32×42pt indigo-tinted tiles)
+                    v.row("p-digits", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 11.0 }) { mut v =>
+                        v.row("p-grp-1", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
+                            for d in 0..3u64 {
+                                let ch = if d < p.code.len() { p.code[d..d + 1].clone() } else { " " }
+                                v.col_ix(d, ui.Box {
+                                    w: .Fixed { pt: 32.0 }
+                                    h: .Fixed { pt: 42.0 }
+                                    align: .Center
+                                    justify: .Center
+                                    style: tile_st
+                                }) { mut v =>
+                                    v.text("d", ch, digit_txt_st)
+                                }
+                            }
+                        }
+                        v.row("p-grp-2", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
+                            for d in 3..6u64 {
+                                let ch = if d < p.code.len() { p.code[d..d + 1].clone() } else { " " }
+                                v.col_ix(d, ui.Box {
+                                    w: .Fixed { pt: 32.0 }
+                                    h: .Fixed { pt: 42.0 }
+                                    align: .Center
+                                    justify: .Center
+                                    style: tile_st
+                                }) { mut v =>
+                                    v.text("d", ch, digit_txt_st)
+                                }
+                            }
+                        }
+                    }
+
+                    v.button_box("p-dismiss", "×", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, close_st, .DismissPairing(p.pairing_id.clone()))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_folders_section(state: AppState, mut v: ui.View<Msg>) {
+    let sec_st = v.style(ui.Style { color: .Some(color_text()), font: font_section_title() })
+    let add_txt_st = v.style(style_accent_text_btn())
+
+    v.col("folders-section", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("folders-header", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: .SpaceBetween
+            pad: ui.Insets.xy(4.0, 0.0)
+        }) { mut v =>
+            v.text("folders-title", "Shared folders", sec_st)
+            if !state.snapshot.folders.is_empty() {
+                v.button_box("add-folder-btn", "+ Add folder…", .Hug, .Hug, add_txt_st, .AddFolder)
+            }
+        }
+
+        let card_st = v.style(style_card())
+        if state.snapshot.folders.is_empty() {
+            let pri_st = v.style(style_primary_btn())
+            v.col("folders-empty", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0
+                align: .Center
+                pad: ui.Insets { left: 24.0, top: 26.0, right: 24.0, bottom: 24.0 }
+                style: card_st
+            }) { mut v =>
+                draw_folder_chip("empty-chip", false, false, true, mut v)
+                v.spacer("e-sp1", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+                let h_st = v.style(ui.Style { color: .Some(color_text()), font: font_section_title() })
+                let d_st = v.style(ui.Style { color: .Some(color_muted()), font: font_small() })
+                v.text("empty-h", "No folders shared yet", h_st)
+                v.text("empty-d", "Pick a folder of music, movies, or photos to share on this network.", d_st)
+                v.spacer("e-sp2", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+                v.button_box("empty-add-btn", "Add a folder…", .Hug, .Hug, pri_st, .AddFolder)
+            }
+        } else {
+            let div_st = v.style(ui.Style { bg: .Some(color_divider()) })
+            v.col("folders-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+                for i in 0..state.snapshot.folders.len() {
+                    if i > 0 {
+                        v.rect("f-div-$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                    }
+                    let f = state.snapshot.folders[i]
+                    draw_folder_row(state, i, f, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_folder_row(state: AppState, ix: u64, f: minimoon.SharedFolderStatus, mut v: ui.View<Msg>) {
+    let summary = describe_folder(f)
+    let offline = summary.offline_badge.is_some()
+    let is_renaming = state.renaming_id == .Some(f.id.clone())
+    let actions_open = state.expanded_actions_id == .Some(f.id.clone())
+    let errors_open = state.expanded_errors.contains(f.id)
+
+    let name_col = if offline { color_offline_text() } else { color_text() }
+    let name_st = v.style(ui.Style { color: .Some(name_col), font: font_row_title() })
+    let path_st = v.style(ui.Style { color: .Some(color_muted()), font: font_small() })
+
+    let main_col = match summary.main_tone {
+        .Normal => color_text()
+        .Busy => color_accent()
+        .Warn => color_amber()
+        .Quiet => color_muted()
+    }
+    let sub_col = match summary.sub_tone {
+        .Normal => color_text()
+        .Busy => color_accent()
+        .Warn => color_amber()
+        .Quiet => color_muted()
+    }
+    let status_main_st = v.style(ui.Style { color: .Some(main_col), font: font_status_main() })
+    let status_sub_st = v.style(ui.Style { color: .Some(sub_col), font: font_status_sub() })
+
+    let more_st = v.style(ui.Style {
+        bg: .Some(if actions_open { color_hover() } else { ui.Color.clear() })
+        hover_bg: .Some(color_hover())
+        pressed_bg: .Some(color_pressed())
+        radius: 6.0
+        corners: .Squircle
+    })
+
+    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        // Main row: 32pt icon chip + name/path + right-aligned 2-line status + "⋯" menu toggle
+        v.row("f-row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            gap: 12.0
+            pad: ui.Insets { left: 12.0, top: 10.0, right: 10.0, bottom: 10.0 }
+        }) { mut v =>
+            draw_folder_chip("f-chip", f.removable, offline, false, mut v)
+
+            if is_renaming {
+                let fld_st = v.style(style_field())
+                let pri_st = v.style(style_primary_btn())
+                let sec_st = v.style(style_secondary_btn())
+                v.row("f-rename-row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.field("f-rename-input", "Folder name", state.rename_draft, ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: 30.0 }
+                        style: fld_st
+                    }) { move s => Msg.EditRename(move s) }
+                    v.button_box("f-rename-save", "Save", .Hug, .Hug, pri_st, .CommitRename)
+                    v.button_box("f-rename-cancel", "Cancel", .Hug, .Hug, sec_st, .CancelRename)
+                }
+            } else {
+                v.col("f-main", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("f-name", f.name, name_st)
+                    v.text("f-path", f.path, path_st)
+                }
+
+                // Right-aligned two-line status (matches folders.css .status)
+                v.col("f-status", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 2.0 }) { mut v =>
+                    if summary.offline_badge is .Some(badge) {
+                        let pill_st = v.style(ui.Style {
+                            pad: ui.Insets.xy(9.0, 3.0)
+                            bg: .Some(color_danger_bg())
+                            color: .Some(color_danger())
+                            corners: .Capsule
+                            font: font_pill()
+                            text_trim: .Cap
+                        })
+                        v.text("f-pill", badge, pill_st)
+                    } else if !summary.main_text.is_empty() {
+                        v.text("f-st-main", summary.main_text, status_main_st)
+                    }
+                    if summary.sub_text is .Some(sub) {
+                        v.text("f-st-sub", sub, status_sub_st)
+                    }
+                }
+
+                // Clean "⋯" actions button
+                v.col("f-more-btn", ui.Box {
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 28.0 }
+                    align: .Center
+                    justify: .Center
+                    style: more_st
+                }) { mut v =>
+                    v.on_click(.ToggleFolderActions(f.id.clone()))
+                    draw_more_icon("f-more-dots", actions_open, mut v)
+                }
+            }
+        }
+
+        // Sleek expandable inline action bar when "⋯" is open (aligned with folder name)
+        if actions_open && !is_renaming {
+            let strip_st = v.style(ui.Style {
+                bg: .Some(color_field_bg())
+                border: .Some(color_divider())
+                border_w: 1.0
+                radius: 8.0
+                corners: .Squircle
+                fade_enter: true
+            })
+            let act_st = v.style(style_quiet_text_btn())
+            let rem_st = v.style(style_quiet_danger_btn())
+            v.col("f-act-wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: 56.0, top: 0.0, right: 12.0, bottom: 10.0 }
+            }) { mut v =>
+                v.row("f-act-strip", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .SpaceBetween
+                    gap: 4.0
+                    pad: ui.Insets.xy(6.0, 4.0)
+                    style: strip_st
+                }) { mut v =>
+                    v.row("f-act-left", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                        v.button_box("f-a-rename", "Rename", .Hug, .Hug, act_st, .BeginRename(f.id.clone()))
+                        v.button_box("f-a-rescan", "Rescan", .Hug, .Hug, act_st, .RescanFolder(f.id.clone()))
+                        v.button_box("f-a-open", "Open in Finder", .Hug, .Hug, act_st, .OpenFolder(f.path.clone()))
+                    }
+                    v.button_box("f-a-remove", "Stop Sharing", .Hug, .Hug, rem_st, .AskRemoveFolder {
+                        id: f.id.clone()
+                        name: f.name.clone()
+                    })
+                }
+            }
+        }
+
+        // Thin 4pt progress bar indented 56pt to align cleanly under the folder name
+        if summary.progress_label.is_some() && !offline {
+            let frac = summary.progress_fraction ?? 0.35f32
+            v.col("f-prog-wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: 56.0, top: 0.0, right: 14.0, bottom: 11.0 }
+            }) { mut v =>
+                draw_slim_bar("f-prog-bar", 510.0, frac, color_accent_fill(), mut v)
+            }
+        }
+
+        // Collapsible scan errors disclosure indented 56pt under the folder name
+        if summary.error_count > 0 {
+            let err_btn_st = v.style(ui.Style {
+                pad: ui.Insets.xy(6.0, 3.0)
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(color_danger_bg())
+                radius: 5.0
+                color: .Some(color_danger())
+                font: font_small_medium()
+                text_trim: .Cap
+            })
+            let arrow = if errors_open { "▾" } else { "▸" }
+            let noun = if summary.error_count == 1 { "path" } else { "paths" }
+            let lbl = "$arrow ${summary.error_count} $noun couldn't be read"
+            v.col("f-errs-wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0
+                pad: ui.Insets { left: 50.0, top: 0.0, right: 14.0, bottom: 10.0 }
+            }) { mut v =>
+                v.button_box("f-errs-toggle", lbl, .Hug, .Hug, err_btn_st, .ToggleErrors(f.id.clone()))
+                if errors_open {
+                    let err_box_st = v.style(ui.Style {
+                        bg: .Some(color_bg())
+                        border: .Some(color_divider())
+                        border_w: 1.0
+                        radius: 8.0
+                        corners: .Squircle
+                    })
+                    let err_txt_st = v.style(ui.Style { color: .Some(color_muted()), font: font_mono_small() })
+                    v.col("f-errs-list", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 4.0
+                        pad: ui.Insets.xy(12.0, 8.0)
+                        style: err_box_st
+                    }) { mut v =>
+                        let shown: u64 = 0
+                        for ei in 0..f.scan_errors.len() {
+                            if shown >= 20 { break }
+                            let err = f.scan_errors[ei]
+                            v.text("fe-$ei", "• ${err.path}: ${err.message}", err_txt_st)
+                            shown += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_devices_section(state: AppState, mut v: ui.View<Msg>) {
+    let sec_st = v.style(ui.Style { color: .Some(color_text()), font: font_section_title() })
+    let card_st = v.style(style_card())
+    let div_st = v.style(ui.Style { bg: .Some(color_divider()) })
+    let lbl_st = v.style(ui.Style { color: .Some(color_text()), font: font_body_medium() })
+    let row_title_st = v.style(ui.Style { color: .Some(color_text()), font: font_row_title() })
+    let sub_st = v.style(ui.Style { color: .Some(color_muted()), font: font_small() })
+
+    v.col("devices-section", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.col("dev-head-wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.text("devices-title", "Devices", sec_st)
+        }
+        v.col("devices-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+            // Require pairing switch row
+            v.row("auth-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+                gap: 16.0
+                pad: ui.Insets.xy(14.0, 11.0)
+            }) { mut v =>
+                v.col("auth-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("auth-lbl", "Require a pairing code", lbl_st)
+                    let desc = if state.snapshot.auth == .Pairing {
+                        "New devices must enter a six-digit code shown here before they can connect."
+                    } else {
+                        "Any device on your local network can connect without a code."
+                    }
+                    v.text("auth-desc", desc, sub_st)
+                }
+                ui.kit.switch(mut v, "auth-switch", "", state.snapshot.auth == .Pairing, Msg.ToggleAuth, .Dark)
+            }
+
+            if state.snapshot.auth == .Pairing {
+                v.rect("dev-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                if state.snapshot.devices.is_empty() {
+                    v.col("dev-empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+                        v.text("dev-empty-txt", "No devices paired yet. Connect from MiniMoon or Matinee and enter the code shown here.", sub_st)
+                    }
+                } else {
+                    let revoke_st = v.style(style_quiet_danger_btn())
+                    for i in 0..state.snapshot.devices.len() {
+                        if i > 0 {
+                            v.rect("d-div-$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                        }
+                        let d = state.snapshot.devices[i]
+                        v.row_ix(i, ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            align: .Center
+                            justify: .SpaceBetween
+                            gap: 12.0
+                            pad: ui.Insets { left: 12.0, top: 9.0, right: 10.0, bottom: 9.0 }
+                        }) { mut v =>
+                            v.row("d-left", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                                draw_device_chip("d-chip", d.platform, mut v)
+                                v.col("d-info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                    v.text("d-name", d.client_name, row_title_st)
+                                    v.text("d-sub", paired_subtitle(d.app, d.platform, d.paired_at, state.now_unix_secs), sub_st)
+                                }
+                            }
+                            v.button_box("d-revoke", "Revoke", .Hug, .Hug, revoke_st, .AskRevokeDevice {
+                                client_id: d.client_id.clone()
+                                name: d.client_name.clone()
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_server_section(state: AppState, mut v: ui.View<Msg>) {
+    let sec_st = v.style(ui.Style { color: .Some(color_text()), font: font_section_title() })
+    let card_st = v.style(style_card())
+    let div_st = v.style(ui.Style { bg: .Some(color_divider()) })
+    let lbl_st = v.style(ui.Style { color: .Some(color_text()), font: font_body_medium() })
+    let sub_st = v.style(ui.Style { color: .Some(color_muted()), font: font_small() })
+    let fld_st = v.style(style_field())
+
+    v.col("server-section", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.col("srv-head-wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.text("server-title", "This server", sec_st)
+        }
+        v.col("server-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+            // Name shown to devices: horizontal setting row matching settings.css
+            v.row("name-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+                gap: 16.0
+                pad: ui.Insets.xy(14.0, 10.0)
+            }) { mut v =>
+                v.col("name-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("name-lbl", "Name shown to devices", lbl_st)
+                    v.text("name-hint", "Defaults to ${state.snapshot.default_name}", sub_st)
+                }
+                v.row("name-controls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.field("server-name-field", state.snapshot.default_name, state.name_draft, ui.FieldSpec {
+                        w: .Fixed { pt: 205.0 }
+                        h: .Fixed { pt: 32.0 }
+                        style: fld_st
+                    }) { move s => Msg.EditServerName(move s) }
+                    if state.name_dirty {
+                        v.button_box("save-name-btn", "Save", .Hug, .Hug, v.style(style_primary_btn()), .SaveServerName)
+                    }
+                }
+            }
+
+            v.rect("srv-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+            // Keep this computer awake
+            v.row("awake-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+                gap: 16.0
+                pad: ui.Insets.xy(14.0, 11.0)
+            }) { mut v =>
+                v.col("awake-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("awake-lbl", "Keep this computer awake", lbl_st)
+                    v.text("awake-desc", "Prevent idle sleep while this app is open. Active streams always keep it awake.", sub_st)
+                }
+                ui.kit.switch(mut v, "awake-switch", "", state.snapshot.keep_awake, Msg.ToggleKeepAwake, .Dark)
+            }
+        }
+    }
+}
+
+/// Quiet maintenance links matching footer.css (`Rescan all folders · Reindex everything` / `Show data folder · v1.0.7`).
+priv fn draw_footer(mut v: ui.View<Msg>) {
+    let link_st = v.style(style_quiet_text_btn())
+    let sep_st = v.style(ui.Style { color: .Some(color_subtle()), font: font_small() })
+
+    v.row("footer", ui.Box {
+        w: .Fill
+        h: .Hug
+        align: .Center
+        justify: .SpaceBetween
+        gap: 12.0
+        pad: ui.Insets.xy(2.0, 0.0)
+    }) { mut v =>
+        v.row("footer-left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+            v.button_box("rescan-all-btn", "Rescan all folders", .Hug, .Hug, link_st, .RescanAll)
+            v.text("f-sep-1", "·", sep_st)
+            v.button_box("reindex-btn", "Reindex everything", .Hug, .Hug, link_st, .AskReindexAll)
+        }
+        v.row("footer-right", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            v.button_box("show-data-btn", "Show data folder", .Hug, .Hug, link_st, .ShowDataFolder)
+            v.text("f-sep-2", "·", sep_st)
+            v.text("version-txt", "v${minimoon.VERSION}", sep_st)
+        }
+    }
+}
+
+/// Thin 4pt rounded progress track (matches folders.css / pairing.css).
+priv fn draw_slim_bar(key: str, track_w: f32, fraction: f32, fill_color: ui.Color, mut v: ui.View<Msg>) {
+    let clamped = if fraction < 0.0f32 { 0.0f32 } else if fraction > 1.0f32 { 1.0f32 } else { fraction }
+    let track_st = v.style(ui.Style { bg: .Some(color_track()), corners: .Capsule, clip_children: true })
+    let fill_st = v.style(ui.Style { bg: .Some(fill_color), corners: .Capsule })
+    let fill_pt = track_w * clamped
+    let box_w: ui.Sizing = if track_w <= 160.0f32 { .Fixed { pt: track_w } } else { .Fill }
+    v.row(key, ui.Box { w: box_w, h: .Fixed { pt: 4.0 }, style: track_st }) { mut v =>
+        if fill_pt >= 2.0f32 {
+            v.rect("fill", ui.Box { w: .Fixed { pt: fill_pt }, h: .Fill, style: fill_st })
+        }
+    }
+}
+
+priv fn draw_confirm_modal(kind: ConfirmKind, mut v: ui.View<Msg>) {
+    let (title, message, confirm_lbl, is_danger) = match kind {
+        .StopSharing { id: _, name } => (
+            "Stop sharing \"$name\"?",
+            "Your files on disk will not be touched. Devices will no longer see this folder.",
+            "Stop Sharing",
+            true,
+        )
+        .RevokeDevice { client_id: _, name } => (
+            "Revoke \"$name\"?",
+            "Active streams will stop immediately and this device will need a new pairing code to reconnect.",
+            "Revoke Device",
+            true,
+        )
+        .ReindexAll => (
+            "Reindex everything?",
+            "MiniMoon will re-read audio and video metadata for every shared file. Your shared folders and paired devices stay intact.",
+            "Reindex",
+            false,
+        )
+    }
+
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(color_overlay_scrim())
+        overlay: true
+        blocks_input: true
+        fade_enter: true
+    })
+    let dialog_st = v.style(ui.Style {
+        bg: .Some(color_card())
+        border: .Some(color_border())
+        border_w: 1.0
+        radius: 14.0
+        corners: .Squircle
+        shadow_blur: 28.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.50
+    })
+    let title_st = v.style(ui.Style { color: .Some(color_text()), font: font_section_title() })
+    let body_st = v.style(ui.Style { color: .Some(color_muted()), font: font_body() })
+    let cancel_st = v.style(style_secondary_btn())
+    let ok_st = v.style(if is_danger { style_danger_btn() } else { style_primary_btn() })
+
+    v.col("confirm-overlay", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+        pad: ui.Insets.all(24.0)
+        style: scrim_st
+    }) { mut v =>
+        v.col("confirm-dialog", ui.Box {
+            w: .Fixed { pt: 400.0 }
+            h: .Hug
+            gap: 12.0
+            pad: ui.Insets.all(20.0)
+            style: dialog_st
+        }) { mut v =>
+            v.text("c-title", title, title_st)
+            v.text("c-body", message, body_st)
+            v.row("c-actions", ui.Box {
+                w: .Fill
+                h: .Hug
+                justify: .End
+                gap: 8.0
+                pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 }
+            }) { mut v =>
+                v.button_box("c-cancel", "Cancel", .Hug, .Hug, cancel_st, .ConfirmNo)
+                v.button_box("c-ok", confirm_lbl, .Hug, .Hug, ok_st, .ConfirmYes)
+            }
+        }
+    }
+}
+
+/// High-contrast inverted toast pill matching toast.css (`#f2f2f7` / `#17171c`, or `#b3261e` / `#fff` on error).
+priv fn draw_toast(toast: Toast, mut v: ui.View<Msg>) {
+    let wrap_st = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true })
+    let bg_col = if toast.kind == .Error { color_toast_err_bg() } else { color_toast_info_bg() }
+    let txt_col = if toast.kind == .Error { color_toast_err_text() } else { color_toast_info_text() }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        radius: 9.0
+        corners: .Squircle
+        shadow_blur: 20.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.32
+    })
+    let msg_st = v.style(ui.Style { color: .Some(txt_col), font: font_small_medium(), text_trim: .Cap })
+
+    v.col("toast-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .End
+        pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 18.0 }
+        style: wrap_st
+    }) { mut v =>
+        v.row("toast-pill", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(14.0, 9.0), style: pill_st }) { mut v =>
+            v.on_click(.DismissToast)
+            v.text("toast-msg", toast.message, msg_st)
+        }
+    }
+}

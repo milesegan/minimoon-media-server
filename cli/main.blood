@@ -1,0 +1,467 @@
+namespace minimoon.cli
+
+// Command-line entrypoint for MiniMoon Media Server.
+// Matches all flags, summary table, animated progress monitor, pairing display,
+// and Ctrl-C / SIGTERM graceful shutdown of the original server CLI.
+
+pub const USAGE: str = """
+usage: minimoon-media-server [options] [<folder>...]
+
+Shares folders with the MiniMoon and Matinee apps over the MiniMoon Media Protocol.
+Folders given here are added to the saved shared folders.
+
+options:
+  --data-dir <dir>              settings and the index (default: the app-data folder)
+  --port <port>                 port to listen on (default 41325)
+  --bind <address>              address to listen on (default: every IPv4 interface)
+  --name <name>                 display name shown to devices (saved)
+  --pairing                     require a pairing code for new devices (saved)
+  --open                        let any device on the network connect (saved)
+  --no-bonjour                  don't advertise over Bonjour
+  --reindex                     re-read every file's metadata
+  -v, --verbose                 log requests and scans
+"""
+
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub folders: Vec<str> = []
+    pub data_dir: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub bind: Option<std.sys.Ipv4Addr> = .None
+    pub name: Option<str> = .None
+    pub auth: Option<minimoon.AuthMode> = .None
+    pub no_bonjour: bool = false
+    pub reindex: bool = false
+    pub verbose: bool = false
+    pub help: bool = false
+}
+
+pub struct CliError {
+    pub message: str
+}
+
+pub fn parse_args(args: [str]) -> CliOptions needs { std.sys.Fs } fails { CliError } {
+    let opts = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--data-dir" => {
+                if i >= args.len() { fail CliError { message: "--data-dir needs a value\n\n$USAGE" } }
+                opts.data_dir = .Some(args[i].clone())
+                i += 1
+            }
+            "--port" => {
+                if i >= args.len() { fail CliError { message: "--port needs a value\n\n$USAGE" } }
+                let raw = args[i]
+                i += 1
+                let parsed = std.num.parse_u64(raw) catch { _ => fail CliError { message: "--port needs a number\n\n$USAGE" } }
+                if parsed > 65535 {
+                    fail CliError { message: "--port must be between 0 and 65535\n\n$USAGE" }
+                }
+                opts.port = .Some(parsed.to_u16())
+            }
+            "--bind" => {
+                if i >= args.len() { fail CliError { message: "--bind needs a value\n\n$USAGE" } }
+                let raw = args[i]
+                i += 1
+                let .Some(ip) = minimoon.parse_ipv4(raw) else {
+                    fail CliError { message: "--bind needs an IPv4 address\n\n$USAGE" }
+                }
+                opts.bind = .Some(ip)
+            }
+            "--name" => {
+                if i >= args.len() { fail CliError { message: "--name needs a value\n\n$USAGE" } }
+                opts.name = .Some(args[i].clone())
+                i += 1
+            }
+            "--pairing" => opts.auth = .Some(.Pairing)
+            "--open" => opts.auth = .Some(.None)
+            "--no-bonjour" => opts.no_bonjour = true
+            "--reindex" => opts.reindex = true
+            "--verbose" | "-v" => opts.verbose = true
+            "--help" | "-h" => {
+                opts.help = true
+                return opts
+            }
+            _ => {
+                if arg.starts_with("-") {
+                    fail CliError { message: "unknown option $arg\n\n$USAGE" }
+                }
+                let is_dir = match try std.sys.Fs.stat(arg) {
+                    .Ok(st) => st.kind == .Dir
+                    .Err(_) => false
+                }
+                if !is_dir {
+                    fail CliError { message: "not a folder: $arg" }
+                }
+                opts.folders.push(arg.clone())
+            }
+        }
+    }
+    opts
+}
+
+/// Why a shared folder isn't being served, or `.None` when it is.
+pub fn unshared_note(folder: minimoon.SharedFolderStatus) -> Option<str> {
+    if folder.available {
+        return .None
+    }
+    if !folder.indexed {
+        match folder.unavailable_reason {
+            .None => .Some("not shared until it's indexed")
+            .Some(r) => {
+                if r == minimoon.NOT_INDEXED_YET {
+                    .Some("not shared until it's indexed")
+                } else {
+                    .Some("not shared: $r")
+                }
+            }
+        }
+    } else {
+        let reason = folder.unavailable_reason ?? "unknown"
+        .Some("offline, so its files can't be played: $reason")
+    }
+}
+
+/// Formats folder names for progress labels.
+pub fn folder_names_label(folders: [minimoon.SharedFolderStatus]) -> str {
+    if folders.len() == 1 {
+        folders[0].name.clone()
+    } else if folders.len() == 2 {
+        "${folders[0].name} and ${folders[1].name}"
+    } else {
+        "${folders.len()} folders"
+    }
+}
+
+/// Summary lines printed after initial indexing finishes.
+pub fn summary_lines(folders: [minimoon.SharedFolderStatus]) -> Vec<str> {
+    let files: u64 = 0
+    let unreadable: u64 = 0
+    for f in folders {
+        files += f.files
+        unreadable += f.unreadable
+    }
+    let suffix = if unreadable > 0 {
+        " (${format_count(unreadable)} with unreadable metadata)"
+    } else {
+        ""
+    }
+    let lines: Vec<str> = ["Indexed ${format_count(files)} files$suffix."]
+    for f in folders {
+        if f.scan_errors.is_empty() { continue }
+        lines.push("Parts of ${f.name} couldn't be read, so they aren't shared:")
+        for err in f.scan_errors {
+            let full = std.path.join(f.path, err.path)
+            lines.push("  $full: ${err.message}")
+        }
+        lines.push("  They're shared once they can be read, for example after fixing their permissions.")
+    }
+    lines
+}
+
+/// Turns library folder states into console status announcements and the active progress task.
+pub struct Monitor {
+    notes: Map<str, Option<str>>
+    summarized: bool = false
+}
+
+pub fn Monitor.new(folders: [minimoon.SharedFolderStatus]) -> Monitor {
+    let notes: Map<str, Option<str>> = Map.new()
+    for f in folders {
+        notes.insert(f.id.clone(), unshared_note(f))
+    }
+    Monitor { notes }
+}
+
+pub fn Monitor.update(
+    mut m: Monitor,
+    folders: [minimoon.SharedFolderStatus],
+    idle: bool,
+) -> (Vec<str>, Option<ProgressTask>) {
+    let messages: Vec<str> = []
+    for f in folders {
+        let note = unshared_note(f)
+        let prev = m.notes.lookup(f.id)
+        let changed = match prev {
+            .Some(p) => p != note
+            .None => true
+        }
+        if changed {
+            match note {
+                .None => messages.push("${f.name} is now shared.")
+                .Some(n) => messages.push("${f.name} is $n.")
+            }
+            m.notes.insert(f.id.clone(), move note)
+        }
+    }
+    if idle && !m.summarized {
+        m.summarized = true
+        for line in summary_lines(folders) {
+            messages.push(line.clone())
+        }
+    }
+    (messages, m.current_task(folders))
+}
+
+pub fn Monitor.current_task(m: Monitor, folders: [minimoon.SharedFolderStatus]) -> Option<ProgressTask> {
+    let _ = m
+    let reading: Vec<minimoon.SharedFolderStatus> = []
+    let done: u64 = 0
+    let total: u64 = 0
+    let any_unindexed_reading = false
+    for f in folders {
+        if f.activity is .Reading { done: fd, total: ft } {
+            reading.push(f.clone())
+            done += fd
+            total += ft
+            if !f.indexed { any_unindexed_reading = true }
+        }
+    }
+    if !reading.is_empty() {
+        let label = if any_unindexed_reading {
+            "Indexing ${folder_names_label(reading)}"
+        } else {
+            "Reading new files in ${folder_names_label(reading)}"
+        }
+        return .Some(ProgressTask { label, progress: .Some((done, total)) })
+    }
+
+    let listing: Vec<minimoon.SharedFolderStatus> = []
+    let any_unindexed_listing = false
+    for f in folders {
+        if f.activity == .Listing {
+            listing.push(f.clone())
+            if !f.indexed { any_unindexed_listing = true }
+        }
+    }
+    if !listing.is_empty() {
+        let label = if any_unindexed_listing {
+            "Listing files in ${folder_names_label(listing)}"
+        } else {
+            "Checking ${folder_names_label(listing)} for changes"
+        }
+        return .Some(ProgressTask { label, progress: .None })
+    }
+
+    let updating: Vec<minimoon.SharedFolderStatus> = []
+    let u_total: u64 = 0
+    let u_left: u64 = 0
+    for f in folders {
+        if f.outdated > 0 {
+            updating.push(f.clone())
+            u_total += if f.outdated_total > f.outdated { f.outdated_total } else { f.outdated }
+            u_left += f.outdated
+        }
+    }
+    if updating.is_empty() {
+        return .None
+    }
+    .Some(ProgressTask {
+        label: "Updating metadata in ${folder_names_label(updating)}"
+        progress: .Some((u_total - u_left, u_total))
+    })
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, minimoon.PlatformSys, mdns_sd.MdnsNet } {
+    let args = std.os.args()
+    let opts = parse_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln(e.message)
+            return 1
+        }
+    }
+    if opts.help {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$USAGE\n"))
+        return 0
+    }
+
+    let data_dir = match opts.data_dir {
+        .Some(d) => d
+        .None => minimoon.default_data_dir() catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 1
+            }
+        }
+    }
+
+    let server_opts = minimoon.ServerOptions.new(minimoon.LibraryOptions.new(data_dir.clone()))
+    if opts.port is .Some(p) {
+        server_opts.port = p
+    }
+    if opts.bind is .Some(b) {
+        server_opts.bind_ip = b
+    }
+    server_opts.advertise = !opts.no_bonjour
+
+    let (handle, runner) = minimoon.MediaServer.create(server_opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        }
+    }
+    defer { minimoon.ServerHandle.release(move handle) }
+
+    // Apply CLI mutations before checking if any folders are shared
+    for folder in opts.folders {
+        let add_res = try handle.library().add_shared_folder(folder, .None)
+        if add_res is .Err(e) {
+            minimoon.ServerRunner.close(move runner)
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        }
+    }
+    if opts.name is .Some(n) {
+        let res = try handle.set_name(.Some(n))
+        if res is .Err(e) {
+            minimoon.ServerRunner.close(move runner)
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        }
+    }
+    if opts.auth is .Some(a) {
+        let res = try handle.set_auth_mode(a)
+        if res is .Err(e) {
+            minimoon.ServerRunner.close(move runner)
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        }
+    }
+    if opts.reindex {
+        handle.library().reindex_everything()
+    }
+    if handle.library().shared_folders().is_empty() {
+        minimoon.ServerRunner.close(move runner)
+        std.sys.Stdio.eprintln("no shared folders yet; pass one or more folders to share\n\n$USAGE")
+        return 1
+    }
+
+    // Install Ctrl-C / SIGTERM handler before starting background tasks
+    let sig_res = try std.sys.Signals.open([.Int, .Term])
+    let sig_watcher = match move sig_res {
+        .Ok(w) => w
+        .Err(e) => {
+            minimoon.ServerRunner.close(move runner)
+            std.sys.Stdio.eprintln("failed to listen for Ctrl-C: ${minimoon.io_error_message(e)}")
+            return 1
+        }
+    }
+    defer { let _ = try std.sys.Signals.close(move sig_watcher) }
+
+    let run_ch: std.sync.Channel<minimoon.ServerRunner> = std.sync.Channel.new(1)
+    defer { std.sync.Channel.close_drain(move run_ch) { move r => minimoon.ServerRunner.close(move r) } }
+    match move run_ch.try_send(move runner) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => minimoon.ServerRunner.close(move item)
+        .Err(.Closed { item }) => minimoon.ServerRunner.close(move item)
+    }
+
+    let exit_code: u8 = 0
+    scope {
+        let t_srv = fork {
+            if (try run_ch.recv()) is .Ok(r) {
+                minimoon.ServerRunner.run(move r)
+            }
+        }
+        defer {
+            handle.shutdown()
+            let _ = std.tasks.Task.join_ok(move t_srv)
+        }
+
+        let port_opt = handle.wait_until_listening(5_000_000_000)
+        let .Some(port) = port_opt else {
+            let err_msg = handle.bind_error() ?? "not listening"
+            std.sys.Stdio.eprintln("error: $err_msg")
+            exit_code = 1
+            return 1
+        }
+
+        let terminal = minimoon.stdout_is_tty()
+        let no_color = std.sys.Env.var("NO_COLOR").is_some()
+        let use_color = terminal && !no_color
+        let console = Console.new(terminal)
+
+        let settings = handle.library().settings()
+        let ip_str = if server_opts.bind_ip.addr == 0 {
+            minimoon.preferred_bind_ip() ?? "no private LAN address"
+        } else {
+            minimoon.format_ipv4(server_opts.bind_ip)
+        }
+
+        let access_str = match settings.auth {
+            .None => "open to this network"
+            .Pairing => "pairing code required"
+        }
+        let rows: Vec<(str, str)> = [
+            ("Name", settings.display_name()),
+            ("Access", access_str),
+            ("Data", data_dir),
+        ]
+        let folders = handle.library().shared_folders()
+        for f in folders {
+            let val = "${f.name} (${f.path})"
+            if unshared_note(f) is .Some(note) {
+                val.push(" - ")
+                val.push(note)
+            }
+            rows.push(("Shared folder", val))
+        }
+        rows.push(("Address", "http://$ip_str:$port"))
+
+        console.println(paint("MiniMoon Media Server", ANSI_BOLD, use_color))
+        console.println(table(rows, use_color))
+        console.println(paint("Press Ctrl-C to stop.", ANSI_DIM, use_color))
+
+        let monitor = Monitor.new(folders)
+        let progress_line = ProgressLine.new()
+        let pair_seq: u64 = 0
+
+        loop {
+            if (try std.sys.Signals.try_recv(sig_watcher)) is .Ok(.Some(_)) {
+                break
+            }
+
+            // Print any newly arrived pairing codes
+            let (new_seq, pair_reqs) = handle.poll_pairing_requests(pair_seq)
+            pair_seq = new_seq
+            for req in pair_reqs {
+                let p_lbl = paint("Pairing:", ANSI_BOLD, use_color)
+                let p_code = paint(req.code, ANSI_GREEN, use_color)
+                console.println("$p_lbl ${req.client_name} wants to connect (${req.app} on ${req.platform}). Code: $p_code")
+            }
+
+            // Update indexing progress & folder state messages
+            let cur_folders = handle.library().shared_folders()
+            let idle = handle.library().is_idle()
+            let (msgs, task_opt) = monitor.update(cur_folders, idle)
+            for msg in msgs {
+                console.println(msg)
+            }
+            let busy = task_opt.is_some()
+            let rendered: Option<str> = match move task_opt {
+                .Some(task) => .Some(progress_line.render(task, std.sys.Clock.now(), minimoon.term_width(), use_color))
+                .None => .None
+            }
+            console.set_progress(move rendered)
+
+            let sleep_ns: u64 = if busy || !idle { 100_000_000 } else { 250_000_000 }
+            let waited = try std.sys.Signals.wait(sig_watcher, .Some(sleep_ns))
+            if waited is .Ok(.Some(_)) {
+                break
+            }
+        }
+
+        console.set_progress(.None)
+        console.println("Stopped sharing.")
+    }
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, minimoon.PlatformSys, mdns_sd.MdnsNet.Live } {
+        run_cli()
+    }
+}

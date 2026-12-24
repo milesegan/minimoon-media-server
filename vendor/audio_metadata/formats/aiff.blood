@@ -1,0 +1,273 @@
+namespace audio_metadata.aiff
+
+/// Represents an AIFF `COMT` comment entry.
+@derive(Eq, Show)
+pub struct Comment {
+    /// Seconds since January 1, 1904.
+    pub timestamp: u32 = 0
+    /// Optional marker ID (0 = unlinked).
+    pub marker_id: u16 = 0
+    pub text: str = ""
+}
+
+/// AIFF metadata text chunks (`NAME`, `AUTH`, `(c) `, `ANNO`, `COMT`).
+@derive(Eq, Show)
+pub struct TextChunks {
+    pub name: Option<str> = .None
+    pub author: Option<str> = .None
+    pub copyright: Option<str> = .None
+    pub annotations: Vec<str> = []
+    pub comments: Vec<Comment> = []
+}
+
+pub fn TextChunks.new() -> TextChunks {
+    TextChunks {}
+}
+
+pub fn TextChunks.is_empty(a: TextChunks) -> bool {
+    a.name.is_none()
+        && a.author.is_none()
+        && a.copyright.is_none()
+        && a.annotations.is_empty()
+        && a.comments.is_empty()
+}
+
+pub fn TextChunks.len(a: TextChunks) -> u64 {
+    let n: u64 = 0
+    if a.name.is_some() { n += 1 }
+    if a.author.is_some() { n += 1 }
+    if a.copyright.is_some() { n += 1 }
+    n + a.annotations.len() + a.comments.len()
+}
+
+/// Convert TextChunks into a generic Tag.
+pub fn TextChunks.to_tag(a: TextChunks) -> audio_metadata.Tag {
+    let tag = audio_metadata.Tag.new(.AiffText)
+    if a.name is .Some(v) {
+        tag.push_text(.TrackTitle, v)
+    }
+    if a.author is .Some(v) {
+        tag.push_text(.TrackArtist, v)
+    }
+    if a.copyright is .Some(v) {
+        tag.push_text(.CopyrightMessage, v)
+    }
+    for i in 0..a.annotations.len() {
+        tag.push_text(.Comment, a.annotations[i])
+    }
+    for i in 0..a.comments.len() {
+        tag.push_text(.Comment, a.comments[i].text)
+    }
+    tag
+}
+
+/// AIFF / AIFC file audio properties.
+@derive(Copy, Eq, Show)
+pub struct Properties {
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub sample_rate: u32 = 0
+    pub sample_size: u16 = 0
+    pub channels: u16 = 0
+}
+
+pub fn Properties.to_file_properties(p: Properties) -> audio_metadata.FileProperties {
+    let bd = if p.sample_size > 255 { 255 } else { p.sample_size.to_u8() }
+    let ch = if p.channels > 255 { 255 } else { p.channels.to_u8() }
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: .Some(bd),
+        channels: .Some(ch),
+        channel_mask: .None
+    }
+}
+
+/// A parsed AIFF / AIFC file.
+@derive(Eq, Show)
+pub struct File {
+    pub properties: Properties = Properties {}
+    pub text_chunks_tag: Option<TextChunks> = .None
+    pub id3v2_tag: Option<audio_metadata.id3v2.Tag> = .None
+}
+
+pub fn File.to_tagged_file(f: File) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.id3v2_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    if f.text_chunks_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Aiff, f.properties.to_file_properties(), move tags)
+}
+
+/// Read an AIFF / AIFC file from raw bytes.
+pub fn read(data: [u8], options: audio_metadata.ParseOptions) -> File fails { audio_metadata.Error } {
+    if data.len() < 12 {
+        fail audio_metadata.Error.unknown_format()
+    }
+    if !std.bytes.eq(data[0..4], b"FORM") {
+        fail audio_metadata.Error.unknown_format()
+    }
+    let is_aiff = std.bytes.eq(data[8..12], b"AIFF")
+    let is_aifc = std.bytes.eq(data[8..12], b"AIFC")
+    if !is_aiff && !is_aifc {
+        fail audio_metadata.Error.unknown_format()
+    }
+
+    let comm_start: u64 = 0
+    let comm_len: u64 = 0
+    let has_comm = false
+    let stream_len: u32 = 0
+
+    let text_chunks = TextChunks.new()
+    let id3v2_tag: Option<audio_metadata.id3v2.Tag> = .None
+
+    let pos: u64 = 12
+    while pos + 8 <= data.len() {
+        let fourcc = data[pos..pos + 4]
+        let chunk_size = std.bytes.load_u32_be(data, pos + 4).to_u64()
+        let content_start = pos + 8
+        let rem = data.len() - content_start
+        let avail = if chunk_size <= rem { chunk_size } else { rem }
+        let next_pos = content_start + avail
+        if chunk_size % 2 == 1 && next_pos < data.len() {
+            next_pos += 1
+        }
+
+        if (std.bytes.eq(fourcc, b"ID3 ") || std.bytes.eq(fourcc, b"id3 ")) && options.read_tags {
+            if chunk_size > rem {
+                fail audio_metadata.Error.size_mismatch()
+            }
+            let chunk_slice = data[content_start..content_start + chunk_size]
+            let ic = audio_metadata.internal.Cursor.new(chunk_slice)
+            let hdr = audio_metadata.id3v2.parse_header(mut ic, chunk_slice)?
+            let parsed = audio_metadata.id3v2.parse(mut ic, chunk_slice, hdr, options)?
+            if id3v2_tag is .Some(_) {
+                let .Some(existing) = std.mem.take(mut id3v2_tag) else { pos = next_pos; continue }
+                existing.append_frames(move parsed)
+                id3v2_tag = .Some(existing)
+            } else {
+                id3v2_tag = .Some(parsed)
+            }
+        } else if std.bytes.eq(fourcc, b"COMM") && options.read_properties && !has_comm {
+            if avail < 18 {
+                fail audio_metadata.Error.file_decoding(.Aiff, "File has an invalid \"COMM\" chunk size (< 18)")
+            }
+            comm_start = content_start
+            comm_len = avail
+            has_comm = true
+        } else if std.bytes.eq(fourcc, b"SSND") && options.read_properties {
+            stream_len = avail.to_u32()
+        } else if std.bytes.eq(fourcc, b"ANNO") && options.read_tags {
+            audio_metadata.internal.check_alloc(avail, options.max_allocation_size)?
+            text_chunks.annotations.push(decode_aiff_text(data[content_start..content_start + avail]))
+        } else if std.bytes.eq(fourcc, b"NAME") && text_chunks.name.is_none() && options.read_tags {
+            audio_metadata.internal.check_alloc(avail, options.max_allocation_size)?
+            text_chunks.name = .Some(decode_aiff_text(data[content_start..content_start + avail]))
+        } else if std.bytes.eq(fourcc, b"AUTH") && text_chunks.author.is_none() && options.read_tags {
+            audio_metadata.internal.check_alloc(avail, options.max_allocation_size)?
+            text_chunks.author = .Some(decode_aiff_text(data[content_start..content_start + avail]))
+        } else if std.bytes.eq(fourcc, b"(c) ") && text_chunks.copyright.is_none() && options.read_tags {
+            audio_metadata.internal.check_alloc(avail, options.max_allocation_size)?
+            text_chunks.copyright = .Some(decode_aiff_text(data[content_start..content_start + avail]))
+        } else if std.bytes.eq(fourcc, b"COMT") && text_chunks.comments.is_empty() && options.read_tags {
+            if avail >= 2 {
+                let cc = audio_metadata.internal.Cursor.at(data, content_start)
+                let comt_end = content_start + avail
+                let num_comments = cc.read_u16_be(data)?
+                for _ in 0..num_comments.to_u64() {
+                    if comt_end - cc.pos < 8 {
+                        break
+                    }
+                    let ts = cc.read_u32_be(data)?
+                    let marker_id = cc.read_u16_be(data)?
+                    let text_len = cc.read_u16_be(data)?.to_u64()
+                    if text_len > comt_end - cc.pos {
+                        break
+                    }
+                    audio_metadata.internal.check_alloc(text_len, options.max_allocation_size)?
+                    let txt = decode_aiff_text(cc.read_slice(data, text_len)?)
+                    if text_len % 2 == 1 && cc.pos < comt_end {
+                        cc.pos += 1
+                    }
+                    text_chunks.comments.push(Comment { timestamp: ts, marker_id, text: txt })
+                }
+            }
+        }
+
+        pos = next_pos
+    }
+
+    let properties = if options.read_properties {
+        if !has_comm {
+            fail audio_metadata.Error.file_decoding(.Aiff, "File does not contain a \"COMM\" chunk")
+        }
+        if stream_len == 0 {
+            fail audio_metadata.Error.file_decoding(.Aiff, "File does not contain a \"SSND\" chunk")
+        }
+        parse_aiff_properties(data[comm_start..comm_start + comm_len], stream_len, data.len())?
+    } else {
+        Properties {}
+    }
+
+    let tc_opt: Option<TextChunks> = if text_chunks.is_empty() { .None } else { .Some(text_chunks) }
+    File { properties, text_chunks_tag: tc_opt, id3v2_tag }
+}
+
+priv fn decode_aiff_text(slice: [u8]) -> str {
+    let trimmed = audio_metadata.internal.trim_end_null_bytes(slice)
+    match try std.bytes.to_str(trimmed) {
+        .Ok(s) => s
+        .Err(_) => audio_metadata.internal.latin1_decode(trimmed)
+    }
+}
+
+priv fn parse_aiff_properties(
+    comm: [u8],
+    stream_len: u32,
+    file_length: u64
+) -> Properties fails { audio_metadata.Error } {
+    if comm.len() < 18 {
+        fail audio_metadata.Error.file_decoding(.Aiff, "Invalid COMM chunk")
+    }
+    let channels = std.bytes.load_u16_be(comm, 0)
+    if channels == 0 {
+        fail audio_metadata.Error.file_decoding(.Aiff, "File contains 0 channels")
+    }
+    let sample_frames = std.bytes.load_u32_be(comm, 2)
+    let sample_size = std.bytes.load_u16_be(comm, 6)
+    let .Some(sr_f64) = audio_metadata.internal.f80_be_to_positive_f64(comm[8..18]) else {
+        fail audio_metadata.Error.file_decoding(.Aiff, "Invalid sample rate")
+    }
+    if sr_f64 > 4294967295.0 {
+        fail audio_metadata.Error.file_decoding(.Aiff, "Sample rate out of range")
+    }
+    let sample_rate = (sr_f64 + 0.5).to_u32()
+
+    let duration = std.time.Duration { ns: 0 }
+    let overall_bitrate: u32 = 0
+    let audio_bitrate: u32 = 0
+
+    if sample_rate > 0 && sample_frames > 0 {
+        let length_ms = (sample_frames.to_f64() * 1000.0) / sample_rate.to_f64()
+        duration = audio_metadata.internal.duration_from_millis_clamped(length_ms.to_u64())
+        if length_ms > 0.0 {
+            overall_bitrate = (file_length.to_f64() * 8.0 / length_ms + 0.5).to_u32()
+            audio_bitrate = (stream_len.to_f64() * 8.0 / length_ms + 0.5).to_u32()
+        }
+    }
+
+    Properties {
+        duration,
+        overall_bitrate,
+        audio_bitrate,
+        sample_rate,
+        sample_size,
+        channels
+    }
+}

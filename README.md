@@ -1,157 +1,109 @@
 # MiniMoon Media Server
 
-The LAN media server behind the MiniMoon and Matinee apps. It shares folders of music and
-video with devices on the same network over the MiniMoon Media Protocol (MMP) v1, specified in
+The LAN media server behind the MiniMoon and Matinee apps, written in **Blood** (`blood 0.0.22`).
+It shares folders of music, video, and photos with devices on the same network over the MiniMoon
+Media Protocol (MMP) v1, specified in
 [docs/minimoon-media-protocol-v1.md](docs/minimoon-media-protocol-v1.md).
 
 - **One index, one request.** Clients download the whole index of every shared folder, with a
   weak ETag and `304 Not Modified`, and keep a local copy.
-- **Facts, not interpretation.** Tags are read with a copy of the apps' own tag reader, and
-  video stream facts (codecs, HDR, Dolby Vision, tracks) with a native Rust reader.
-- **Read-only.** Nothing is ever written into the shared folders.
+- **Facts, not interpretation.** Audio tags are read with
+  [`blood-audio-metadata`](https://github.com/milesegan/blood-audio-metadata), video container
+  metadata (codecs, HDR, Dolby Vision, tracks, cover art) with
+  [`remux.blood`](https://github.com/8bury/remux.blood), and Bonjour `_mmserver._tcp.local.`
+  advertising with [`mdns-sd`](https://github.com/milesegan/mdns-sd).
+- **Read-only.** Nothing is ever written into the shared folders, and symbolic links are never
+  followed.
 - **No accounts.** Open to the local network by default, with an optional six-digit pairing
-  code for new devices.
+  code for new devices and HMAC-SHA256 signed media URLs.
+- **Native desktop UI.** Built directly in Blood using `pkg/ui`, `pkg/ui/app`, and
+  `pkg/ui/desktop` — no Electron, WebView, or Node toolchain required.
 
-This replaces the Sync server's protocol (`/files`, `/file-by-path` on port 41324), which is
-gone. The apps handle the move to MMP.
+## Workspace layout
+
+- `core/` (`minimoon` library) — MMP v1 HTTP/1.1 server, streaming range & SSE support, SQLite
+  index (`bsqlite`), audio & video readers, artwork resizing (`image`), Bonjour (`mdns_sd`),
+  FSEvents & DiskArbitration platform shim (`core/c/platform.c`), and idle-sleep assertions.
+- `cli/` (`minimoon.cli`) — Terminal server binary with animated progress bar, ETA, pairing
+  code output, and Ctrl-C shutdown.
+- `app/` (`minimoon.app`) — Native desktop UI application running the server in-process.
+- `vendor/audio_metadata/` — Vendored copy of `milesegan/blood-audio-metadata` with its package
+  name normalized from `audio-metadata` to `audio_metadata` for Blood's package naming rules.
 
 ## CLI
 
-```sh
-cargo install minimoon-media-server
-minimoon-media-server ~/Music ~/Movies
-```
-
-From a source checkout:
+Run directly from the workspace:
 
 ```sh
-cargo run --release -- ~/Music ~/Movies
+blood run minimoon.cli.main -- ~/Music ~/Movies
 ```
 
-Folders given on the command line are added to the saved shared folders, so later runs need no
-arguments. The server publishes everything under its shared folders. It prints a
-summary that marks any shared folder it isn't serving yet: a folder is shared only once its first
-index is complete. In a terminal, a progress bar shows indexing and background metadata updates.
-The server then prints a line when a folder becomes shared or goes offline, a line once the first
-scan has indexed everything, and a pairing code whenever a device asks to pair.
+Or build a standalone native binary:
+
+```sh
+blood build minimoon.cli.main -o build/minimoon-media-server
+./build/minimoon-media-server ~/Music ~/Movies
+```
 
 Options:
 
-- `--data-dir <dir>`: where the settings, index and art cache live. The default is
-  `com.plastaq.sync-server/media-server` in the platform's app-data folder (on macOS,
-  `~/Library/Application Support`).
-- `--port <port>`: the port to listen on, 41325 by default.
-- `--bind <address>`: the address to listen on; every IPv4 interface by default.
-- `--name <name>`: the display name devices see (saved). The host name by default.
-- `--pairing` / `--open`: require a pairing code for new devices, or let any device on the
-  network connect (saved).
-- `--no-bonjour`: don't advertise `_mmserver._tcp` over Bonjour.
-- `--reindex`: re-read every file's metadata in the background.
-- `-v`, `--verbose`: log requests and scans.
-
-Anything in a shared folder the server can't read is treated as not there, and the server
-prints which paths failed. Symbolic links are never followed, wherever they point: to share a
-drive or another folder, add it as a shared folder of its own.
+- `--data-dir <dir>`: where `settings.json`, `index.sqlite`, and `art-cache/` live (defaults to
+  `~/Library/Application Support/com.plastaq.sync-server/media-server` on macOS).
+- `--port <port>`: TCP port to listen on (default `41325`).
+- `--bind <address>`: IPv4 address to bind (default `0.0.0.0`, all IPv4 interfaces).
+- `--name <name>`: display name shown to devices (saved).
+- `--pairing` / `--open`: require a 6-digit pairing code for new devices, or allow open LAN
+  access (saved).
+- `--no-bonjour`: disable `_mmserver._tcp` Bonjour advertising.
+- `--reindex`: re-read metadata for every indexed file.
+- `-v`, `--verbose`: verbose output.
 
 ## Desktop app
 
-Download the installer for your platform from [GitHub Releases](https://github.com/milesegan/minimoon-media-server/releases):
-
-- **macOS:** Open the DMG and drag **MiniMoon Media Server** to Applications (supports both Apple silicon and Intel Macs).
-- **Windows:** Run `MiniMoon-Media-Server-setup.exe` (64-bit).
-
-The desktop app checks GitHub Releases for updates at launch. You can also check manually from **Help → Check for Updates…** on macOS or **Check for updates** in the footer on Windows. The app asks before downloading and restarting the server. If you have v1.0.0 on macOS, install a newer release from the DMG.
-
-`gui/` is a small Tauri app that runs the server in-process and controls it: pause and resume,
-shared folders (add, rename, remove, rescan, open in the file manager), reindexing, the display name, open or pairing
-access, keep-awake, pairing codes as they arrive, and paired devices with revocation.
-
-It follows the layout of Tauri's `create-tauri-app` React + TypeScript template: the frontend is
-a Vite project in `gui/` (`index.html`, `src/`), and the Rust side is in `gui/src-tauri/`. Building
-it needs Node and [pnpm](https://pnpm.io):
+Run directly from the workspace:
 
 ```sh
-cd gui
-pnpm install
-pnpm tauri dev
+blood run minimoon.app.main
 ```
 
-`pnpm tauri dev` starts Vite and the app together and reloads the window as the frontend changes.
-To pass options to the app, put them after two `--`: `pnpm tauri dev -- -- --data-dir <dir>`. It
-accepts `--data-dir <dir>` and `--port <port>` like the CLI, and uses the same data directory by
-default, so don't run both at once. `pnpm tauri build` makes an app bundle.
+Or build a standalone native binary:
 
-In `gui/src/`, `store.ts` is a single [zustand](https://zustand.docs.pmnd.rs) store with
-everything the components share: the server's status (polled once a second), the commands in
-flight, the toast and the pairing requests on screen. `backend/` has the typed Tauri commands and
-the shapes of what they return, `components/` the React components by area of the window, and
-`styles/` the CSS. `pnpm lint`, `pnpm format` and `pnpm build` (which typechecks) check the
-frontend; `pnpm install` also sets up a pre-commit hook that runs ESLint and Prettier on staged
-files.
+```sh
+blood build minimoon.app.main -o build/minimoon-media-server-app
+./build/minimoon-media-server-app
+```
 
-`pnpm test` runs the frontend's tests with [Vitest](https://vitest.dev): the helpers and the store
-directly, and the components rendered into jsdom against a fake backend made with Tauri's
-`mockIPC` (`src/test/`). The types in `src/backend/bindings/` are generated by
-[ts-rs](https://github.com/Aleph-Alpha/ts-rs) from the Rust structs the commands return, which
-live in their own small crate, `gui/types/`: after changing them, run `cargo test` and commit what
-it writes. CI runs all of this, and fails if the committed bindings are out of date.
+It accepts `--data-dir <dir>` and `--port <port>` and shares the same data directory as the CLI
+by default, so don't run both against the same data directory simultaneously.
 
-The Tauri crate is a workspace member but not a default member, so `cargo build` and `cargo test`
-at the root don't build it (on Linux it needs the WebKitGTK development packages). They do build
-`gui/types/`, which needs nothing more than serde.
+## Testing and verification
+
+```sh
+blood check
+blood test
+blood lint
+```
+
+- `core/core_tests.blood` and `core/integration_tests.blood` test all core modules plus live
+  end-to-end HTTP/1.1 servers (index, gzip, 304, byte ranges, `If-Range`, JPEG artwork resize,
+  pairing, HMAC signed URLs, and device revocation).
+- `cli/cli_tests.blood` tests CLI option parsing, table & count formatting, progress bar/ETA
+  rendering, and folder status monitoring.
+- `app/app_tests.blood` tests UI formatting, folder status summarization, pairing/toast state
+  transitions, and headless UI scene rendering (`ui.FakeShell` + `ui.OutlineText`).
 
 ## HTTP API
 
-All routes are under `/v1`; see the spec for the full contract.
+All routes live under `/v1`; see [docs/minimoon-media-protocol-v1.md](docs/minimoon-media-protocol-v1.md)
+for the full specification.
 
-| Route | |
+| Route | Purpose |
 |---|---|
-| `GET /v1/server` | Server id, name, auth mode, protocol version and features, shared folders, and the index's current ETags |
-| `GET /v1/index[?view=files]` | The full index of every shared folder, or its file list |
-| `GET /v1/items/{id}/content` | File bytes, with ranges, `If-Range` and `If-None-Match` |
-| `GET /v1/items/{id}/art[?maxSize=N]` | The first embedded picture, optionally resized to JPEG |
-| `GET /v1/items/{id}/lyrics` | Embedded lyrics as plain text |
-| `GET /v1/events` | Server-Sent Events: `index-changed`, `folder-availability`, `shared-folders-changed` |
-| `POST /v1/pair`, `POST /v1/pair/{id}/confirm` | Pairing (when pairing is on) |
-| `GET /v1/items/{id}/content-url`, `GET /v1/c/{id}?…` | Signed media URLs for players that can't send headers |
-
-## How it works
-
-- **Settings** (`settings.json`): the server id, shared folders with their UUIDs, display names
-  and volume mount points, bumped `rev` values, the last FSEvents event id, and pairing state.
-  None of it can be rebuilt from the disks, so the file is never replaced silently.
-- **Index** (`index.sqlite`): each shared folder's last published snapshot, with every file's
-  metadata, reader version and read status. Deleting it loses nothing that the next scan
-  doesn't read again; ids and `rev` values come back unchanged.
-- **Scanning:** a full scan at startup and every 30 minutes, and a debounced rescan after file
-  events. Before and after each walk the folder's volume is checked, so an unplugged drive
-  never looks like deleted files. Anything a walk can't read is treated as not there, and a
-  completed scan is published in one step, once the metadata of every new or changed file
-  has been read.
-- **`rev`:** a file written in place with its size and mtime unchanged (some taggers put the
-  old mtime back) gets a new `rev` when the watcher reported the write and the file's ctime
-  moved. On macOS the server runs its own FSEvents stream and resumes from the stored event id,
-  so writes made while it was stopped are replayed. On Linux and Windows it uses the `notify`
-  crate.
-- **Metadata:** audio through `src/reader/audio.rs`, a read-only copy of the apps'
-  `minimoon_tags` reading code over `lofty`; video through `src/reader/video/`, built on
-  `matroska-demuxer`, `mp4-atom`, `scuffle-h265`, `h264-reader` and `scuffle-av1`. Reads run on
-  worker threads with a time limit. Temporary failures are retried with backoff, and files read
-  by an older reader version are re-read in the background.
-- **Sleep:** while content is streaming, and for ten minutes after, the server holds an
-  idle-sleep assertion on macOS and Windows.
-
-## Library use
-
-The desktop app embeds the server through `MediaServer`:
-
-```rust
-use minimoon_media_server::{LibraryOptions, MediaServer, ServerOptions};
-
-let server = MediaServer::start(ServerOptions::new(LibraryOptions::new(data_dir))).await?;
-let folder = server.library().add_shared_folder(path, None)?;
-```
-
-`Library` covers shared folders (add, rename, remove),
-"Reindex everything" and per-folder status with error counts. `MediaServer` adds pausing,
-pairing mode, paired devices and revocation, the display name and "Keep this computer awake".
+| `GET /v1/server` | Server id, name, auth mode, protocol version/features, shared folders, and current index ETags |
+| `GET /v1/index[?view=files]` | Full metadata index or lightweight file list (with weak ETag and gzip) |
+| `GET /v1/items/{id}/content` | Streaming file bytes with HTTP Range, `If-Range`, `If-None-Match`, and mid-transfer verification |
+| `GET /v1/items/{id}/art[?maxSize=N]` | Embedded artwork or image item, optionally resized to JPEG and cached |
+| `GET /v1/items/{id}/lyrics` | Embedded lyrics as `text/plain` |
+| `GET /v1/events` | Server-Sent Events (`index-changed`, `folder-availability`, `shared-folders-changed`) |
+| `POST /v1/pair`, `POST /v1/pair/{id}/confirm` | 6-digit pairing challenge & Bearer token issuance |
+| `GET /v1/items/{id}/content-url`, `GET /v1/c/{id}?…` | HMAC-SHA256 signed content URLs |

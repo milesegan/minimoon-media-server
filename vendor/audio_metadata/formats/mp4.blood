@@ -1,0 +1,615 @@
+namespace audio_metadata.mp4
+
+/// MP4 audio codec.
+@derive(Copy, Eq, Hash, Show)
+pub enum Codec {
+    Unknown
+    Aac
+    Alac
+    Flac
+    Mp3
+}
+
+/// MP4 file audio properties.
+@derive(Copy, Eq, Show)
+pub struct Properties {
+    pub codec: Codec = .Unknown
+    pub extended_audio_object_type: Option<audio_metadata.aac.AudioObjectType> = .None
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub sample_rate: u32 = 0
+    pub bit_depth: Option<u8> = .None
+    pub channels: u8 = 0
+    pub drm_protected: bool = false
+}
+
+pub fn Properties.to_file_properties(p: Properties) -> audio_metadata.FileProperties {
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: p.bit_depth,
+        channels: .Some(p.channels),
+        channel_mask: .None
+    }
+}
+
+/// A parsed MP4 / M4A file.
+@derive(Eq, Show)
+pub struct File {
+    pub ftyp: str = ""
+    pub ilst_tag: Option<Ilst> = .None
+    pub properties: Properties = Properties {}
+}
+
+pub fn File.to_tagged_file(f: File) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.ilst_tag is .Some(ilst) {
+        tags.push(ilst.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Mp4, f.properties.to_file_properties(), move tags)
+}
+
+/// Read an MP4 / M4A file from raw bytes.
+pub fn read(data: [u8], options: audio_metadata.ParseOptions) -> File fails { audio_metadata.Error } {
+    let parse_mode = options.parsing_mode
+    let c = audio_metadata.internal.Cursor.new(data)
+
+    // Verify first atom is `ftyp`
+    let first_opt = read_atom_info(mut c, data, data.len(), parse_mode)?
+    let .Some(ftyp_atom) = first_opt else {
+        fail audio_metadata.Error.file_decoding(.Mp4, "File does not start with an ftyp atom")
+    }
+    let is_ftyp = match ftyp_atom.ident {
+        .Fourcc { bytes } => std.bytes.eq(bytes, b"ftyp")
+        _ => false
+    }
+    if !is_ftyp {
+        fail audio_metadata.Error.file_decoding(.Mp4, "File does not start with an ftyp atom")
+    }
+    let ftyp_brand = if ftyp_atom.end() - c.pos >= 4 {
+        let brand_slice = c.read_slice(data, 4)?
+        std.text.from_utf8_lossy(brand_slice)
+    } else {
+        ""
+    }
+    c.pos = ftyp_atom.end()
+
+    // Scan top-level atoms for `moov` and `mdat`
+    let moov_opt: Option<AtomInfo> = .None
+    let mdat_len: Option<u64> = .None
+
+    while c.pos < data.len() {
+        let atom_opt = read_atom_info(mut c, data, data.len(), parse_mode)?
+        let .Some(atom) = atom_opt else {
+            break
+        }
+        let atom_end = atom.end()
+        if atom.ident is .Fourcc { bytes } {
+            if std.bytes.eq(bytes, b"moov") && moov_opt.is_none() {
+                moov_opt = .Some(atom)
+            } else if std.bytes.eq(bytes, b"mdat") && mdat_len.is_none() {
+                let payload_len = atom.len - atom.header_size()
+                if payload_len > 0 {
+                    mdat_len = .Some(payload_len)
+                }
+            }
+        }
+        c.pos = atom_end
+    }
+
+    let .Some(moov) = moov_opt else {
+        fail audio_metadata.Error.file_decoding(.Mp4, "No \"moov\" atom found")
+    }
+
+    // Parse children of `moov`: `trak` (for properties) and `udta` (for `ilst` tags)
+    let moov_start = moov.start + moov.header_size()
+    let moov_end = moov.end()
+    let mc = audio_metadata.internal.Cursor.at(data, moov_start)
+
+    let mdia_list: Vec<AtomInfo> = []
+    let ilst_tag: Option<Ilst> = .None
+
+    while mc.pos < moov_end {
+        let child_opt = read_atom_info(mut mc, data, moov_end, parse_mode)?
+        let .Some(child) = child_opt else {
+            break
+        }
+        let child_end = child.end()
+        let child_payload = child.start + child.header_size()
+        if child.ident is .Fourcc { bytes } {
+            if std.bytes.eq(bytes, b"trak") && options.read_properties {
+                if find_child_fourcc(data, child_payload, child_end, b"mdia", parse_mode)? is .Some(mdia) {
+                    mdia_list.push(move mdia)
+                }
+            } else if std.bytes.eq(bytes, b"udta") && options.read_tags {
+                if parse_ilst_from_udta(data, child_payload, child_end, options)? is .Some(parsed) {
+                    if ilst_tag is .Some(existing) {
+                        let merged = existing.clone()
+                        for i in 0..parsed.atoms.len() {
+                            merged.atoms.push(parsed.atoms[i].clone())
+                        }
+                        ilst_tag = .Some(merged)
+                    } else {
+                        ilst_tag = .Some(parsed)
+                    }
+                }
+            }
+        }
+        mc.pos = child_end
+    }
+
+    let properties = if options.read_properties {
+        read_mp4_properties(data, mdia_list.view_of(), mdat_len, data.len(), parse_mode)?
+    } else {
+        Properties {}
+    }
+
+    File { ftyp: ftyp_brand, ilst_tag, properties }
+}
+
+priv fn find_child_fourcc(
+    data: [u8],
+    start: u64,
+    end: u64,
+    target: [u8; 4],
+    parse_mode: audio_metadata.ParsingMode
+) -> Option<AtomInfo> fails { audio_metadata.Error } {
+    let c = audio_metadata.internal.Cursor.at(data, start)
+    while c.pos < end {
+        let opt = read_atom_info(mut c, data, end, parse_mode)?
+        let .Some(atom) = opt else {
+            return .None
+        }
+        if atom.ident is .Fourcc { bytes } && std.bytes.eq(bytes, target) {
+            return .Some(atom)
+        }
+        c.pos = atom.end()
+    }
+    .None
+}
+
+priv fn parse_ilst_from_udta(
+    data: [u8],
+    start: u64,
+    end: u64,
+    options: audio_metadata.ParseOptions
+) -> Option<Ilst> fails { audio_metadata.Error } {
+    let .Some(meta) = find_child_fourcc(data, start, end, b"meta", options.parsing_mode)? else {
+        return .None
+    }
+    let meta_payload = meta.start + meta.header_size()
+    let meta_end = meta.end()
+    if meta_payload + 4 > meta_end {
+        return .None
+    }
+    // Check whether `meta` is a FullBox (4-byte version/flags = 0x00000000) or non-full QuickTime box
+    let is_full = data[meta_payload] == 0
+        && data[meta_payload + 1] == 0
+        && data[meta_payload + 2] == 0
+        && data[meta_payload + 3] == 0
+    let search_start = if is_full { meta_payload + 4 } else { meta_payload }
+    let .Some(ilst_atom) = find_child_fourcc(data, search_start, meta_end, b"ilst", options.parsing_mode)? else {
+        return .None
+    }
+    let ilst_start = ilst_atom.start + ilst_atom.header_size()
+    let ilst_end = ilst_atom.end()
+    .Some(parse_ilst(data, ilst_start, ilst_end, options)?)
+}
+
+priv fn read_mp4_properties(
+    data: [u8],
+    mdias: [AtomInfo],
+    mdat_len_opt: Option<u64>,
+    file_length: u64,
+    parse_mode: audio_metadata.ParsingMode
+) -> Properties fails { audio_metadata.Error } {
+    // Find first audio track (`hdlr` with handler_type == "soun")
+    let mdhd_opt: Option<AtomInfo> = .None
+    let minf_opt: Option<AtomInfo> = .None
+    let found_audio = false
+
+    for i in 0..mdias.len() {
+        if found_audio {
+            break
+        }
+        mdhd_opt = .None
+        minf_opt = .None
+        let mdia = mdias[i]
+        let c = audio_metadata.internal.Cursor.at(data, mdia.start + mdia.header_size())
+        let mdia_end = mdia.end()
+        while c.pos < mdia_end {
+            let opt = read_atom_info(mut c, data, mdia_end, parse_mode)?
+            let .Some(atom) = opt else {
+                break
+            }
+            let a_end = atom.end()
+            let a_pay = atom.start + atom.header_size()
+            if atom.ident is .Fourcc { bytes } {
+                if std.bytes.eq(bytes, b"mdhd") {
+                    mdhd_opt = .Some(atom)
+                } else if std.bytes.eq(bytes, b"hdlr") {
+                    if a_end - a_pay >= 12 && std.bytes.eq(data[a_pay + 8..a_pay + 12], b"soun") {
+                        found_audio = true
+                    }
+                } else if std.bytes.eq(bytes, b"minf") {
+                    minf_opt = .Some(atom)
+                }
+            }
+            c.pos = a_end
+        }
+    }
+
+    if !found_audio {
+        fail audio_metadata.Error.file_decoding(.Mp4, "File contains no audio tracks")
+    }
+    let .Some(mdhd) = mdhd_opt else {
+        fail audio_metadata.Error.bad_atom("Expected atom \"trak.mdia.mdhd\"")
+    }
+
+    // Parse mdhd (timescale and duration), bounded to the mdhd atom slice
+    let mdhd_slice = data[mdhd.start + mdhd.header_size()..mdhd.end()]
+    let mc = audio_metadata.internal.Cursor.new(mdhd_slice)
+    let mdhd_ver = mc.read_u8(mdhd_slice)?
+    mc.skip(3)?
+    let timescale: u32 = 0
+    let mdhd_duration: u64 = 0
+    if mdhd_ver == 1 {
+        mc.skip(16)?
+        timescale = mc.read_u32_be(mdhd_slice)?
+        mdhd_duration = mc.read_u64_be(mdhd_slice)?
+    } else {
+        mc.skip(8)?
+        timescale = mc.read_u32_be(mdhd_slice)?
+        mdhd_duration = mc.read_u32_be(mdhd_slice)?.to_u64()
+    }
+
+    let props = Properties {}
+    let duration_ms: u64 = 0
+    let ts_u64 = timescale.to_u64()
+    if ts_u64 > 0 {
+        duration_ms = audio_metadata.internal.mul_div_round_u64(mdhd_duration, 1000, ts_u64)
+        props.duration = audio_metadata.internal.duration_from_millis_clamped(duration_ms)
+    }
+
+    let .Some(minf) = minf_opt else {
+        return props
+    }
+    let minf_pay = minf.start + minf.header_size()
+    let .Some(stbl) = find_child_fourcc(data, minf_pay, minf.end(), b"stbl", parse_mode)? else {
+        return props
+    }
+
+    let stbl_pay = stbl.start + stbl.header_size()
+    let stsd_opt = find_child_fourcc(data, stbl_pay, stbl.end(), b"stsd", parse_mode)?
+    let stts_opt = find_child_fourcc(data, stbl_pay, stbl.end(), b"stts", parse_mode)?
+
+    let stts_specifies_duration = false
+    if stts_opt is .Some(stts) {
+        let tc = audio_metadata.internal.Cursor.at(data, stts.start + stts.header_size())
+        if stts.end() - tc.pos >= 8 {
+            tc.skip(4)?
+            let entry_count = tc.read_u32_be(data)?
+            if entry_count == 1 && stts.end() - tc.pos >= 8 {
+                let _sc = tc.read_u32_be(data)?
+                let sd = tc.read_u32_be(data)?
+                stts_specifies_duration = sd != 1
+            } else if entry_count > 1 {
+                stts_specifies_duration = true
+            }
+        }
+    }
+
+    if stsd_opt is .Some(stsd) {
+        read_stsd(data, stsd.start + stsd.header_size(), stsd.end(), mut props, parse_mode)?
+    }
+
+    if std.NonZeroU64.check(mdhd_duration) is .Some(nz_dur) {
+        let .Some(mdat_len) = mdat_len_opt else {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.file_decoding(.Mp4, "Failed to find \"mdat\" atom")
+            }
+            return props
+        }
+        if stts_specifies_duration && timescale > 0 {
+            let mdat_bits = if mdat_len <= std.u64.MAX / 8 { mdat_len * 8 } else { std.u64.MAX }
+            let bps = audio_metadata.internal.mul_div_u64(mdat_bits, timescale.to_u64(), nz_dur)
+            props.audio_bitrate = audio_metadata.internal.clamp_u64_to_u32(bps / 1000)
+        }
+        if std.NonZeroU64.check(duration_ms) is .Some(nz_ms) {
+            props.overall_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(file_length, 8, nz_ms))
+            if props.audio_bitrate == 0 {
+                props.audio_bitrate = audio_metadata.internal.clamp_u64_to_u32(audio_metadata.internal.mul_div_u64(mdat_len, 8, nz_ms))
+            }
+        }
+    }
+
+    props
+}
+
+priv fn read_stsd(
+    data: [u8],
+    start: u64,
+    end: u64,
+    mut props: Properties,
+    parse_mode: audio_metadata.ParsingMode
+) fails { audio_metadata.Error } {
+    let c = audio_metadata.internal.Cursor.at(data, start)
+    if end - c.pos < 8 {
+        return
+    }
+    c.skip(4)?
+    let num_entries = c.read_u32_be(data)?
+    for _ in 0..num_entries.to_u64() {
+        let opt = read_atom_info(mut c, data, end, parse_mode)?
+        let .Some(atom) = opt else {
+            break
+        }
+        let a_end = atom.end()
+        let a_pay = atom.start + atom.header_size()
+        if atom.ident is .Fourcc { bytes } {
+            if std.bytes.eq(bytes, b"mp4a") {
+                parse_mp4a_entry(data, a_pay, a_end, mut props, parse_mode)?
+                break
+            } else if std.bytes.eq(bytes, b"alac") {
+                parse_alac_entry(data, a_pay, a_end, mut props, parse_mode)?
+                break
+            } else if std.bytes.eq(bytes, b"fLaC") {
+                parse_flac_entry(data, a_pay, a_end, mut props, parse_mode)?
+                break
+            } else if std.bytes.eq(bytes, b"drms") {
+                props.drm_protected = true
+            }
+        }
+        c.pos = a_end
+    }
+}
+
+priv fn read_esds_descriptor_tag(mut c: audio_metadata.internal.Cursor, data: [u8], end: u64) -> Option<u8> {
+    if c.pos >= end {
+        return .None
+    }
+    let tag = data[c.pos]
+    c.pos += 1
+    for _ in 0..4 {
+        if c.pos >= end {
+            return .None
+        }
+        let b = data[c.pos]
+        c.pos += 1
+        if (b & 0x80) == 0 {
+            break
+        }
+    }
+    .Some(tag)
+}
+
+priv fn sound_sample_entry_header_len(data: [u8], start: u64, end: u64) -> Option<u64> {
+    if end - start < 28 {
+        return .None
+    }
+    let version = std.bytes.load_u16_be(data, start + 8)
+    let hdr_len: u64 = match version {
+        1 => 44
+        2 => 64
+        _ => 28
+    }
+    if end - start < hdr_len {
+        return .None
+    }
+    .Some(hdr_len)
+}
+
+priv fn parse_mp4a_entry(
+    data: [u8],
+    start: u64,
+    end: u64,
+    mut props: Properties,
+    parse_mode: audio_metadata.ParsingMode
+) fails { audio_metadata.Error } {
+    props.codec = .Aac
+    let .Some(hdr_len) = sound_sample_entry_header_len(data, start, end) else {
+        return
+    }
+    let c = audio_metadata.internal.Cursor.at(data, start)
+    c.skip(16)?
+    let ch_u16 = c.read_u16_be(data)?
+    props.channels = if ch_u16 > 255 { 255 } else { ch_u16.to_u8() }
+    c.skip(4)?
+    let raw_sr = c.read_u32_be(data)?
+    props.sample_rate = raw_sr >> 16
+    // Seek to start of sub-atoms (28/44/64 bytes into AudioSampleEntry depending on version)
+    c.pos = start + hdr_len
+
+    let .Some(esds) = find_child_fourcc(data, c.pos, end, b"esds", parse_mode)? else {
+        return
+    }
+    let ec = audio_metadata.internal.Cursor.at(data, esds.start + esds.header_size())
+    let esds_end = esds.end()
+    if esds_end - ec.pos < 4 {
+        return
+    }
+    if ec.read_u32_be(data)? != 0 {
+        return
+    }
+    let .Some(t1) = read_esds_descriptor_tag(mut ec, data, esds_end) else { return }
+    if t1 != 0x03 || esds_end - ec.pos < 3 {
+        return
+    }
+    // ES_Descriptor: ES_ID (2) + flags (1) + optional fields per ISO/IEC 14496-1
+    ec.skip(2)?
+    let es_flags = ec.read_u8(data)?
+    if (es_flags & 0x80) != 0 {
+        if esds_end - ec.pos < 2 { return }
+        ec.skip(2)?
+    }
+    if (es_flags & 0x40) != 0 {
+        if esds_end - ec.pos < 1 { return }
+        let url_len = ec.read_u8(data)?.to_u64()
+        if esds_end - ec.pos < url_len { return }
+        ec.skip(url_len)?
+    }
+    if (es_flags & 0x20) != 0 {
+        if esds_end - ec.pos < 2 { return }
+        ec.skip(2)?
+    }
+    let .Some(t2) = read_esds_descriptor_tag(mut ec, data, esds_end) else { return }
+    if t2 != 0x04 || esds_end - ec.pos < 13 {
+        return
+    }
+    let obj_ind = ec.read_u8(data)?
+    props.codec = match obj_ind {
+        0x40 | 0x41 | 0x66 | 0x67 | 0x68 => .Aac
+        0x69 | 0x6B => .Mp3
+        _ => .Unknown
+    }
+    ec.skip(8)?
+    let avg_bitrate = ec.read_u32_be(data)?
+
+    if read_esds_descriptor_tag(mut ec, data, esds_end) is .Some(t3) && t3 == 0x05 && esds_end - ec.pos >= 2 {
+        let ba = ec.read_u8(data)?
+        let bb = ec.read_u8(data)?
+        let obj_type = ba >> 3
+        let freq_idx = ((ba & 0x07) << 1) | (bb >> 7)
+        let chan_conf = (bb >> 3) & 0x0F
+        let ext_obj = false
+        if obj_type == 31 {
+            ext_obj = true
+            chan_conf = 0
+            obj_type = 32 + (((ba & 7) << 3) | (bb >> 5))
+            freq_idx = (bb >> 1) & 0x0F
+        }
+        props.extended_audio_object_type = .Some(audio_metadata.aac.AudioObjectType.from_u8(obj_type))
+        if freq_idx == 0x0F {
+            chan_conf = 0
+            if ext_obj {
+                // 15 bits consumed so far: bb[0] is bit 23 of samplingFrequency,
+                // next 2 bytes + top 7 bits of 3rd byte are bits 22..0,
+                // then bit 0 of 3rd byte + top 3 bits of 4th byte are 4-bit channelConfiguration.
+                if esds_end - ec.pos >= 3 {
+                    let b2 = ec.read_u8(data)?.to_u32()
+                    let b3 = ec.read_u8(data)?.to_u32()
+                    let b4 = ec.read_u8(data)?.to_u32()
+                    let sr = ((bb & 1).to_u32() << 23) | (b2 << 15) | (b3 << 7) | (b4 >> 1)
+                    if sr > 0 { props.sample_rate = sr }
+                    if esds_end - ec.pos >= 1 {
+                        let b5 = ec.read_u8(data)?
+                        chan_conf = (((b4 & 1).to_u8()) << 3) | (b5 >> 5)
+                    }
+                }
+            } else {
+                // 9 bits consumed so far: bb[6..0] are top 7 bits of samplingFrequency,
+                // next 2 bytes + top 1 bit of 3rd byte are low 17 bits,
+                // and bits 6..3 of 3rd byte are 4-bit channelConfiguration.
+                if esds_end - ec.pos >= 3 {
+                    let b2 = ec.read_u8(data)?.to_u32()
+                    let b3 = ec.read_u8(data)?.to_u32()
+                    let b4 = ec.read_u8(data)?.to_u32()
+                    let sr = ((bb & 0x7F).to_u32() << 17) | (b2 << 9) | (b3 << 1) | (b4 >> 7)
+                    if sr > 0 { props.sample_rate = sr }
+                    chan_conf = ((b4 >> 3) & 0x0F).to_u8()
+                }
+            }
+        } else if freq_idx.to_u64() < audio_metadata.aac.MPEG4_SAMPLE_RATES.len() {
+            let sr = audio_metadata.aac.MPEG4_SAMPLE_RATES[freq_idx.to_u64()]
+            if sr > 0 {
+                props.sample_rate = sr
+            }
+            if ext_obj && esds_end - ec.pos >= 1 {
+                let bc = ec.read_u8(data)?
+                chan_conf = ((bb & 1) << 3) | (bc >> 5)
+            }
+        }
+        if chan_conf > 0 {
+            props.channels = chan_conf
+        }
+        if obj_type == 36 && esds_end - ec.pos >= 15 {
+            let als_sig = ec.read_slice(data, 5)?
+            if std.bytes.eq(als_sig, b"\x00ALS\x00") {
+                props.sample_rate = ec.read_u32_be(data)?
+                ec.skip(4)?
+                let ch_minus_one = ec.read_u16_be(data)?.to_u32()
+                let ch_full = ch_minus_one + 1
+                props.channels = if ch_full > 255 { 255 } else { ch_full.to_u8() }
+            }
+        }
+    }
+
+    if avg_bitrate > 0 || props.duration.ns == 0 {
+        props.audio_bitrate = avg_bitrate / 1000
+    }
+}
+
+priv fn parse_alac_entry(
+    data: [u8],
+    start: u64,
+    end: u64,
+    mut props: Properties,
+    parse_mode: audio_metadata.ParsingMode
+) fails { audio_metadata.Error } {
+    props.codec = .Alac
+    let .Some(hdr_len) = sound_sample_entry_header_len(data, start, end) else {
+        return
+    }
+    let .Some(inner_alac) = find_child_fourcc(data, start + hdr_len, end, b"alac", parse_mode)? else {
+        return
+    }
+    let c = audio_metadata.internal.Cursor.at(data, inner_alac.start + inner_alac.header_size())
+    if inner_alac.end() - c.pos < 28 {
+        return
+    }
+    // Version (4) + maxSamplesPerFrame (4) + compatibleVersion (1)
+    c.skip(9)?
+    props.bit_depth = .Some(c.read_u8(data)?)
+    // pb (1) + mb (1) + kb (1)
+    c.skip(3)?
+    props.channels = c.read_u8(data)?
+    // maxRun (2) + maxFrameBytes (4)
+    c.skip(6)?
+    props.audio_bitrate = c.read_u32_be(data)? / 1000
+    props.sample_rate = c.read_u32_be(data)?
+}
+
+priv fn parse_flac_entry(
+    data: [u8],
+    start: u64,
+    end: u64,
+    mut props: Properties,
+    parse_mode: audio_metadata.ParsingMode
+) fails { audio_metadata.Error } {
+    props.codec = .Flac
+    let .Some(hdr_len) = sound_sample_entry_header_len(data, start, end) else {
+        return
+    }
+    let c = audio_metadata.internal.Cursor.at(data, start)
+    c.skip(16)?
+    let ch_u16 = c.read_u16_be(data)?
+    props.channels = if ch_u16 > 255 { 255 } else { ch_u16.to_u8() }
+    let bd_u16 = c.read_u16_be(data)?
+    props.bit_depth = .Some(if bd_u16 > 255 { 255 } else { bd_u16.to_u8() })
+    c.skip(4)?
+    props.sample_rate = c.read_u16_be(data)?.to_u32()
+    let _reserved = c.read_u16_be(data)?
+
+    let .Some(dfla) = find_child_fourcc(data, start + hdr_len, end, b"dfLa", parse_mode)? else {
+        return
+    }
+    let dc = audio_metadata.internal.Cursor.at(data, dfla.start + dfla.header_size())
+    if dfla.end() - dc.pos < 26 {
+        return
+    }
+    // Version (1) + Flags (3) + FLAC metadata block header (4)
+    dc.skip(4)?
+    let block_hdr = dc.read_u32_be(data)?
+    let block_len = (block_hdr & 0xFFFFFF).to_u64()
+    if block_len >= 18 && dc.pos + block_len <= dfla.end() {
+        let si_slice = dc.read_slice(data, block_len)?
+        let fp = audio_metadata.flac.parse_streaminfo(si_slice, 0, 0)?
+        let sr: u32 = fp.sample_rate
+        props.sample_rate = sr
+        props.bit_depth = .Some(fp.bit_depth)
+        props.channels = fp.channels
+    }
+}

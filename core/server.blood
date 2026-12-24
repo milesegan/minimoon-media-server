@@ -1,0 +1,492 @@
+namespace minimoon
+
+/// Configuration for running `MediaServer`.
+@derive(Eq, Show)
+pub struct ServerOptions {
+    pub library: LibraryOptions
+    /// Port to listen on (`41325` by default; `0` picks a free ephemeral port).
+    pub port: u16 = LISTEN_PORT
+    /// IPv4 address to bind (`0.0.0.0` by default).
+    pub bind_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0 }
+    /// Reported in `/v1/server` as `software.version`.
+    pub software_version: str = VERSION
+    /// Advertise `_mmserver._tcp` over Bonjour via `mdns_sd`.
+    pub advertise: bool = true
+    /// How long to hold the idle-sleep assertion after the last stream finishes (10 min default).
+    pub sleep_grace_ns: u64 = 600_000_000_000u64
+}
+
+pub fn ServerOptions.new(move library: LibraryOptions) -> ServerOptions {
+    ServerOptions { library }
+}
+
+/// Parses a dotted IPv4 address like `"127.0.0.1"` or `"0.0.0.0"`.
+pub fn parse_ipv4(s: str) -> Option<std.sys.Ipv4Addr> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let val: u32 = 0
+    for i in 0..4u64 {
+        let p: Option<u64> = try std.num.parse_u64(parts[i])
+        let .Some(oct) = p else { return .None }
+        if oct > 255 { return .None }
+        val = (val << 8) | oct.to_u32()
+    }
+    .Some(std.sys.Ipv4Addr { addr: val })
+}
+
+pub fn format_ipv4(ip: std.sys.Ipv4Addr) -> str {
+    let a = (ip.addr >> 24) & 0xFF
+    let b = (ip.addr >> 16) & 0xFF
+    let c = (ip.addr >> 8) & 0xFF
+    let d = ip.addr & 0xFF
+    "$a.$b.$c.$d"
+}
+
+priv struct ServerControl {
+    paused: bool = false
+    listening_port: Option<u16> = .None
+    bind_error: Option<str> = .None
+    stop: bool = false
+}
+
+/// Thread-safe control handle to a running `MediaServer` (for CLI, GUI, and tests).
+pub linear struct ServerHandle {
+    priv library: LibraryHandle
+    priv control: std.sync.Shared<std.sync.Mutex<ServerControl>>
+    priv transfers: std.sync.Shared<std.sync.Mutex<TransferRegistry>>
+    priv pairing: std.sync.Shared<std.sync.Mutex<PairingStore>>
+    priv options: ServerOptions
+}
+
+/// Background runner owning the library driver, HTTP listener, Bonjour daemon, and sleep manager.
+pub linear struct ServerRunner {
+    priv lib_runner: LibraryRunner
+    priv library: LibraryHandle
+    priv control: std.sync.Shared<std.sync.Mutex<ServerControl>>
+    priv transfers: std.sync.Shared<std.sync.Mutex<TransferRegistry>>
+    priv pairing: std.sync.Shared<std.sync.Mutex<PairingStore>>
+    priv options: ServerOptions
+}
+
+pub fn MediaServer.create(options: ServerOptions) -> (ServerHandle, ServerRunner) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PlatformSys } fails { ServerError } {
+    let (lib_handle, lib_runner) = Library.create(options.library)?
+    let reg = TransferRegistry.new(options.sleep_grace_ns)
+    reg.sleep.set_keep_awake(lib_handle.settings().keep_awake)
+    let transfers = std.sync.Shared.new_mutex(move reg)
+    let pairing = std.sync.Shared.new_mutex(PairingStore.new())
+    let control = std.sync.Shared.new_mutex(ServerControl {})
+
+    let handle = ServerHandle {
+        library: lib_handle.share()
+        control: control.share()
+        transfers: transfers.share()
+        pairing: pairing.share()
+        options: options.clone()
+    }
+    let runner = ServerRunner {
+        lib_runner
+        library: lib_handle
+        control
+        transfers
+        pairing
+        options: options.clone()
+    }
+    (handle, runner)
+}
+
+pub fn ServerHandle.share(h: ServerHandle) -> ServerHandle {
+    ServerHandle {
+        library: h.library.share()
+        control: h.control.share()
+        transfers: h.transfers.share()
+        pairing: h.pairing.share()
+        options: h.options.clone()
+    }
+}
+
+pub fn ServerHandle.release(move h: ServerHandle) {
+    let ServerHandle { library, control, transfers, pairing, options } = move h
+    let _ = options
+    LibraryHandle.release(move library)
+    std.sync.Shared.release_mutex(move control)
+    std.sync.Shared.release_mutex(move transfers)
+    std.sync.Shared.release_mutex(move pairing)
+}
+
+pub fn ServerHandle.library(h: view ServerHandle) -> view LibraryHandle from { h } {
+    h.library
+}
+
+pub fn ServerHandle.library_handle(h: ServerHandle) -> LibraryHandle {
+    h.library.share()
+}
+
+pub fn ServerHandle.is_paused(h: ServerHandle) -> bool {
+    h.control.with_mutex { c => c.paused }
+}
+
+pub fn ServerHandle.set_paused(h: ServerHandle, paused: bool) {
+    h.control.with_mutex { mut c => c.paused = paused }
+    if paused {
+        h.transfers.with_mutex { mut r => r.cancel_all() }
+    }
+}
+
+pub fn ServerHandle.local_port(h: ServerHandle) -> Option<u16> {
+    h.control.with_mutex { c => c.listening_port }
+}
+
+pub fn ServerHandle.bind_error(h: ServerHandle) -> Option<str> {
+    h.control.with_mutex { c => c.bind_error.clone() }
+}
+
+/// Display URL (`http://<ip>:<port>`), or `.None` while paused / not listening.
+pub fn ServerHandle.display_address(h: ServerHandle) -> Option<str> needs { PlatformSys } {
+    let port = h.local_port()?
+    let ip = if h.options.bind_ip.addr == 0 {
+        preferred_bind_ip() ?? "localhost"
+    } else {
+        format_ipv4(h.options.bind_ip)
+    }
+    .Some("http://$ip:$port")
+}
+
+pub fn ServerHandle.set_name(h: ServerHandle, name: Option<str>) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
+    h.library.set_name(name)?
+}
+
+pub fn ServerHandle.set_auth_mode(h: ServerHandle, mode: AuthMode) needs { std.sys.Fs, std.sys.Random, PlatformSys } fails { ServerError } {
+    h.library.set_auth_mode(mode)?
+}
+
+pub fn ServerHandle.paired_devices(h: ServerHandle) -> Vec<PairedDevice> {
+    let settings = h.library.settings()
+    let out: Vec<PairedDevice> = []
+    for d in settings.pairing.devices {
+        if !d.revoked { out.push(d.clone()) }
+    }
+    out
+}
+
+pub fn ServerHandle.revoke_device(h: ServerHandle, client_id: str) needs { std.sys.Fs } fails { ServerError } {
+    h.library.revoke_device(client_id)?
+    let _ = h.transfers.with_mutex { mut r => r.cancel_client(client_id) }
+}
+
+pub fn ServerHandle.set_keep_awake(h: ServerHandle, on: bool) needs { std.sys.Fs } fails { ServerError } {
+    h.library.set_keep_awake(on)?
+    h.transfers.with_mutex { mut r => r.sleep.set_keep_awake(on) }
+}
+
+pub fn ServerHandle.active_downloads(h: ServerHandle) -> u64 {
+    h.transfers.with_mutex { r => r.active_download_count() }
+}
+
+pub fn ServerHandle.poll_pairing_requests(h: ServerHandle, after_seq: u64) -> (u64, Vec<PairingRequest>) {
+    h.pairing.with_mutex { p => p.poll_requests(after_seq) }
+}
+
+pub fn ServerHandle.wait_until_listening(h: ServerHandle, timeout_ns: u64) -> Option<u16> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        if h.local_port() is .Some(p) { return .Some(p) }
+        if h.bind_error().is_some() { return .None }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+pub fn ServerHandle.shutdown(h: ServerHandle) {
+    h.control.with_mutex { mut c =>
+        c.paused = true
+        c.stop = true
+    }
+    h.transfers.with_mutex { mut r => r.cancel_all() }
+    h.library.shutdown()
+}
+
+/// Runs all server subsystems (Library, HTTP listener, Bonjour advertiser, sleep assertion)
+/// in a structured concurrency `scope` until `ServerHandle.shutdown()` is called.
+pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, mdns_sd.MdnsNet, PlatformSys } {
+    let ServerRunner { lib_runner, library, control, transfers, pairing, options } = move runner
+    defer {
+        LibraryHandle.release(move library)
+        std.sync.Shared.release_mutex(move control)
+        std.sync.Shared.release_mutex(move transfers)
+        std.sync.Shared.release_mutex(move pairing)
+    }
+
+    let lib_ch: std.sync.Channel<LibraryRunner> = std.sync.Channel.new(1)
+    let send_lib = lib_ch.try_send(move lib_runner)
+    match move send_lib {
+        .Ok(()) => ()
+        .Err(.Full { item }) => close_lib_runner(move item)
+        .Err(.Closed { item }) => close_lib_runner(move item)
+    }
+    let mdns_ch: std.sync.Channel<LibraryHandle> = std.sync.Channel.new(1)
+    let do_advertise = options.advertise
+    if do_advertise {
+        let send_m = mdns_ch.try_send(library.share())
+        match move send_m {
+            .Ok(()) => ()
+            .Err(.Full { item }) => LibraryHandle.release(move item)
+            .Err(.Closed { item }) => LibraryHandle.release(move item)
+        }
+    }
+    let bind_ip = options.bind_ip
+    let port = options.port
+    let art_cache_dir = std.path.join(options.library.data_dir, "art-cache")
+    let software_version = options.software_version.clone()
+
+    scope {
+        // 1. Library driver task
+        let t_lib = fork {
+            if (try lib_ch.recv()) is .Ok(lr) {
+                LibraryRunner.run(move lr)
+            }
+        }
+
+        // 2. Sleep assertion sync task
+        let t_sleep = fork {
+            let sleep_ctrl = control.share()
+            let sleep_tr = transfers.share()
+            run_sleep_loop(move sleep_ctrl, move sleep_tr)
+        }
+
+        // 3. Bonjour (`mdns_sd`) advertising task
+        let t_mdns = fork {
+            if do_advertise {
+                if (try mdns_ch.recv()) is .Ok(mdns_lib) {
+                    let mdns_ctrl = control.share()
+                    run_bonjour_loop(move mdns_ctrl, move mdns_lib)
+                }
+            }
+        }
+
+        // 4. HTTP accept loop (supports pause/resume cleanly)
+        let http_ctx = HttpContext {
+            library: library.share()
+            transfers: transfers.share()
+            pairing: pairing.share()
+            art_cache_dir
+            software_version
+        }
+        run_http_loop(control.share(), move http_ctx, bind_ip, port)
+
+        let _ = std.tasks.Task.join_ok(move t_mdns)
+        let _ = std.tasks.Task.join_ok(move t_sleep)
+        let _ = std.tasks.Task.join_ok(move t_lib)
+    }
+    std.sync.Channel.close_drain(move mdns_ch) { move lh => LibraryHandle.release(move lh) }
+    std.sync.Channel.close_drain(move lib_ch) { move lr => close_lib_runner(move lr) }
+}
+
+pub fn ServerRunner.close(move r: ServerRunner) needs { std.sys.Fs, PlatformSys } {
+    let ServerRunner { lib_runner, library, control, transfers, pairing, options } = move r
+    let _ = options
+    close_lib_runner(move lib_runner)
+    LibraryHandle.release(move library)
+    std.sync.Shared.release_mutex(move control)
+    std.sync.Shared.release_mutex(move transfers)
+    std.sync.Shared.release_mutex(move pairing)
+}
+
+priv fn close_lib_runner(move lr: LibraryRunner) needs { std.sys.Fs, PlatformSys } {
+    let LibraryRunner { shared, store, watcher, watched_roots, vol_monitor } = move lr
+    let _ = watched_roots
+    FsWatcher.stop(move watcher)
+    VolumeMonitor.stop(move vol_monitor)
+    IndexStore.close(move store)
+    std.sync.Shared.release_mutex(move shared)
+}
+
+priv fn run_sleep_loop(
+    move control: std.sync.Shared<std.sync.Mutex<ServerControl>>,
+    move transfers: std.sync.Shared<std.sync.Mutex<TransferRegistry>>,
+) needs { std.sys.Clock, PlatformSys } {
+    defer {
+        std.sync.Shared.release_mutex(move control)
+        std.sync.Shared.release_mutex(move transfers)
+    }
+    loop {
+        let stop = control.with_mutex { c => c.stop }
+        if stop { break }
+        let now_ns = std.sys.Clock.now()
+        transfers.with_mutex { mut r => r.sleep.sync_assertion(now_ns) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+    }
+    transfers.with_mutex { mut r => r.sleep.release_assertion() }
+}
+
+priv fn run_bonjour_loop(
+    move control: std.sync.Shared<std.sync.Mutex<ServerControl>>,
+    move library: LibraryHandle,
+) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, mdns_sd.MdnsNet, PlatformSys } {
+    defer {
+        std.sync.Shared.release_mutex(move control)
+        LibraryHandle.release(move library)
+    }
+    let created = try { mdns_sd.ServiceDaemon.create()? }
+    let .Ok((daemon, runner)) = move created else { return }
+    let runner_ch: std.sync.Channel<mdns_sd.DaemonRunner> = std.sync.Channel.new(1)
+    let send_r = runner_ch.try_send(move runner)
+    match move send_r {
+        .Ok(()) => ()
+        .Err(.Full { item }) => mdns_sd.DaemonRunner.close(move item)
+        .Err(.Closed { item }) => mdns_sd.DaemonRunner.close(move item)
+    }
+    let advertiser = Advertiser.from_daemon(move daemon)
+    scope {
+        let t_daemon = fork {
+            if (try runner_ch.recv()) is .Ok(r) {
+                mdns_sd.DaemonRunner.run(move r)
+            }
+        }
+        loop {
+            let (stop, paused, port_opt) = control.with_mutex { c => (c.stop, c.paused, c.listening_port) }
+            if stop { break }
+            if !paused && port_opt is .Some(port) {
+                let s = library.settings()
+                let ad = Advertisement {
+                    server_id: s.server_id.clone()
+                    name: s.display_name()
+                    auth: s.auth.as_str()
+                    port
+                }
+                let _ = try advertiser.advertise(ad)
+            } else {
+                advertiser.withdraw()
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+        }
+        Advertiser.shutdown(move advertiser)
+        let _ = std.tasks.Task.join_ok(move t_daemon)
+    }
+    std.sync.Channel.close_drain(move runner_ch) { move r => mdns_sd.DaemonRunner.close(move r) }
+}
+
+priv fn run_http_loop(
+    move control: std.sync.Shared<std.sync.Mutex<ServerControl>>,
+    move ctx: HttpContext,
+    bind_ip: std.sys.Ipv4Addr,
+    port: u16,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, PlatformSys } {
+    defer {
+        std.sync.Shared.release_mutex(move control)
+        HttpContext.release(move ctx)
+    }
+    let active_port = port
+    loop {
+        let (stop, paused) = control.with_mutex { c => (c.stop, c.paused) }
+        if stop { break }
+        if paused {
+            control.with_mutex { mut c => c.listening_port = .None }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+            continue
+        }
+        let listener_res = try bind_with_retry(bind_ip, active_port)
+        let listener = match move listener_res {
+            .Ok(fd) => fd
+            .Err(e) => {
+                control.with_mutex { mut c =>
+                    c.listening_port = .None
+                    c.bind_error = .Some(e.message)
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+                continue
+            }
+        }
+        let bound_port = std.sys.Net.local_port(listener) catch { _ => active_port }
+        active_port = bound_port
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        control.with_mutex { mut c =>
+            c.listening_port = .Some(bound_port)
+            c.bind_error = .None
+        }
+
+        let conn_ch: std.sync.Channel<(std.os.Fd, HttpContext)> = std.sync.Channel.new(64)
+        // Spawn a pool of HTTP worker tasks inside a scoped group; closing `conn_ch` joins them all cleanly
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..16u64 {
+                let w = fork {
+                    http_worker_loop(conn_ch)
+                }
+                workers.push_linear(move w)
+            }
+            loop {
+                let (st2, p2) = control.with_mutex { c => (c.stop, c.paused) }
+                if st2 || p2 { break }
+                let acc = try { std.sys.Net.accept(listener)? }
+                match move acc {
+                    .Ok(client_fd) => {
+                        let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                        let conn_ctx = ctx.share()
+                        let send_res = conn_ch.try_send((move client_fd, move conn_ctx))
+                        match move send_res {
+                            .Ok(()) => ()
+                            .Err(.Full { item: (fd_drop, ctx_drop) }) => {
+                                std.sys.Net.close_quiet(move fd_drop)
+                                HttpContext.release(move ctx_drop)
+                            }
+                            .Err(.Closed { item: (fd_drop, ctx_drop) }) => {
+                                std.sys.Net.close_quiet(move fd_drop)
+                                HttpContext.release(move ctx_drop)
+                            }
+                        }
+                    }
+                    .Err(ioe) => {
+                        if ioe.kind == .WouldBlock {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                        } else {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+                        }
+                    }
+                }
+            }
+            // Cancel open transfers and close the channel so all workers exit cleanly
+            ctx.transfers.with_mutex { mut r => r.cancel_all() }
+            std.sync.Channel.close(conn_ch)
+            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        std.sync.Channel.close_drain(move conn_ch) { move item =>
+            let (fd_drop, ctx_drop) = move item
+            std.sys.Net.close_quiet(move fd_drop)
+            HttpContext.release(move ctx_drop)
+        }
+        std.sys.Net.close_quiet(move listener)
+        control.with_mutex { mut c => c.listening_port = .None }
+    }
+}
+
+priv fn http_worker_loop(
+    conn_ch: std.sync.Channel<(std.os.Fd, HttpContext)>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, PlatformSys } {
+    loop {
+        let got = try conn_ch.recv()
+        match move got {
+            .Ok((cfd, cctx)) => handle_http_connection(move cfd, move cctx)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn bind_with_retry(ip: std.sys.Ipv4Addr, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { ServerError } {
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let attempts: u64 = 0
+    loop {
+        let res = try { std.sys.Net.listen(addr, opts)? }
+        match move res {
+            .Ok(fd) => return fd
+            .Err(ioe) => {
+                if attempts < 20 {
+                    attempts += 1
+                    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+                } else {
+                    fail ServerError.new("can't listen on port $port: ${io_error_message(ioe)}")
+                }
+            }
+        }
+    }
+}

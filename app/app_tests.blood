@@ -1,0 +1,183 @@
+namespace minimoon.app
+
+// Unit tests for desktop UI formatting, folder status summarization, state transitions,
+// and headless scene rendering via ui.FakeShell + ui.OutlineText.
+
+test "desktop UI formatting helpers" {
+    assert format_number(0) == "0"
+    assert format_number(42) == "42"
+    assert format_number(1234) == "1,234"
+    assert format_number(9876543) == "9,876,543"
+
+    assert format_files(0) == "0 files"
+    assert format_files(1) == "1 file"
+    assert format_files(2500) == "2,500 files"
+
+    assert format_streams(0) == "Nothing"
+    assert format_streams(1) == "1 stream"
+    assert format_streams(3) == "3 streams"
+
+    assert strip_http_scheme("http://192.168.1.42:41325") == "192.168.1.42:41325"
+    assert strip_http_scheme("https://example.local:8443") == "example.local:8443"
+    assert strip_http_scheme("10.0.0.5:41325") == "10.0.0.5:41325"
+
+    assert format_time_left(0) == "0:00 left"
+    assert format_time_left(5) == "0:05 left"
+    assert format_time_left(299) == "4:59 left"
+
+    assert paired_subtitle("MiniMoon", "ios", 100_000_000, 100_050) == "MiniMoon · iOS · paired today"
+    assert paired_subtitle("Matinee", "tvos", 100_000_000, 100_000 + 86400) == "Matinee · tvOS · paired yesterday"
+    assert paired_subtitle("MiniMoon", "macos", 100_000_000, 100_000 + 5 * 86400) == "MiniMoon · macOS · paired 5 days ago"
+}
+
+test "describe_folder reflects indexing, offline, removable, and unreadable states" {
+    let f = minimoon.SharedFolderStatus {
+        id: "f1"
+        name: "Music"
+        path: "/Volumes/USB/Music"
+        removable: true
+        available: true
+        unavailable_reason: .None
+        unavailable: .None
+        indexed: true
+        scanning: false
+        activity: .Idle
+        outdated: 0
+        outdated_total: 0
+        scan_errors: []
+        failed_scans: 0
+        files: 1200
+        temporary_failures: 0
+        unreadable: 2
+    }
+    let s1 = describe_folder(f)
+    assert s1.offline_badge.is_none()
+    assert s1.progress_label.is_none()
+    assert s1.main_text == "1,200 files"
+    assert s1.sub_text == .Some("2 unreadable")
+    assert s1.sub_tone == .Warn
+
+    // Active reading scan
+    f.activity = .Reading { done: 25, total: 100 }
+    let s2 = describe_folder(f)
+    assert s2.progress_label.is_some()
+    assert s2.progress_fraction == .Some(0.25f32)
+    assert s2.main_text == "Reading 25%"
+    assert s2.main_tone == .Busy
+
+    // Offline drive after indexing
+    f.activity = .Idle
+    f.available = false
+    f.unavailable_reason = .Some("drive disconnected")
+    let s3 = describe_folder(f)
+    assert s3.offline_badge == .Some("Offline")
+    assert s3.sub_text == .Some("drive disconnected")
+}
+
+test "AppState tracks pairing expiry and toast timeout" {
+    let s = AppState {}
+    let t0: u64 = 10_000_000_000
+
+    s.add_pairing_requests([minimoon.PairingRequest {
+        pairing_id: "p1"
+        code: "123456"
+        client_name: "Miles's iPhone"
+        app: "MiniMoon"
+        platform: "ios"
+        expires_in_secs: 300
+    }], t0)
+    assert s.pairings.len() == 1
+
+    s.now_ns = t0
+    s.show_toast("Copied address", .Info)
+    assert s.toast.is_some()
+    s.prune_expired(t0 + 4_000_000_000)
+    assert s.toast.is_none()
+    assert s.pairings.len() == 1
+
+    s.prune_expired(t0 + 301_000_000_000)
+    assert s.pairings.is_empty()
+}
+
+test "headless UI renders polished desktop view with vector icons, actions drawer, and overlays" {
+    let state = AppState {
+        phase: .Running
+        now_ns: 10_000_000_000
+        now_unix_secs: 1700000000
+        expanded_actions_id: .Some("f1")
+        snapshot: AppSnapshot {
+            display_name: "Studio Mac"
+            default_name: "Studio Mac"
+            paused: false
+            address: .Some("http://192.168.1.42:41325")
+            auth: .Pairing
+            keep_awake: true
+            active_downloads: 2
+            total_files: 450
+            shared_folder_count: 1
+            folders: [
+                minimoon.SharedFolderStatus {
+                    id: "f1"
+                    name: "Music"
+                    path: "/Users/miles/Music"
+                    removable: false
+                    available: true
+                    unavailable_reason: .None
+                    unavailable: .None
+                    indexed: true
+                    scanning: false
+                    activity: .Reading { done: 50, total: 100 }
+                    outdated: 0
+                    outdated_total: 0
+                    scan_errors: [minimoon.ScanError { path: "locked", message: "permission denied" }]
+                    failed_scans: 0
+                    files: 450
+                    temporary_failures: 0
+                    unreadable: 1
+                },
+            ]
+            devices: [
+                minimoon.PairedDevice {
+                    client_id: "d1"
+                    client_name: "Living Room Apple TV"
+                    app: "Matinee"
+                    platform: "tvos"
+                    token_hash: "abc"
+                    generation: 1
+                    paired_at: 1699999000000
+                    revoked: false
+                },
+            ]
+            data_dir: "/tmp/mmp"
+        }
+        pairings: [
+            ActivePairing {
+                pairing_id: "p1"
+                code: "482913"
+                client_name: "Miles's iPhone"
+                app: "MiniMoon"
+                platform: "ios"
+                expires_at_ns: 10_000_000_000 + 240_000_000_000
+                lifetime_ns: 300_000_000_000
+            },
+        ]
+        confirm: .Some(.ReindexAll)
+        toast: .Some(Toast { message: "Copied address", kind: .Info, until_ns: 20_000_000_000 })
+    }
+
+    let scene = ui.Scene.open<Msg>(1024, 640.0, 740.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_app)
+    assert shell.presented == 1
+    assert shell.quads > 20
+    assert shell.strokes > 5
+    assert shell.runs > 10
+    assert shell.hits >= 3
+
+    // Dismiss modal: underlying controls + expanded folder actions become live hit targets
+    state.confirm = .None
+    scene.invalidate()
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_app)
+    assert shell.presented == 2
+    assert shell.hits > 10
+}

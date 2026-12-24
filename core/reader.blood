@@ -1,0 +1,193 @@
+namespace minimoon
+
+/// Current reader version for a given reader kind.
+pub fn reader_version(reader: Option<ReaderKind>) -> u32 {
+    match reader {
+        .Some(.Audio) => AUDIO_READER_VERSION
+        .Some(.Video) => VIDEO_READER_VERSION
+        .None => 0
+    }
+}
+
+/// Reads metadata for a file and returns the JSON object fragment (`{"audio":...,"tags":...}` or
+/// `{"video":...,"tags":...}`) to merge into the index item, or `.None` if no reader handles it.
+pub fn read_metadata(path: str, reader: Option<ReaderKind>) -> Option<str> needs { std.sys.Fs } fails { ReadError } {
+    let .Some(r) = reader else { return .None }
+    match r {
+        .Audio => .Some(audio_fragment_json(read_audio(path)?))
+        .Video => .Some(video_fragment_json(read_video(path)?))
+    }
+}
+
+/// Reads the first embedded picture of an audio or video file.
+pub fn read_art(path: str, reader: Option<ReaderKind>) -> Option<Picture> needs { std.sys.Fs } fails { ReadError } {
+    match reader {
+        .Some(.Audio) => read_audio_art(path)?
+        .Some(.Video) => read_video_art(path)?
+        .None => .None
+    }
+}
+
+/// Reads embedded lyrics from an audio file.
+pub fn read_lyrics(path: str, reader: Option<ReaderKind>) -> Option<str> needs { std.sys.Fs } fails { ReadError } {
+    match reader {
+        .Some(.Audio) => read_audio_lyrics(path)?
+        _ => .None
+    }
+}
+
+/// Serializes `AudioRead` into the MMP v1 wire JSON fragment (`{"audio":{...},"tags":{...}}`).
+pub fn audio_fragment_json(r: AudioRead) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"audio\":{")
+    let af: u64 = 0
+    push_opt_u64_field(mut out, mut af, "durationMs", r.audio.duration_ms)
+    push_opt_u32_field(mut out, mut af, "sampleRate", r.audio.sample_rate)
+    push_opt_u32_field(mut out, mut af, "bitDepth", r.audio.bit_depth)
+    push_opt_u32_field(mut out, mut af, "bitrate", r.audio.bitrate)
+    push_opt_u32_field(mut out, mut af, "channels", r.audio.channels)
+    out.push_str("},\"tags\":{")
+    let tf: u64 = 0
+    push_opt_str_field(mut out, mut tf, "title", r.tags.title)
+    push_opt_str_field(mut out, mut tf, "artist", r.tags.artist)
+    push_opt_str_field(mut out, mut tf, "albumArtist", r.tags.album_artist)
+    push_opt_str_field(mut out, mut tf, "album", r.tags.album)
+    push_opt_str_field(mut out, mut tf, "genre", r.tags.genre)
+    push_opt_str_field(mut out, mut tf, "work", r.tags.work)
+    push_opt_str_field(mut out, mut tf, "sortArtist", r.tags.sort_artist)
+    push_opt_str_field(mut out, mut tf, "sortAlbumArtist", r.tags.sort_album_artist)
+    push_opt_str_field(mut out, mut tf, "sortAlbum", r.tags.sort_album)
+    push_opt_str_field(mut out, mut tf, "replaygainTrackGain", r.tags.replaygain_track_gain)
+    push_opt_str_field(mut out, mut tf, "replaygainAlbumGain", r.tags.replaygain_album_gain)
+    push_opt_u32_field(mut out, mut tf, "trackNumber", r.tags.track_number)
+    push_opt_u32_field(mut out, mut tf, "trackNumberTotal", r.tags.track_number_total)
+    push_opt_u32_field(mut out, mut tf, "diskNumber", r.tags.disk_number)
+    push_opt_u32_field(mut out, mut tf, "diskNumberTotal", r.tags.disk_number_total)
+    push_opt_u32_field(mut out, mut tf, "year", r.tags.year)
+    push_opt_u32_field(mut out, mut tf, "dateYear", r.tags.date_year)
+    push_opt_u32_field(mut out, mut tf, "rating", r.tags.rating)
+    push_bool_field(mut out, mut tf, "compilation", r.tags.compilation)
+    push_bool_field(mut out, mut tf, "hasLyrics", r.tags.has_lyrics)
+    push_bool_field(mut out, mut tf, "hasEmbeddedArt", r.tags.has_embedded_art)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+/// Serializes `VideoRead` into the MMP v1 wire JSON fragment (`{"video":{...},"tags":{...}}`).
+pub fn video_fragment_json(r: VideoRead) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"video\":{")
+    let vf: u64 = 0
+    push_opt_u64_field(mut out, mut vf, "durationMs", r.video.duration_ms)
+    if vf > 0 { out.push_byte(',') }
+    vf += 1
+    out.push_str("\"container\":")
+    push_json_str(mut out, r.video.container)
+    out.push_str(",\"streams\":[")
+    for i in 0..r.video.streams.len() {
+        if i > 0 { out.push_byte(',') }
+        let s = r.video.streams[i]
+        out.push_str("{\"type\":")
+        push_json_str(mut out, s.kind)
+        let sf: u64 = 1
+        push_opt_u64_field(mut out, mut sf, "trackNumber", s.track_number)
+        push_opt_str_field(mut out, mut sf, "codec", s.codec)
+        push_opt_u32_field(mut out, mut sf, "width", s.width)
+        push_opt_u32_field(mut out, mut sf, "height", s.height)
+        if s.frame_rate is .Some(fr) {
+            if sf > 0 { out.push_byte(',') }
+            sf += 1
+            out.push_str("\"frameRate\":")
+            out.push_str(format_frame_rate(fr))
+        }
+        push_opt_str_field(mut out, mut sf, "transfer", s.transfer)
+        if s.dolby_vision_profile is .Some(dv) {
+            push_opt_u32_field(mut out, mut sf, "dolbyVisionProfile", .Some(dv.to_u32()))
+        }
+        if s.hdr10_plus is .Some(hp) {
+            push_bool_field(mut out, mut sf, "hdr10Plus", hp)
+        }
+        push_opt_u32_field(mut out, mut sf, "channels", s.channels)
+        push_opt_str_field(mut out, mut sf, "language", s.language)
+        push_opt_str_field(mut out, mut sf, "title", s.title)
+        if s.default_flag is .Some(df) {
+            push_bool_field(mut out, mut sf, "default", df)
+        }
+        if s.forced is .Some(ff) {
+            push_bool_field(mut out, mut sf, "forced", ff)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    if !r.tags.is_empty() {
+        out.push_str(",\"tags\":{")
+        let tf: u64 = 0
+        push_opt_str_field(mut out, mut tf, "title", r.tags.title)
+        push_opt_str_field(mut out, mut tf, "show", r.tags.show)
+        push_opt_u32_field(mut out, mut tf, "season", r.tags.season)
+        push_opt_u32_field(mut out, mut tf, "episode", r.tags.episode)
+        push_opt_u32_field(mut out, mut tf, "year", r.tags.year)
+        push_opt_str_field(mut out, mut tf, "description", r.tags.description)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn format_frame_rate(fr: f64) -> str {
+    let millis = (fr * 1000.0 + 0.5).to_u64()
+    let whole = millis / 1000
+    let frac = millis % 1000
+    if frac == 0 {
+        return "$whole"
+    }
+    let d1 = frac / 100
+    let d2 = (frac / 10) % 10
+    let d3 = frac % 10
+    if d3 != 0 {
+        "$whole.$d1$d2$d3"
+    } else if d2 != 0 {
+        "$whole.$d1$d2"
+    } else {
+        "$whole.$d1"
+    }
+}
+
+priv fn push_opt_str_field(mut out: std.bytes.Bytes, mut count: u64, key: str, val: Option<str>) {
+    let .Some(s) = val else { return }
+    if count > 0 { out.push_byte(',') }
+    count += 1
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    push_json_str(mut out, s)
+}
+
+priv fn push_opt_u32_field(mut out: std.bytes.Bytes, mut count: u64, key: str, val: Option<u32>) {
+    let .Some(n) = val else { return }
+    if count > 0 { out.push_byte(',') }
+    count += 1
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(n.to_u64())
+}
+
+priv fn push_opt_u64_field(mut out: std.bytes.Bytes, mut count: u64, key: str, val: Option<u64>) {
+    let .Some(n) = val else { return }
+    if count > 0 { out.push_byte(',') }
+    count += 1
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(n)
+}
+
+priv fn push_bool_field(mut out: std.bytes.Bytes, mut count: u64, key: str, val: bool) {
+    if count > 0 { out.push_byte(',') }
+    count += 1
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if val { "true" } else { "false" })
+}

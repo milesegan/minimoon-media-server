@@ -1,0 +1,248 @@
+namespace audio_metadata
+
+/// Supported audio file formats.
+@derive(Copy, Eq, Hash, Show)
+pub enum FileType {
+    Aac
+    Aiff
+    Ape
+    Flac
+    Mpeg
+    Mp4
+    Mpc
+    Opus
+    Vorbis
+    Speex
+    Wav
+    WavPack
+}
+
+/// Common audio file extensions supported by audio-metadata.
+pub const EXTENSIONS: [str; 26] = [
+    "aac", "ape", "aiff", "aif", "afc", "aifc", "mp3", "mp2", "mp1",
+    "wav", "wave", "wv", "opus", "flac", "ogg", "spx", "mp4", "m4a", "m4b",
+    "m4p", "m4r", "m4v", "3gp", "mpc", "mp+", "mpp"
+]
+
+/// Returns the file type's primary TagType.
+pub fn FileType.primary_tag_type(ft: FileType) -> TagType {
+    match ft {
+        .Aac | .Aiff | .Mpeg | .Wav => .Id3v2
+        .Ape | .Mpc | .WavPack => .Ape
+        .Flac | .Opus | .Vorbis | .Speex => .VorbisComments
+        .Mp4 => .Mp4Ilst
+    }
+}
+
+/// Describes how `ft` supports `tag_type` (for tag reading/writing).
+pub fn FileType.tag_support(ft: FileType, tag_type: TagType) -> TagSupport {
+    match tag_type {
+        .Ape => match ft {
+            .Ape | .Mpeg | .Mpc | .WavPack => .ReadWrite
+            _ => .Unsupported
+        }
+        .Id3v1 => match ft {
+            .Aac | .Ape | .Mpeg | .WavPack => .ReadWrite
+            .Mpc => .ReadOnly
+            _ => .Unsupported
+        }
+        .Id3v2 => match ft {
+            .Aac | .Aiff | .Mpeg | .Wav => .ReadWrite
+            .Ape | .Flac | .Mpc => .ReadOnly
+            _ => .Unsupported
+        }
+        .Mp4Ilst => match ft {
+            .Mp4 => .ReadWrite
+            _ => .Unsupported
+        }
+        .VorbisComments => match ft {
+            .Flac | .Opus | .Vorbis | .Speex => .ReadWrite
+            _ => .Unsupported
+        }
+        .RiffInfo => match ft {
+            .Wav => .ReadWrite
+            _ => .Unsupported
+        }
+        .AiffText => match ft {
+            .Aiff => .ReadWrite
+            _ => .Unsupported
+        }
+    }
+}
+
+/// Guess a FileType from a file extension (case-insensitive, without leading dot).
+pub fn FileType.from_ext(ext: str) -> Option<FileType> {
+    let lower = audio_metadata.internal.ascii_to_lower(ext)
+    if lower == "aac" { return .Some(.Aac) }
+    if lower == "ape" { return .Some(.Ape) }
+    if lower == "aiff" || lower == "aif" || lower == "afc" || lower == "aifc" { return .Some(.Aiff) }
+    if lower == "mp3" || lower == "mp2" || lower == "mp1" { return .Some(.Mpeg) }
+    if lower == "wav" || lower == "wave" { return .Some(.Wav) }
+    if lower == "wv" { return .Some(.WavPack) }
+    if lower == "opus" { return .Some(.Opus) }
+    if lower == "flac" { return .Some(.Flac) }
+    if lower == "ogg" { return .Some(.Vorbis) }
+    if lower == "mp4" || lower == "m4a" || lower == "m4b" || lower == "m4p" || lower == "m4r" || lower == "m4v" || lower == "3gp" {
+        return .Some(.Mp4)
+    }
+    if lower == "mpc" || lower == "mp+" || lower == "mpp" { return .Some(.Mpc) }
+    if lower == "spx" { return .Some(.Speex) }
+    .None
+}
+
+/// Guess a FileType from a file path's extension.
+pub fn FileType.from_path(path: str) -> Option<FileType> {
+    let dot: Option<u64> = .None
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            break
+        }
+        if b == '.' {
+            dot = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = dot else { return .None }
+    if idx + 1 >= path.len() {
+        return .None
+    }
+    let ext: view str = path[idx + 1..]
+    FileType.from_ext(ext.to_owned())
+}
+
+/// Internal result of initial magic-byte sniffing.
+@derive(Copy, Eq, Show)
+pub enum FileTypeGuessResult {
+    Determined { file_type: FileType }
+    MaybePrecededById3 { size: u32 }
+    MaybePrecededByJunk
+}
+
+/// Verify an 11-bit MPEG frame sync word (0xFF followed by 0xE0 mask).
+pub fn verify_frame_sync(b0: u8, b1: u8) -> bool {
+    b0 == 0xFF && (b1 & 0xE0) == 0xE0
+}
+
+/// Quick magic-byte guess without skipping ID3v2 headers or junk bytes.
+pub fn FileType.from_buffer(buf: [u8]) -> Option<FileType> {
+    match FileType.from_buffer_inner(buf) {
+        .Some(.Determined { file_type }) => .Some(file_type)
+        _ => .None
+    }
+}
+
+pub fn FileType.from_buffer_inner(buf: [u8]) -> Option<FileTypeGuessResult> {
+    if buf.is_empty() {
+        return .None
+    }
+    if quick_type_guess(buf) is .Some(ft) {
+        return .Some(.Determined { file_type: ft })
+    }
+    if buf.len() >= 10 && buf[0] == 'I' && buf[1] == 'D' && buf[2] == '3' {
+        let raw = std.bytes.load_u32_be(buf, 6)
+        let footer_extra: u32 = if buf[3] == 4 && (buf[5] & 0x10) == 0x10 { 10 } else { 0 }
+        let unsynched: u32 = audio_metadata.id3v2.unsynch_u32(raw)
+        return .Some(.MaybePrecededById3 { size: unsynched + footer_extra })
+    }
+    .Some(.MaybePrecededByJunk)
+}
+
+priv fn quick_type_guess(buf: [u8]) -> Option<FileType> {
+    let b0 = buf[0]
+    if b0 == 'M' && buf.len() >= 3 && buf[1] == 'A' && buf[2] == 'C' {
+        return .Some(.Ape)
+    }
+    if b0 == 0xFF && buf.len() >= 2 && verify_frame_sync(buf[0], buf[1]) {
+        if (buf[1] & 0b10000) > 0 && (buf[1] & 0b110) == 0 {
+            return .Some(.Aac)
+        }
+        return .Some(.Mpeg)
+    }
+    if b0 == 'F' && buf.len() >= 12 && buf[1] == 'O' && buf[2] == 'R' && buf[3] == 'M' {
+        if buf[8] == 'A' && buf[9] == 'I' && buf[10] == 'F' && (buf[11] == 'F' || buf[11] == 'C') {
+            return .Some(.Aiff)
+        }
+        return .None
+    }
+    if b0 == 'O' && buf.len() >= 36 && buf[1] == 'g' && buf[2] == 'g' && buf[3] == 'S' {
+        if std.bytes.eq(buf[29..35], b"vorbis") {
+            return .Some(.Vorbis)
+        }
+        if std.bytes.eq(buf[28..36], b"OpusHead") {
+            return .Some(.Opus)
+        }
+        if std.bytes.eq(buf[28..36], b"Speex   ") {
+            return .Some(.Speex)
+        }
+        return .None
+    }
+    if b0 == 'f' && buf.len() >= 4 && buf[1] == 'L' && buf[2] == 'a' && buf[3] == 'C' {
+        return .Some(.Flac)
+    }
+    if b0 == 'R' && buf.len() >= 12 && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F' {
+        if buf[8] == 'W' && buf[9] == 'A' && buf[10] == 'V' && buf[11] == 'E' {
+            return .Some(.Wav)
+        }
+        return .None
+    }
+    if b0 == 'w' && buf.len() >= 4 && buf[1] == 'v' && buf[2] == 'p' && buf[3] == 'k' {
+        return .Some(.WavPack)
+    }
+    if buf.len() >= 8 && buf[4] == 'f' && buf[5] == 't' && buf[6] == 'y' && buf[7] == 'p' {
+        return .Some(.Mp4)
+    }
+    if (buf.len() >= 4 && buf[0] == 'M' && buf[1] == 'P' && buf[2] == 'C' && buf[3] == 'K')
+        || (buf.len() >= 3 && buf[0] == 'M' && buf[1] == 'P' && buf[2] == '+') {
+        return .Some(.Mpc)
+    }
+    .None
+}
+
+/// A generic representation of a parsed audio file with its properties and tags.
+@derive(Eq, Show)
+pub struct TaggedFile {
+    pub file_type: FileType
+    pub properties: FileProperties
+    pub tags: Vec<Tag>
+}
+
+pub fn TaggedFile.new(file_type: FileType, properties: FileProperties, move tags: Vec<Tag>) -> TaggedFile {
+    TaggedFile { file_type, properties, tags }
+}
+
+pub fn TaggedFile.primary_tag_type(f: TaggedFile) -> TagType {
+    f.file_type.primary_tag_type()
+}
+
+pub fn TaggedFile.tag(f: view TaggedFile, tag_type: TagType) -> Option<view Tag> from { f } {
+    for i in 0..f.tags.len() {
+        if f.tags[i].tag_type == tag_type {
+            return f.tags.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn TaggedFile.primary_tag(f: view TaggedFile) -> Option<view Tag> from { f } {
+    f.tag(f.file_type.primary_tag_type())
+}
+
+pub fn TaggedFile.first_tag(f: view TaggedFile) -> Option<view Tag> from { f } {
+    f.tags.get_view(0)
+}
+
+pub fn TaggedFile.contains_tag(f: TaggedFile) -> bool {
+    !f.tags.is_empty()
+}
+
+pub fn TaggedFile.contains_tag_type(f: TaggedFile, tag_type: TagType) -> bool {
+    for i in 0..f.tags.len() {
+        if f.tags[i].tag_type == tag_type {
+            return true
+        }
+    }
+    false
+}

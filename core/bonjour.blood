@@ -1,0 +1,101 @@
+namespace minimoon
+
+/// Bonjour service type advertised on the LAN (MMP v1 §3).
+pub const BONJOUR_SERVICE_TYPE: str = "_mmserver._tcp.local."
+
+/// Protocol version spoken on `/v1`.
+pub const PROTOCOL_MAJOR: u32 = 1
+pub const PROTOCOL_MINOR: u32 = 0
+
+/// What the Bonjour advertisement publishes.
+@derive(Eq, Show)
+pub struct Advertisement {
+    pub server_id: str
+    pub name: str
+    pub auth: str
+    pub port: u16
+}
+
+/// DNS labels are at most 63 UTF-8 bytes; truncate cleanly on a char boundary.
+pub fn truncate_bonjour_label(name: str) -> str {
+    let trimmed = name.trim()
+    let base = if trimmed.is_empty() { "MiniMoon Media Server" } else { name.clone() }
+    if base.len() <= 63 {
+        return base
+    }
+    let end = base.floor_char_boundary(63)
+    base[0..end].clone()
+}
+
+/// Builds the `mdns_sd.ServiceInfo` for `_mmserver._tcp.local.` with TXT records `id`, `pv`, `name`, `auth`.
+pub fn build_service_info(ad: Advertisement) -> mdns_sd.ServiceInfo needs { PlatformSys } fails { ServerError } {
+    let host = default_server_name()
+    let txt_pairs: Vec<(str, str)> = [
+        ("id", ad.server_id.clone()),
+        ("pv", "$PROTOCOL_MAJOR"),
+        ("name", ad.name.clone()),
+        ("auth", ad.auth.clone()),
+    ]
+    let txt = mdns_sd.TxtProperties.from_pairs(txt_pairs)
+    let instance = truncate_bonjour_label(ad.name)
+    let info = mdns_sd.ServiceInfo.new(
+        BONJOUR_SERVICE_TYPE,
+        instance,
+        "$host.local.",
+        "",
+        ad.port,
+        move txt,
+    ) catch { e => fail ServerError.new("can't build Bonjour service info: $e") }
+    info.enable_addr_auto()
+}
+
+/// Holds a running `mdns_sd.ServiceDaemon` handle and tracks the active advertisement.
+pub linear struct Advertiser {
+    priv daemon: mdns_sd.ServiceDaemon
+    priv fullname: Option<str>
+    priv current: Option<Advertisement>
+}
+
+pub fn Advertiser.from_daemon(move daemon: mdns_sd.ServiceDaemon) -> Advertiser {
+    Advertiser {
+        daemon
+        fullname: .None
+        current: .None
+    }
+}
+
+pub fn Advertiser.advertise(mut a: Advertiser, ad: Advertisement) needs { PlatformSys } fails { ServerError } {
+    if a.current is .Some(cur) && cur == ad {
+        return
+    }
+    a.withdraw()
+    let info = build_service_info(ad)?
+    let full = info.get_fullname().to_owned()
+    a.daemon.register(move info) catch { e => fail ServerError.new("can't register Bonjour service: $e") }
+    a.fullname = .Some(full)
+    a.current = .Some(ad.clone())
+}
+
+pub fn Advertiser.withdraw(mut a: Advertiser) {
+    let prev = std.mem.take(mut a.fullname)
+    if prev is .Some(full) {
+        if (try a.daemon.unregister(full)) is .Ok(ch) {
+            std.sync.Channel.release(move ch)
+        }
+    }
+    a.current = .None
+}
+
+pub fn Advertiser.shutdown(move a: Advertiser) {
+    let Advertiser { daemon, fullname, current } = move a
+    let _ = current
+    if fullname is .Some(full) {
+        if (try daemon.unregister(full)) is .Ok(ch) {
+            std.sync.Channel.release(move ch)
+        }
+    }
+    if (try daemon.shutdown()) is .Ok(ch) {
+        std.sync.Channel.release(move ch)
+    }
+    mdns_sd.ServiceDaemon.release(move daemon)
+}

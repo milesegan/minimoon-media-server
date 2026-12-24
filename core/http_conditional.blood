@@ -1,0 +1,142 @@
+namespace minimoon
+
+// Conditional requests and byte ranges (MMP v1 §6; RFC 9110 §13, §14).
+
+/// Whether an `If-None-Match` header matches `etag` using weak comparison (RFC 9110 §13.1.2).
+pub fn none_match(if_none_match: Option<str>, etag: str) -> bool {
+    let .Some(value) = if_none_match else { return false }
+    let ours = opaque_etag(etag)
+    let parts = value.split(",")
+    for part in parts {
+        let cand = part.trim()
+        if cand == "*" || opaque_etag(cand) == ours {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opaque_etag(tag: str) -> str {
+    let t = tag.trim()
+    if t.starts_with("W/") {
+        t[2..].clone()
+    } else {
+        t
+    }
+}
+
+/// Whether `If-Range` permits serving a range: only on a strong ETag match (dates always return false).
+pub fn if_range_allows(if_range: Option<str>, etag: str) -> bool {
+    let .Some(value) = if_range else { return true }
+    let v = value.trim()
+    if v.starts_with("W/") { return false }
+    v.starts_with("\"") && v == etag && !etag.starts_with("W/")
+}
+
+@derive(Copy, Eq, Show)
+pub enum RangeRequest {
+    Whole
+    Range { start: u64, end: u64 }
+    Unsatisfiable
+}
+
+/// Parses a single byte range (`bytes=a-b`, `bytes=a-`, `bytes=-n`).
+/// Multiple ranges or malformed values fall back to `.Whole` (RFC 9110 §14.2).
+pub fn parse_range(range_header: Option<str>, size: u64) -> RangeRequest {
+    let .Some(raw) = range_header else { return .Whole }
+    let value = raw.trim()
+    let eq_pos = value.find("=") catch { _ => return .Whole }
+    let unit = value[0..eq_pos].trim()
+    if !eq_ascii_ci(unit, "bytes") { return .Whole }
+    let specs_str = value[eq_pos + 1..].clone()
+    let specs_raw = specs_str.split(",")
+    let specs: Vec<str> = []
+    for s in specs_raw {
+        let t = s.trim()
+        if !t.is_empty() { specs.push(t) }
+    }
+    if specs.len() != 1 { return .Whole }
+    let spec = specs[0]
+    let dash = spec.find("-") catch { _ => return .Whole }
+    let first = spec[0..dash].trim()
+    let last = spec[dash + 1..].trim()
+    if first.is_empty() {
+        let suffix_opt: Option<u64> = try std.num.parse_u64(last)
+        let .Some(suffix) = suffix_opt else { return .Whole }
+        if suffix == 0 || size == 0 { return .Unsatisfiable }
+        let start = if suffix >= size { 0 } else { size - suffix }
+        return .Range { start, end: size - 1 }
+    }
+    let start_opt: Option<u64> = try std.num.parse_u64(first)
+    let .Some(start) = start_opt else { return .Whole }
+    let end: u64 = if last.is_empty() {
+        std.u64.MAX
+    } else {
+        let end_opt: Option<u64> = try std.num.parse_u64(last)
+        let .Some(e) = end_opt else { return .Whole }
+        if e < start { return .Whole }
+        e
+    }
+    if start >= size { return .Unsatisfiable }
+    let clamped = if end >= size { size - 1 } else { end }
+    .Range { start, end: clamped }
+}
+
+/// Whether `Accept-Encoding` permits gzip (ignoring `q=0`).
+pub fn accepts_gzip(accept_encoding: Option<str>) -> bool {
+    let .Some(hdr) = accept_encoding else { return false }
+    let parts = hdr.split(",")
+    for part in parts {
+        let semi = part.split(";")
+        if semi.is_empty() { continue }
+        let name = ascii_lower(semi[0].trim())
+        let refused = false
+        for i in 1..semi.len() {
+            let p = semi[i].trim()
+            if p.starts_with("q=") {
+                let qv = p[2..].trim()
+                if qv == "0" || qv == "0.0" || qv == "0.00" || qv == "0.000" {
+                    refused = true
+                }
+            }
+        }
+        if !refused && (name == "gzip" || name == "x-gzip" || name == "*") {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats a Unix timestamp in seconds as an IMF-fixdate HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`).
+pub fn format_http_date(unix_secs: i64) -> str {
+    let secs = if unix_secs < 0 { 0i64 } else { unix_secs }
+    let days = secs / 86400
+    let rem = secs % 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    // 1970-01-01 was Thursday (dow=4)
+    let dow = ((days + 4) % 7).to_u64()
+    let day_names: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let month_names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let dd = pad2(d)
+    let hh = pad2(hour.to_u64())
+    let mm = pad2(min.to_u64())
+    let ss = pad2(sec.to_u64())
+    "${day_names[dow]}, $dd ${month_names[m - 1]} $year $hh:$mm:$ss GMT"
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}

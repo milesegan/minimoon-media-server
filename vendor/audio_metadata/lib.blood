@@ -1,0 +1,72 @@
+namespace audio_metadata
+
+/// audio-metadata — audio metadata and properties reader for Blood.
+///
+/// Supports reading tags and audio properties from:
+/// - AAC (ADTS)
+/// - AIFF / AIFC
+/// - APE (Monkey's Audio)
+/// - FLAC
+/// - MP4 / M4A (AAC, ALAC, ALS, FLAC)
+/// - MPEG (MP1 / MP2 / MP3)
+/// - Musepack (SV4–SV8)
+/// - Ogg (Vorbis, Opus, Speex)
+/// - WAV (RIFF)
+/// - WavPack
+///
+/// Supported tag formats:
+/// - ID3v1 / ID3v1.1
+/// - ID3v2.2 / ID3v2.3 / ID3v2.4
+/// - APEv1 / APEv2
+/// - Vorbis Comments
+/// - MP4 iTunes-style ilst
+/// - RIFF INFO
+/// - AIFF Text Chunks
+pub const VERSION: str = "0.1.0"
+
+/// Read an audio buffer with an explicit `FileType` and `ParseOptions`.
+pub fn read_bytes_as(data: [u8], file_type: FileType, options: ParseOptions) -> TaggedFile fails { Error } {
+    match file_type {
+        .Aac => audio_metadata.aac.read(data, options)?.to_tagged_file()
+        .Aiff => audio_metadata.aiff.read(data, options)?.to_tagged_file()
+        .Ape => audio_metadata.ape.read(data, options)?.to_tagged_file()
+        .Flac => audio_metadata.flac.read(data, options)?.to_tagged_file()
+        .Mpeg => audio_metadata.mpeg.read(data, options)?.to_tagged_file()
+        .Mp4 => audio_metadata.mp4.read(data, options)?.to_tagged_file()
+        .Mpc => audio_metadata.mpc.read(data, options)?.to_tagged_file()
+        .Opus => audio_metadata.ogg.read_opus(data, options)?.to_tagged_file()
+        .Vorbis => audio_metadata.ogg.read_vorbis(data, options)?.to_tagged_file()
+        .Speex => audio_metadata.ogg.read_speex(data, options)?.to_tagged_file()
+        .Wav => audio_metadata.wav.read(data, options)?.to_tagged_file()
+        .WavPack => audio_metadata.wavpack.read(data, options)?.to_tagged_file()
+    }
+}
+
+/// Read tags and properties from a byte slice by guessing the file format from its contents.
+pub fn read_from_bytes(data: [u8]) -> TaggedFile fails { Error } {
+    read_from_bytes_with(data, ParseOptions.new())?
+}
+
+/// Read tags and properties from a byte slice with custom `ParseOptions`.
+pub fn read_from_bytes_with(data: [u8], options: ParseOptions) -> TaggedFile fails { Error } {
+    let .Some(ft) = guess_file_type_from_bytes(data, options.max_junk_bytes) else {
+        fail Error.unknown_format()
+    }
+    read_bytes_as(data, ft, options)?
+}
+
+/// Read tags and properties from a file path (infers format from extension, falling back to content sniffing).
+pub fn read_from_path(path: str) -> TaggedFile needs { std.sys.Fs } fails { Error } {
+    read_from_path_with(path, ParseOptions.new())?
+}
+
+/// Read tags and properties from a file path with custom `ParseOptions`.
+pub fn read_from_path_with(path: str, options: ParseOptions) -> TaggedFile needs { std.sys.Fs } fails { Error } {
+    let probe = Probe.open(path)?.with_options(options)
+    let resolved = if probe.file_type.is_none() || probe.file_type == .Some(.Vorbis) {
+        probe.guess_file_type()
+    } else {
+        probe
+    }
+    resolved.read()?
+}

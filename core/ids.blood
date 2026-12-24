@@ -1,0 +1,109 @@
+namespace minimoon
+
+priv const ITEM_TAG: u8 = 0
+priv const FOLDER_TAG: u8 = 1
+
+/// Generates a random RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
+pub fn new_uuid_v4() -> str needs { std.sys.Random } {
+    let fallback: Vec<u8> = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let raw: Vec<u8> = std.sys.Random.bytes(16) catch { _ => fallback.clone() }
+    let bytes: Vec<u8> = if raw.len() >= 16 { move raw } else { move fallback }
+    bytes[6] = (bytes[6] & 0x0Fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
+    format_uuid_bytes(bytes)
+}
+
+pub fn format_uuid_bytes(bytes: [u8]) -> str {
+    let hex = std.enc.hex_str(bytes)
+    if hex.len() < 32 {
+        return "00000000-0000-4000-8000-000000000000"
+    }
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// Parses a hyphenated UUID string into 16 bytes.
+pub fn parse_uuid_bytes(uuid_str: str) -> Option<[u8; 16]> {
+    if uuid_str.len() != 36 { return .None }
+    if uuid_str.byte(8) != '-' || uuid_str.byte(13) != '-' || uuid_str.byte(18) != '-' || uuid_str.byte(23) != '-' {
+        return .None
+    }
+    let compact = std.bytes.Bytes.with_capacity(32)
+    for i in 0..36u64 {
+        if i == 8 || i == 13 || i == 18 || i == 23 { continue }
+        compact.push_byte(uuid_str.byte(i))
+    }
+    let hex_s = compact.to_str() catch { _ => return .None }
+    let out: [u8; 16] = [0u8; 16]
+    let n = std.enc.hex_decode(hex_s, mut out) catch { _ => return .None }
+    if n != 16 { return .None }
+    .Some(out)
+}
+
+pub fn is_valid_uuid(s: str) -> bool {
+    parse_uuid_bytes(s).is_some()
+}
+
+priv fn hash_id(tag: u8, folder_uuid: str, path: str) -> str {
+    let h = std.crypto.Sha256.new()
+    if parse_uuid_bytes(folder_uuid) is .Some(ub) {
+        h.update(ub)
+    } else {
+        h.update(folder_uuid)
+    }
+    let tag_arr: [u8; 1] = [tag]
+    h.update(tag_arr)
+    h.update(path)
+    let digest = h.finish()
+    std.enc.base64_str(digest[0..12], .UrlNoPad)
+}
+
+/// Stable 96-bit base64url item id (MMP v1 §5).
+pub fn item_id(folder_uuid: str, path: str) -> str {
+    hash_id(ITEM_TAG, folder_uuid, path)
+}
+
+/// Stable 96-bit base64url folder id (MMP v1 §5).
+pub fn folder_id(folder_uuid: str, path: str) -> str {
+    hash_id(FOLDER_TAG, folder_uuid, path)
+}
+
+/// Weak content-derived ETag (`W/"<32 hex>"`, MMP v1 §5).
+pub fn weak_etag(body: [u8]) -> str {
+    let digest = std.crypto.sha256(body)
+    let hex = std.enc.hex_str(digest[0..16])
+    "W/\"$hex\""
+}
+
+/// Strong content ETag (`"<size>-<mtime ms>-<rev>"`, MMP v1 §6).
+pub fn content_etag(size: u64, mtime_ns: i64, rev: u64) -> str {
+    let ms = ns_to_ms(mtime_ns)
+    "\"$size-$ms-$rev\""
+}
+
+/// Milliseconds since Unix epoch (floor division, matching Rust `div_euclid`).
+pub fn ns_to_ms(ns: i64) -> i64 {
+    if ns >= 0 {
+        ns / 1_000_000i64
+    } else {
+        let q = ns / 1_000_000i64
+        let r = ns % 1_000_000i64
+        if r == 0 { q } else { q - 1i64 }
+    }
+}
+
+/// Splits an index path into `(dir, file_name)`.
+pub fn split_path(path: str) -> (str, str) {
+    let i: u64 = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return (path[0..i].clone(), path[i + 1..].clone())
+        }
+    }
+    ("", path.clone())
+}
+
+pub fn split_name(path: str) -> str {
+    let (_, name) = split_path(path)
+    name
+}

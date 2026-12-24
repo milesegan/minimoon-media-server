@@ -1,0 +1,619 @@
+namespace audio_metadata
+
+/// Describes how a TagType is supported in a given FileType.
+@derive(Copy, Eq, Hash, Show)
+pub enum TagSupport {
+    Unsupported
+    ReadOnly
+    ReadWrite
+}
+
+pub fn TagSupport.is_readable(s: TagSupport) -> bool {
+    s is .ReadOnly | .ReadWrite
+}
+
+pub fn TagSupport.is_writable(s: TagSupport) -> bool {
+    s is .ReadWrite
+}
+
+/// The format of a metadata tag.
+@derive(Copy, Eq, Hash, Show)
+pub enum TagType {
+    /// APEv1 or APEv2
+    Ape
+    /// ID3v1 / ID3v1.1
+    Id3v1
+    /// ID3v2.2 / ID3v2.3 / ID3v2.4
+    Id3v2
+    /// MP4 iTunes-style ilst atom
+    Mp4Ilst
+    /// Vorbis Comments (Ogg Vorbis, Opus, Speex, FLAC)
+    VorbisComments
+    /// RIFF INFO LIST (WAV)
+    RiffInfo
+    /// AIFF text chunks
+    AiffText
+}
+
+/// A generic representation of a tag item's key (matching audio-metadata ItemKey).
+@derive(Copy, Eq, Hash, Show)
+pub enum ItemKey {
+    // Titles
+    AlbumTitle
+    SetSubtitle
+    ShowName
+    ContentGroup
+    TrackTitle
+    TrackSubtitle
+
+    // Original names
+    OriginalAlbumTitle
+    OriginalArtist
+    OriginalLyricist
+
+    // Sorting
+    AlbumTitleSortOrder
+    AlbumArtistSortOrder
+    TrackTitleSortOrder
+    TrackArtistSortOrder
+    ShowNameSortOrder
+    ComposerSortOrder
+
+    // People & Organizations
+    AlbumArtist
+    AlbumArtists
+    TrackArtist
+    TrackArtists
+    Arranger
+    Writer
+    Composer
+    Conductor
+    Director
+    Engineer
+    Lyricist
+    MixDj
+    MixEngineer
+    MusicianCredits
+    Performer
+    Producer
+    Publisher
+    Label
+    InternetRadioStationName
+    InternetRadioStationOwner
+    Remixer
+
+    // Counts & Indexes
+    DiscNumber
+    DiscTotal
+    TrackNumber
+    TrackTotal
+    Popularimeter
+    ParentalAdvisory
+
+    // Dates
+    RecordingDate
+    Year
+    ReleaseDate
+    OriginalReleaseDate
+
+    // Identifiers
+    Isrc
+    Barcode
+    AcoustId
+    AcoustIdFingerprint
+    CatalogNumber
+    Work
+    Movement
+    MovementNumber
+    MovementTotal
+    ReleaseCountry
+
+    // MusicBrainz Identifiers
+    MusicBrainzRecordingId
+    MusicBrainzTrackId
+    MusicBrainzReleaseId
+    MusicBrainzReleaseGroupId
+    MusicBrainzArtistId
+    MusicBrainzReleaseArtistId
+    MusicBrainzWorkId
+
+    // Flags
+    FlagCompilation
+    FlagPodcast
+
+    // File Information
+    FileType
+    FileOwner
+    TaggingTime
+    Length
+    OriginalFileName
+    OriginalMediaType
+
+    // Encoder information
+    EncodedBy
+    EncoderSoftware
+    EncoderSettings
+    EncodingTime
+    ReplayGainAlbumGain
+    ReplayGainAlbumPeak
+    ReplayGainTrackGain
+    ReplayGainTrackPeak
+
+    // URLs
+    AudioFileUrl
+    AudioSourceUrl
+    CommercialInformationUrl
+    CopyrightUrl
+    TrackArtistUrl
+    RadioStationUrl
+    PaymentUrl
+    PublisherUrl
+
+    // Style
+    Genre
+    InitialKey
+    Color
+    Mood
+    Bpm
+    IntegerBpm
+
+    // Legal
+    CopyrightMessage
+    License
+
+    // Podcast
+    PodcastDescription
+    PodcastSeriesCategory
+    PodcastUrl
+    PodcastGlobalUniqueId
+    PodcastKeywords
+
+    // Miscellaneous
+    Comment
+    Description
+    Language
+    Script
+    Lyrics
+    UnsyncLyrics
+
+    // Vendor-specific
+    AppleXid
+    AppleId3v2ContentGroup
+}
+
+/// Map a format-specific key to an ItemKey (case-insensitive ASCII).
+pub fn ItemKey.from_key(tag_type: TagType, key: str) -> Option<ItemKey> {
+    match tag_type {
+        .AiffText => aiff_text_to_item_key(key)
+        .Ape => ape_to_item_key(key)
+        .Id3v2 => id3v2_to_item_key(key)
+        .Mp4Ilst => ilst_to_item_key(key)
+        .RiffInfo => riff_info_to_item_key(key)
+        .VorbisComments => vorbis_to_item_key(key)
+        .Id3v1 => .None
+    }
+}
+
+priv fn aiff_text_to_item_key(key: str) -> Option<ItemKey> {
+    let k = audio_metadata.internal.ascii_to_upper(key)
+    if k == "NAME" { return .Some(.TrackTitle) }
+    if k == "AUTH" { return .Some(.TrackArtist) }
+    if k == "(C) " { return .Some(.CopyrightMessage) }
+    if k == "COMM" || k == "ANNO" { return .Some(.Comment) }
+    .None
+}
+
+priv fn riff_info_to_item_key(key: str) -> Option<ItemKey> {
+    let k = audio_metadata.internal.ascii_to_upper(key)
+    if k == "IPRD" { return .Some(.AlbumTitle) }
+    if k == "INAM" { return .Some(.TrackTitle) }
+    if k == "IART" { return .Some(.TrackArtist) }
+    if k == "IWRI" { return .Some(.Writer) }
+    if k == "IMUS" { return .Some(.Composer) }
+    if k == "IPRO" { return .Some(.Producer) }
+    if k == "IPRT" || k == "ITRK" { return .Some(.TrackNumber) }
+    if k == "IFRM" { return .Some(.TrackTotal) }
+    if k == "IRTD" { return .Some(.Popularimeter) }
+    if k == "ICRD" { return .Some(.RecordingDate) }
+    if k == "TLEN" { return .Some(.Length) }
+    if k == "ISRF" { return .Some(.OriginalMediaType) }
+    if k == "ITCH" { return .Some(.EncodedBy) }
+    if k == "ISFT" { return .Some(.EncoderSoftware) }
+    if k == "IGNR" { return .Some(.Genre) }
+    if k == "ICOP" { return .Some(.CopyrightMessage) }
+    if k == "ICMT" { return .Some(.Comment) }
+    if k == "ILNG" { return .Some(.Language) }
+    if k == "ICNT" { return .Some(.ReleaseCountry) }
+    .None
+}
+
+priv fn ape_to_item_key(key: str) -> Option<ItemKey> {
+    let k = audio_metadata.internal.ascii_to_upper(key)
+    if k == "ALBUM" { return .Some(.AlbumTitle) }
+    if k == "DISCSUBTITLE" { return .Some(.SetSubtitle) }
+    if k == "GROUPING" { return .Some(.ContentGroup) }
+    if k == "TITLE" { return .Some(.TrackTitle) }
+    if k == "SUBTITLE" { return .Some(.TrackSubtitle) }
+    if k == "WORKTITLE" { return .Some(.Work) }
+    if k == "MOVEMENTNAME" { return .Some(.Movement) }
+    if k == "MOVEMENT" { return .Some(.MovementNumber) }
+    if k == "MOVEMENTTOTAL" { return .Some(.MovementTotal) }
+    if k == "RELEASECOUNTRY" { return .Some(.ReleaseCountry) }
+    if k == "ALBUMSORT" { return .Some(.AlbumTitleSortOrder) }
+    if k == "ALBUMARTISTSORT" { return .Some(.AlbumArtistSortOrder) }
+    if k == "TITLESORT" { return .Some(.TrackTitleSortOrder) }
+    if k == "ARTISTSORT" { return .Some(.TrackArtistSortOrder) }
+    if k == "ALBUM ARTIST" || k == "ALBUMARTIST" { return .Some(.AlbumArtist) }
+    if k == "ALBUMARTISTS" || k == "ALBUM ARTISTS" { return .Some(.AlbumArtists) }
+    if k == "ARTIST" { return .Some(.TrackArtist) }
+    if k == "ARTISTS" { return .Some(.TrackArtists) }
+    if k == "ARRANGER" { return .Some(.Arranger) }
+    if k == "WRITER" { return .Some(.Writer) }
+    if k == "COMPOSER" { return .Some(.Composer) }
+    if k == "CONDUCTOR" { return .Some(.Conductor) }
+    if k == "DIRECTOR" { return .Some(.Director) }
+    if k == "ENGINEER" { return .Some(.Engineer) }
+    if k == "LYRICIST" { return .Some(.Lyricist) }
+    if k == "DJMIXER" { return .Some(.MixDj) }
+    if k == "MIXER" { return .Some(.MixEngineer) }
+    if k == "PERFORMER" { return .Some(.Performer) }
+    if k == "PRODUCER" { return .Some(.Producer) }
+    if k == "LABEL" { return .Some(.Label) }
+    if k == "MIXARTIST" { return .Some(.Remixer) }
+    if k == "DISC" { return .Some(.DiscNumber) }
+    if k == "TRACK" { return .Some(.TrackNumber) }
+    if k == "YEAR" { return .Some(.RecordingDate) }
+    if k == "ORIGINALYEAR" { return .Some(.OriginalReleaseDate) }
+    if k == "RELEASEDATE" { return .Some(.ReleaseDate) }
+    if k == "ISRC" { return .Some(.Isrc) }
+    if k == "BARCODE" { return .Some(.Barcode) }
+    if k == "ACOUSTID_ID" { return .Some(.AcoustId) }
+    if k == "ACOUSTID_FINGERPRINT" { return .Some(.AcoustIdFingerprint) }
+    if k == "CATALOGNUMBER" { return .Some(.CatalogNumber) }
+    if k == "COMPILATION" { return .Some(.FlagCompilation) }
+    if k == "MEDIA" { return .Some(.OriginalMediaType) }
+    if k == "ENCODEDBY" { return .Some(.EncodedBy) }
+    if k == "REPLAYGAIN_ALBUM_GAIN" { return .Some(.ReplayGainAlbumGain) }
+    if k == "REPLAYGAIN_ALBUM_PEAK" { return .Some(.ReplayGainAlbumPeak) }
+    if k == "REPLAYGAIN_TRACK_GAIN" { return .Some(.ReplayGainTrackGain) }
+    if k == "REPLAYGAIN_TRACK_PEAK" { return .Some(.ReplayGainTrackPeak) }
+    if k == "GENRE" { return .Some(.Genre) }
+    if k == "COLOR" { return .Some(.Color) }
+    if k == "MOOD" { return .Some(.Mood) }
+    if k == "COPYRIGHT" { return .Some(.CopyrightMessage) }
+    if k == "COMMENT" { return .Some(.Comment) }
+    if k == "LANGUAGE" { return .Some(.Language) }
+    if k == "SCRIPT" { return .Some(.Script) }
+    if k == "LYRICS" { return .Some(.Lyrics) }
+    if k == "UNSYNCHEDLYRICS" { return .Some(.UnsyncLyrics) }
+    if k == "MUSICBRAINZ_TRACKID" { return .Some(.MusicBrainzRecordingId) }
+    if k == "MUSICBRAINZ_RELEASETRACKID" { return .Some(.MusicBrainzTrackId) }
+    if k == "MUSICBRAINZ_ALBUMID" { return .Some(.MusicBrainzReleaseId) }
+    if k == "MUSICBRAINZ_RELEASEGROUPID" { return .Some(.MusicBrainzReleaseGroupId) }
+    if k == "MUSICBRAINZ_ARTISTID" { return .Some(.MusicBrainzArtistId) }
+    if k == "MUSICBRAINZ_ALBUMARTISTID" { return .Some(.MusicBrainzReleaseArtistId) }
+    if k == "MUSICBRAINZ_WORKID" { return .Some(.MusicBrainzWorkId) }
+    .None
+}
+
+priv fn id3v2_to_item_key(key: str) -> Option<ItemKey> {
+    let k = audio_metadata.internal.ascii_to_upper(key)
+    if k == "TALB" { return .Some(.AlbumTitle) }
+    if k == "TSST" { return .Some(.SetSubtitle) }
+    if k == "TIT1" { return .Some(.ContentGroup) }
+    if k == "GRP1" { return .Some(.AppleId3v2ContentGroup) }
+    if k == "TIT2" { return .Some(.TrackTitle) }
+    if k == "TIT3" { return .Some(.TrackSubtitle) }
+    if k == "TOAL" { return .Some(.OriginalAlbumTitle) }
+    if k == "TOPE" { return .Some(.OriginalArtist) }
+    if k == "TOLY" { return .Some(.OriginalLyricist) }
+    if k == "TSOA" { return .Some(.AlbumTitleSortOrder) }
+    if k == "TSO2" { return .Some(.AlbumArtistSortOrder) }
+    if k == "TSOT" { return .Some(.TrackTitleSortOrder) }
+    if k == "TSOP" { return .Some(.TrackArtistSortOrder) }
+    if k == "TSOC" { return .Some(.ComposerSortOrder) }
+    if k == "TPE2" || k == "ALBUMARTIST" || k == "ALBUM ARTIST" { return .Some(.AlbumArtist) }
+    if k == "ALBUMARTISTS" || k == "ALBUM ARTISTS" { return .Some(.AlbumArtists) }
+    if k == "TPE1" { return .Some(.TrackArtist) }
+    if k == "ARTISTS" { return .Some(.TrackArtists) }
+    if k == "TEXT" { return .Some(.Lyricist) }
+    if k == "TCOM" { return .Some(.Composer) }
+    if k == "TPE3" { return .Some(.Conductor) }
+    if k == "DIRECTOR" { return .Some(.Director) }
+    if k == "TMCL" { return .Some(.MusicianCredits) }
+    if k == "TPUB" { return .Some(.Publisher) }
+    if k == "TRSN" { return .Some(.InternetRadioStationName) }
+    if k == "TRSO" { return .Some(.InternetRadioStationOwner) }
+    if k == "TPE4" { return .Some(.Remixer) }
+    if k == "TPOS" { return .Some(.DiscNumber) }
+    if k == "TRCK" { return .Some(.TrackNumber) }
+    if k == "POPM" { return .Some(.Popularimeter) }
+    if k == "ITUNESADVISORY" { return .Some(.ParentalAdvisory) }
+    if k == "TDRC" { return .Some(.RecordingDate) }
+    if k == "TDOR" { return .Some(.OriginalReleaseDate) }
+    if k == "TSRC" { return .Some(.Isrc) }
+    if k == "BARCODE" { return .Some(.Barcode) }
+    if k == "ACOUSTID ID" { return .Some(.AcoustId) }
+    if k == "ACOUSTID FINGERPRINT" { return .Some(.AcoustIdFingerprint) }
+    if k == "CATALOGNUMBER" { return .Some(.CatalogNumber) }
+    if k == "WORK" { return .Some(.Work) }
+    if k == "MVNM" { return .Some(.Movement) }
+    if k == "MVIN" { return .Some(.MovementNumber) }
+    if k == "TCMP" { return .Some(.FlagCompilation) }
+    if k == "PCST" { return .Some(.FlagPodcast) }
+    if k == "TFLT" { return .Some(.FileType) }
+    if k == "TOWN" { return .Some(.FileOwner) }
+    if k == "TDTG" { return .Some(.TaggingTime) }
+    if k == "TLEN" { return .Some(.Length) }
+    if k == "TOFN" { return .Some(.OriginalFileName) }
+    if k == "TMED" { return .Some(.OriginalMediaType) }
+    if k == "TENC" { return .Some(.EncodedBy) }
+    if k == "TSSE" { return .Some(.EncoderSettings) }
+    if k == "TDEN" { return .Some(.EncodingTime) }
+    if k == "REPLAYGAIN_ALBUM_GAIN" { return .Some(.ReplayGainAlbumGain) }
+    if k == "REPLAYGAIN_ALBUM_PEAK" { return .Some(.ReplayGainAlbumPeak) }
+    if k == "REPLAYGAIN_TRACK_GAIN" { return .Some(.ReplayGainTrackGain) }
+    if k == "REPLAYGAIN_TRACK_PEAK" { return .Some(.ReplayGainTrackPeak) }
+    if k == "WOAF" { return .Some(.AudioFileUrl) }
+    if k == "WOAS" { return .Some(.AudioSourceUrl) }
+    if k == "WCOM" { return .Some(.CommercialInformationUrl) }
+    if k == "WCOP" { return .Some(.CopyrightUrl) }
+    if k == "WOAR" { return .Some(.TrackArtistUrl) }
+    if k == "WORS" { return .Some(.RadioStationUrl) }
+    if k == "WPAY" { return .Some(.PaymentUrl) }
+    if k == "WPUB" { return .Some(.PublisherUrl) }
+    if k == "TCON" { return .Some(.Genre) }
+    if k == "TKEY" { return .Some(.InitialKey) }
+    if k == "COLOR" { return .Some(.Color) }
+    if k == "TMOO" { return .Some(.Mood) }
+    if k == "TBPM" { return .Some(.IntegerBpm) }
+    if k == "TCOP" { return .Some(.CopyrightMessage) }
+    if k == "TDES" { return .Some(.PodcastDescription) }
+    if k == "TCAT" { return .Some(.PodcastSeriesCategory) }
+    if k == "WFED" { return .Some(.PodcastUrl) }
+    if k == "TDRL" { return .Some(.ReleaseDate) }
+    if k == "TGID" { return .Some(.PodcastGlobalUniqueId) }
+    if k == "TKWD" { return .Some(.PodcastKeywords) }
+    if k == "COMM" { return .Some(.Comment) }
+    if k == "TLAN" { return .Some(.Language) }
+    if k == "USLT" { return .Some(.Lyrics) }
+    if k == "MUSICBRAINZ RELEASE TRACK ID" { return .Some(.MusicBrainzTrackId) }
+    if k == "MUSICBRAINZ ALBUM ID" { return .Some(.MusicBrainzReleaseId) }
+    if k == "MUSICBRAINZ RELEASE GROUP ID" { return .Some(.MusicBrainzReleaseGroupId) }
+    if k == "MUSICBRAINZ ARTIST ID" { return .Some(.MusicBrainzArtistId) }
+    if k == "MUSICBRAINZ ALBUM ARTIST ID" { return .Some(.MusicBrainzReleaseArtistId) }
+    if k == "MUSICBRAINZ WORK ID" { return .Some(.MusicBrainzWorkId) }
+    if k == "MUSICBRAINZ ALBUM RELEASE COUNTRY" { return .Some(.ReleaseCountry) }
+    .None
+}
+
+priv fn ilst_to_item_key(key: str) -> Option<ItemKey> {
+    let k = audio_metadata.internal.ascii_to_lower(key)
+    if k == "\u{00a9}alb" { return .Some(.AlbumTitle) }
+    if k == "----:com.apple.itunes:discsubtitle" { return .Some(.SetSubtitle) }
+    if k == "tvsh" { return .Some(.ShowName) }
+    if k == "\u{00a9}grp" { return .Some(.ContentGroup) }
+    if k == "\u{00a9}nam" { return .Some(.TrackTitle) }
+    if k == "----:com.apple.itunes:subtitle" { return .Some(.TrackSubtitle) }
+    if k == "\u{00a9}wrk" { return .Some(.Work) }
+    if k == "\u{00a9}mvn" { return .Some(.Movement) }
+    if k == "\u{00a9}mvi" { return .Some(.MovementNumber) }
+    if k == "\u{00a9}mvc" { return .Some(.MovementTotal) }
+    if k == "soal" { return .Some(.AlbumTitleSortOrder) }
+    if k == "soaa" { return .Some(.AlbumArtistSortOrder) }
+    if k == "sonm" { return .Some(.TrackTitleSortOrder) }
+    if k == "soar" { return .Some(.TrackArtistSortOrder) }
+    if k == "sosn" { return .Some(.ShowNameSortOrder) }
+    if k == "soco" { return .Some(.ComposerSortOrder) }
+    if k == "aart" { return .Some(.AlbumArtist) }
+    if k == "----:com.apple.itunes:albumartists" { return .Some(.AlbumArtists) }
+    if k == "\u{00a9}art" { return .Some(.TrackArtist) }
+    if k == "----:com.apple.itunes:artists" { return .Some(.TrackArtists) }
+    if k == "\u{00a9}wrt" { return .Some(.Composer) }
+    if k == "\u{00a9}dir" { return .Some(.Director) }
+    if k == "----:com.apple.itunes:conductor" { return .Some(.Conductor) }
+    if k == "----:com.apple.itunes:engineer" { return .Some(.Engineer) }
+    if k == "----:com.apple.itunes:lyricist" { return .Some(.Lyricist) }
+    if k == "----:com.apple.itunes:djmixer" { return .Some(.MixDj) }
+    if k == "----:com.apple.itunes:mixer" { return .Some(.MixEngineer) }
+    if k == "----:com.apple.itunes:producer" { return .Some(.Producer) }
+    if k == "----:com.apple.itunes:label" { return .Some(.Label) }
+    if k == "----:com.apple.itunes:remixer" { return .Some(.Remixer) }
+    if k == "disk" { return .Some(.DiscNumber) }
+    if k == "trkn" { return .Some(.TrackNumber) }
+    if k == "rate" { return .Some(.Popularimeter) }
+    if k == "rtng" { return .Some(.ParentalAdvisory) }
+    if k == "\u{00a9}day" { return .Some(.RecordingDate) }
+    if k == "----:com.apple.itunes:originaldate" { return .Some(.OriginalReleaseDate) }
+    if k == "----:com.apple.itunes:releasedate" { return .Some(.ReleaseDate) }
+    if k == "----:com.apple.itunes:isrc" { return .Some(.Isrc) }
+    if k == "----:com.apple.itunes:barcode" { return .Some(.Barcode) }
+    if k == "----:com.apple.itunes:acoustid id" { return .Some(.AcoustId) }
+    if k == "----:com.apple.itunes:acoustid fingerprint" { return .Some(.AcoustIdFingerprint) }
+    if k == "----:com.apple.itunes:catalognumber" { return .Some(.CatalogNumber) }
+    if k == "cpil" { return .Some(.FlagCompilation) }
+    if k == "pcst" { return .Some(.FlagPodcast) }
+    if k == "----:com.apple.itunes:media" { return .Some(.OriginalMediaType) }
+    if k == "\u{00a9}enc" { return .Some(.EncodedBy) }
+    if k == "\u{00a9}too" { return .Some(.EncoderSoftware) }
+    if k == "\u{00a9}gen" { return .Some(.Genre) }
+    if k == "----:com.apple.itunes:color" { return .Some(.Color) }
+    if k == "----:com.apple.itunes:mood" { return .Some(.Mood) }
+    if k == "tmpo" { return .Some(.IntegerBpm) }
+    if k == "----:com.apple.itunes:bpm" { return .Some(.Bpm) }
+    if k == "----:com.apple.itunes:initialkey" { return .Some(.InitialKey) }
+    if k == "----:com.apple.itunes:replaygain_album_gain" { return .Some(.ReplayGainAlbumGain) }
+    if k == "----:com.apple.itunes:replaygain_album_peak" { return .Some(.ReplayGainAlbumPeak) }
+    if k == "----:com.apple.itunes:replaygain_track_gain" { return .Some(.ReplayGainTrackGain) }
+    if k == "----:com.apple.itunes:replaygain_track_peak" { return .Some(.ReplayGainTrackPeak) }
+    if k == "cprt" { return .Some(.CopyrightMessage) }
+    if k == "----:com.apple.itunes:license" { return .Some(.License) }
+    if k == "ldes" { return .Some(.PodcastDescription) }
+    if k == "catg" { return .Some(.PodcastSeriesCategory) }
+    if k == "purl" { return .Some(.PodcastUrl) }
+    if k == "egid" { return .Some(.PodcastGlobalUniqueId) }
+    if k == "keyw" { return .Some(.PodcastKeywords) }
+    if k == "\u{00a9}cmt" { return .Some(.Comment) }
+    if k == "desc" { return .Some(.Description) }
+    if k == "----:com.apple.itunes:language" { return .Some(.Language) }
+    if k == "----:com.apple.itunes:script" { return .Some(.Script) }
+    if k == "\u{00a9}lyr" { return .Some(.Lyrics) }
+    if k == "xid " { return .Some(.AppleXid) }
+    if k == "----:com.apple.itunes:musicbrainz track id" { return .Some(.MusicBrainzRecordingId) }
+    if k == "----:com.apple.itunes:musicbrainz release track id" { return .Some(.MusicBrainzTrackId) }
+    if k == "----:com.apple.itunes:musicbrainz album id" { return .Some(.MusicBrainzReleaseId) }
+    if k == "----:com.apple.itunes:musicbrainz release group id" { return .Some(.MusicBrainzReleaseGroupId) }
+    if k == "----:com.apple.itunes:musicbrainz artist id" { return .Some(.MusicBrainzArtistId) }
+    if k == "----:com.apple.itunes:musicbrainz album artist id" { return .Some(.MusicBrainzReleaseArtistId) }
+    if k == "----:com.apple.itunes:musicbrainz work id" { return .Some(.MusicBrainzWorkId) }
+    if k == "----:com.apple.itunes:musicbrainz album release country" { return .Some(.ReleaseCountry) }
+    .None
+}
+
+priv fn vorbis_to_item_key(key: str) -> Option<ItemKey> {
+    let k = audio_metadata.internal.ascii_to_upper(key)
+    if k == "ALBUM" { return .Some(.AlbumTitle) }
+    if k == "DISCSUBTITLE" { return .Some(.SetSubtitle) }
+    if k == "GROUPING" { return .Some(.ContentGroup) }
+    if k == "TITLE" { return .Some(.TrackTitle) }
+    if k == "SUBTITLE" { return .Some(.TrackSubtitle) }
+    if k == "WORK" { return .Some(.Work) }
+    if k == "MOVEMENTNAME" { return .Some(.Movement) }
+    if k == "MOVEMENT" { return .Some(.MovementNumber) }
+    if k == "MOVEMENTTOTAL" { return .Some(.MovementTotal) }
+    if k == "RELEASECOUNTRY" { return .Some(.ReleaseCountry) }
+    if k == "ALBUMSORT" { return .Some(.AlbumTitleSortOrder) }
+    if k == "ALBUMARTISTSORT" { return .Some(.AlbumArtistSortOrder) }
+    if k == "TITLESORT" { return .Some(.TrackTitleSortOrder) }
+    if k == "ARTISTSORT" { return .Some(.TrackArtistSortOrder) }
+    if k == "ALBUMARTIST" || k == "ALBUM ARTIST" { return .Some(.AlbumArtist) }
+    if k == "ALBUMARTISTS" || k == "ALBUM ARTISTS" { return .Some(.AlbumArtists) }
+    if k == "ARTIST" { return .Some(.TrackArtist) }
+    if k == "ARTISTS" { return .Some(.TrackArtists) }
+    if k == "ARRANGER" { return .Some(.Arranger) }
+    if k == "AUTHOR" || k == "WRITER" { return .Some(.Writer) }
+    if k == "COMPOSER" { return .Some(.Composer) }
+    if k == "CONDUCTOR" { return .Some(.Conductor) }
+    if k == "DIRECTOR" { return .Some(.Director) }
+    if k == "ENGINEER" { return .Some(.Engineer) }
+    if k == "LYRICIST" { return .Some(.Lyricist) }
+    if k == "DJMIXER" { return .Some(.MixDj) }
+    if k == "MIXER" { return .Some(.MixEngineer) }
+    if k == "PERFORMER" { return .Some(.Performer) }
+    if k == "PRODUCER" { return .Some(.Producer) }
+    if k == "PUBLISHER" { return .Some(.Publisher) }
+    if k == "LABEL" || k == "ORGANIZATION" { return .Some(.Label) }
+    if k == "REMIXER" || k == "MIXARTIST" { return .Some(.Remixer) }
+    if k == "DISCNUMBER" { return .Some(.DiscNumber) }
+    if k == "DISCTOTAL" || k == "TOTALDISCS" { return .Some(.DiscTotal) }
+    if k == "TRACKNUMBER" { return .Some(.TrackNumber) }
+    if k == "TRACKTOTAL" || k == "TOTALTRACKS" { return .Some(.TrackTotal) }
+    if k == "RATING" { return .Some(.Popularimeter) }
+    if k == "DATE" { return .Some(.RecordingDate) }
+    if k == "YEAR" { return .Some(.Year) }
+    if k == "ORIGINALDATE" || k == "ORIGINALYEAR" { return .Some(.OriginalReleaseDate) }
+    if k == "RELEASEDATE" { return .Some(.ReleaseDate) }
+    if k == "ISRC" { return .Some(.Isrc) }
+    if k == "BARCODE" { return .Some(.Barcode) }
+    if k == "ACOUSTID_ID" { return .Some(.AcoustId) }
+    if k == "ACOUSTID_FINGERPRINT" { return .Some(.AcoustIdFingerprint) }
+    if k == "CATALOGNUMBER" { return .Some(.CatalogNumber) }
+    if k == "COMPILATION" { return .Some(.FlagCompilation) }
+    if k == "MEDIA" { return .Some(.OriginalMediaType) }
+    if k == "ENCODEDBY" || k == "ENCODED-BY" || k == "ENCODED_BY" { return .Some(.EncodedBy) }
+    if k == "ENCODER" { return .Some(.EncoderSoftware) }
+    if k == "ENCODING" || k == "ENCODERSETTINGS" { return .Some(.EncoderSettings) }
+    if k == "REPLAYGAIN_ALBUM_GAIN" { return .Some(.ReplayGainAlbumGain) }
+    if k == "REPLAYGAIN_ALBUM_PEAK" { return .Some(.ReplayGainAlbumPeak) }
+    if k == "REPLAYGAIN_TRACK_GAIN" { return .Some(.ReplayGainTrackGain) }
+    if k == "REPLAYGAIN_TRACK_PEAK" { return .Some(.ReplayGainTrackPeak) }
+    if k == "GENRE" { return .Some(.Genre) }
+    if k == "COLOR" { return .Some(.Color) }
+    if k == "MOOD" { return .Some(.Mood) }
+    if k == "BPM" { return .Some(.Bpm) }
+    if k == "INITIALKEY" || k == "KEY" { return .Some(.InitialKey) }
+    if k == "COPYRIGHT" { return .Some(.CopyrightMessage) }
+    if k == "LICENSE" { return .Some(.License) }
+    if k == "COMMENT" { return .Some(.Comment) }
+    if k == "DESCRIPTION" { return .Some(.Description) }
+    if k == "LANGUAGE" { return .Some(.Language) }
+    if k == "SCRIPT" { return .Some(.Script) }
+    if k == "LYRICS" { return .Some(.Lyrics) }
+    if k == "UNSYNCEDLYRICS" { return .Some(.UnsyncLyrics) }
+    if k == "MUSICBRAINZ_TRACKID" { return .Some(.MusicBrainzRecordingId) }
+    if k == "MUSICBRAINZ_RELEASETRACKID" { return .Some(.MusicBrainzTrackId) }
+    if k == "MUSICBRAINZ_ALBUMID" { return .Some(.MusicBrainzReleaseId) }
+    if k == "MUSICBRAINZ_RELEASEGROUPID" { return .Some(.MusicBrainzReleaseGroupId) }
+    if k == "MUSICBRAINZ_ARTISTID" { return .Some(.MusicBrainzArtistId) }
+    if k == "MUSICBRAINZ_ALBUMARTISTID" { return .Some(.MusicBrainzReleaseArtistId) }
+    if k == "MUSICBRAINZ_WORKID" { return .Some(.MusicBrainzWorkId) }
+    .None
+}
+
+/// Represents a tag item's value.
+@derive(Eq, Hash, Show)
+pub enum ItemValue {
+    /// UTF-8 encoded text
+    Text { value: str }
+    /// UTF-8 encoded locator (URL / external info)
+    Locator { value: str }
+    /// Raw binary data
+    Binary { value: Vec<u8> }
+}
+
+pub fn ItemValue.text(v: ItemValue) -> Option<str> {
+    match v {
+        .Text { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn ItemValue.locator(v: ItemValue) -> Option<str> {
+    match v {
+        .Locator { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn ItemValue.binary_view(v: view ItemValue) -> Option<[u8]> from { v } {
+    match v {
+        .Binary { value } => .Some(value.view_of())
+        _ => .None
+    }
+}
+
+pub fn ItemValue.is_empty(v: ItemValue) -> bool {
+    match v {
+        .Text { value } => value.is_empty()
+        .Locator { value } => value.is_empty()
+        .Binary { value } => value.is_empty()
+    }
+}
+
+/// Default unknown ISO-639-2 language code (`"XXX"`).
+pub const UNKNOWN_LANGUAGE: [u8; 3] = ['X', 'X', 'X']
+
+/// Represents a generic tag item (key, value, optional language and description).
+@derive(Eq, Hash, Show)
+pub struct TagItem {
+    pub lang: [u8; 3] = UNKNOWN_LANGUAGE
+    pub description: str = ""
+    pub item_key: ItemKey
+    pub item_value: ItemValue
+}
+
+pub fn TagItem.new(item_key: ItemKey, move item_value: ItemValue) -> TagItem {
+    TagItem { item_key, item_value }
+}
+
+pub fn TagItem.text(item_key: ItemKey, text: str) -> TagItem {
+    TagItem { item_key, item_value: .Text { value: text.clone() } }
+}
+
+pub fn TagItem.locator(item_key: ItemKey, url: str) -> TagItem {
+    TagItem { item_key, item_value: .Locator { value: url.clone() } }
+}
+
+pub fn TagItem.binary(item_key: ItemKey, move data: Vec<u8>) -> TagItem {
+    TagItem { item_key, item_value: .Binary { value: data } }
+}

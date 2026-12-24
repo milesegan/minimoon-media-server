@@ -1,0 +1,382 @@
+namespace audio_metadata.internal
+
+/// Decoded text result with metadata about bytes consumed and BOM.
+@derive(Eq, Show)
+pub struct DecodeTextResult {
+    pub content: str = ""
+    pub bytes_read: u64 = 0
+    pub bom: [u8; 2] = [0, 0]
+}
+
+pub fn DecodeTextResult.text_or_none(move r: DecodeTextResult) -> Option<str> {
+    if r.content.is_empty() {
+        return .None
+    }
+    .Some(r.content)
+}
+
+/// Options controlling text decoding.
+@derive(Copy, Eq, Show)
+pub struct TextDecodeOptions {
+    pub encoding: audio_metadata.TextEncoding = .UTF8
+    pub terminated: bool = false
+    pub bom: [u8; 2] = [0, 0]
+}
+
+pub fn TextDecodeOptions.new() -> TextDecodeOptions {
+    TextDecodeOptions {}
+}
+
+pub fn TextDecodeOptions.with_encoding(options: TextDecodeOptions, encoding: audio_metadata.TextEncoding) -> TextDecodeOptions {
+    TextDecodeOptions { encoding, ..options }
+}
+
+pub fn TextDecodeOptions.with_terminated(options: TextDecodeOptions, terminated: bool) -> TextDecodeOptions {
+    TextDecodeOptions { terminated, ..options }
+}
+
+pub fn TextDecodeOptions.with_bom(options: TextDecodeOptions, bom: [u8; 2]) -> TextDecodeOptions {
+    TextDecodeOptions { bom, ..options }
+}
+
+/// Push a validated Unicode scalar value (`std.text.Char`) onto a UTF-8 byte buffer.
+pub fn push_codepoint(mut out: std.bytes.Bytes, cp: std.text.Char) {
+    let v: u32 = cp
+    if v < 0x80 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x800 {
+        out.push_byte((0xC0 | (v >> 6)).to_u8())
+        out.push_byte((0x80 | (v & 0x3F)).to_u8())
+    } else if v < 0x10000 {
+        out.push_byte((0xE0 | (v >> 12)).to_u8())
+        out.push_byte((0x80 | ((v >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (v & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (v >> 18)).to_u8())
+        out.push_byte((0x80 | ((v >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((v >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (v & 0x3F)).to_u8())
+    }
+}
+
+/// Strip trailing NUL bytes from a slice.
+pub fn trim_end_null_bytes(bytes: [u8]) -> [u8] from { bytes } {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == 0 {
+        end -= 1
+    }
+    bytes[..end]
+}
+
+/// Decode ISO-8859-1 (Latin-1) bytes into UTF-8 string, trimming trailing NULs.
+pub fn latin1_decode(bytes: [u8]) -> str {
+    let trimmed = trim_end_null_bytes(bytes)
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed[i]
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xC0 | (b >> 6))
+            out.push_byte(0x80 | (b & 0x3F))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode UTF-8 bytes into a string, trimming trailing NULs.
+pub fn utf8_decode(bytes: [u8]) -> str fails { audio_metadata.Error } {
+    let trimmed = trim_end_null_bytes(bytes)
+    try {
+        std.bytes.to_str(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail audio_metadata.Error.text_decode("Expected a UTF-8 string")
+    }
+}
+
+/// Byte order and embedded-BOM behavior for UTF-16 decoding.
+@derive(Copy, Eq, Show)
+pub enum Utf16Order {
+    /// Big-endian without embedded BOM switching (RFC 2781 UTF-16BE).
+    Be
+    /// Big-endian with ID3v2 embedded BOM switching.
+    BeWithBom
+    /// Little-endian with ID3v2 embedded BOM switching.
+    LeWithBom
+}
+
+/// Decode UTF-16 code units into a UTF-8 string using the given byte-order mode.
+pub fn utf16_decode_bytes_ordered(bytes: [u8], order: Utf16Order) -> str fails { audio_metadata.Error } {
+    if bytes.is_empty() {
+        return ""
+    }
+    if bytes.len() % 2 != 0 {
+        fail audio_metadata.Error.text_decode("UTF-16 string has an odd length")
+    }
+    let pairs = bytes.len() / 2
+    let words: Vec<u16> = Vec.with_capacity(pairs)
+    let allow_bom_switch = !(order is .Be)
+    let be = !(order is .LeWithBom)
+    for i in 0..pairs {
+        let off = i * 2
+        let b0 = bytes[off]
+        let b1 = bytes[off + 1]
+        if allow_bom_switch {
+            if b0 == 0xFE && b1 == 0xFF {
+                be = true
+                continue
+            }
+            if b0 == 0xFF && b1 == 0xFE {
+                be = false
+                continue
+            }
+        }
+        let w: u16 = if be {
+            (b0.to_u16() << 8) | b1.to_u16()
+        } else {
+            b0.to_u16() | (b1.to_u16() << 8)
+        }
+        words.push(w)
+    }
+    utf16_decode_words(words.view_of())?
+}
+
+/// Decode UTF-16 code units (big-endian or little-endian) into a UTF-8 string (filtering embedded BOMs).
+pub fn utf16_decode_bytes(bytes: [u8], big_endian: bool) -> str fails { audio_metadata.Error } {
+    utf16_decode_bytes_ordered(bytes, if big_endian { .BeWithBom } else { .LeWithBom })?
+}
+
+pub fn utf16_decode_words(words: [u16]) -> str fails { audio_metadata.Error } {
+    let end = words.len()
+    while end > 0 && words[end - 1] == 0 {
+        end -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end * 2)
+    let i: u64 = 0
+    while i < end {
+        let w = words[i]
+        i += 1
+        if w >= 0xD800 && w <= 0xDBFF {
+            if i >= end {
+                fail audio_metadata.Error.text_decode("Given an invalid UTF-16 string")
+            }
+            let low = words[i]
+            if low < 0xDC00 || low > 0xDFFF {
+                fail audio_metadata.Error.text_decode("Given an invalid UTF-16 string")
+            }
+            i += 1
+            let cp: u32 = 0x10000 + (((w - 0xD800).to_u32() << 10) | (low - 0xDC00).to_u32())
+            let .Some(ch) = std.text.Char.check(cp) else {
+                fail audio_metadata.Error.text_decode("Given an invalid UTF-16 string")
+            }
+            push_codepoint(mut out, ch)
+        } else if w >= 0xDC00 && w <= 0xDFFF {
+            fail audio_metadata.Error.text_decode("Given an invalid UTF-16 string")
+        } else {
+            let .Some(ch) = std.text.Char.check(w.to_u32()) else {
+                fail audio_metadata.Error.text_decode("Given an invalid UTF-16 string")
+            }
+            push_codepoint(mut out, ch)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail audio_metadata.Error.text_decode("Given an invalid UTF-16 string")
+    }
+}
+
+/// Read up to the encoding-specific NUL terminator. Returns `(raw_bytes_before_nul, terminator_len)`.
+pub fn read_to_terminator(mut c: Cursor, data: [u8], encoding: audio_metadata.TextEncoding) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let term_len: u64 = 0
+    match encoding {
+        .Latin1 | .UTF8 => {
+            while !c.is_empty() && c.pos < data.len() {
+                let b = data[c.pos]
+                c.pos += 1
+                if b == 0 {
+                    term_len = 1
+                    break
+                }
+                out.push(b)
+            }
+        }
+        .UTF16 | .UTF16BE => {
+            while c.remaining() >= 2 && c.pos + 2 <= data.len() {
+                let b1 = data[c.pos]
+                let b2 = data[c.pos + 1]
+                c.pos += 2
+                if b1 == 0 && b2 == 0 {
+                    term_len = 2
+                    break
+                }
+                out.push(b1)
+                out.push(b2)
+            }
+            if term_len == 0 && !c.is_empty() && c.pos < data.len() {
+                out.push(data[c.pos])
+                c.pos += 1
+            }
+        }
+    }
+    (out, term_len)
+}
+
+/// Decode text from a cursor according to `TextDecodeOptions`.
+pub fn decode_text(mut c: Cursor, data: [u8], options: TextDecodeOptions) -> DecodeTextResult fails { audio_metadata.Error } {
+    let raw_bytes: Vec<u8> = []
+    let bytes_read: u64 = 0
+    if options.terminated {
+        let pair = read_to_terminator(mut c, data, options.encoding)
+        let bytes = pair.0
+        let term_len = pair.1
+        if bytes.is_empty() {
+            return DecodeTextResult { content: "", bytes_read: term_len, bom: options.bom }
+        }
+        bytes_read = bytes.len() + term_len
+        raw_bytes = bytes
+    } else {
+        let bytes = c.read_to_end_vec(data)
+        if bytes.is_empty() {
+            return DecodeTextResult { content: "", bytes_read: 0, bom: options.bom }
+        }
+        bytes_read = bytes.len()
+        raw_bytes = bytes
+    }
+
+    let bom: [u8; 2] = options.bom
+    let content: str = match options.encoding {
+        .Latin1 => latin1_decode(raw_bytes.view_of())
+        .UTF16 => {
+            if raw_bytes.len() < 2 {
+                fail audio_metadata.Error.text_decode("UTF-16 string has an invalid length (< 2)")
+            }
+            if raw_bytes.len() % 2 != 0 {
+                fail audio_metadata.Error.text_decode("UTF-16 string has an odd length")
+            }
+            let raw_view = raw_bytes.view_of()
+            let all_zero = for zi in 0..raw_view.len() {
+                if raw_view[zi] != 0 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_zero {
+                ""
+            } else {
+                let has_inline_bom = (raw_view[0] == 0xFE && raw_view[1] == 0xFF) || (raw_view[0] == 0xFF && raw_view[1] == 0xFE)
+                if has_inline_bom {
+                    bom = [raw_view[0], raw_view[1]]
+                } else if options.bom[0] == 0 && options.bom[1] == 0 {
+                    bom = [raw_view[0], raw_view[1]]
+                } else {
+                    bom = options.bom
+                }
+                let start_off: u64 = if has_inline_bom { 2 } else { 0 }
+                if bom[0] == 0xFE && bom[1] == 0xFF {
+                    utf16_decode_bytes_ordered(raw_view[start_off..], .BeWithBom)?
+                } else if bom[0] == 0xFF && bom[1] == 0xFE {
+                    utf16_decode_bytes_ordered(raw_view[start_off..], .LeWithBom)?
+                } else {
+                    fail audio_metadata.Error.text_decode("UTF-16 string has an invalid byte order mark")
+                }
+            }
+        }
+        .UTF16BE => utf16_decode_bytes_ordered(raw_bytes.view_of(), .Be)?
+        .UTF8 => utf8_decode(raw_bytes.view_of())?
+    }
+
+    DecodeTextResult { content, bytes_read, bom }
+}
+
+/// ASCII lowercase conversion.
+pub fn ascii_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// ASCII uppercase conversion.
+pub fn ascii_to_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Case-insensitive ASCII equality for two strings.
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse an unsigned 32-bit decimal integer from a string, returning `.None` on failure.
+pub fn parse_u32_opt(s: str) -> Option<u32> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let res: Option<u32> = try std.num.parse_u32(trimmed)
+    res
+}
+
+/// Parse an unsigned 64-bit decimal integer from a string, returning `.None` on failure.
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let res: Option<u64> = try std.num.parse_u64(trimmed)
+    res
+}
+
+/// Format a u64 zero-padded to at least `width` digits.
+pub fn format_zero_padded(val: u64, width: u64) -> str {
+    let s = "$val"
+    if s.len() >= width {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let pad = width - s.len()
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_str(s)
+    out.to_str() ?? ""
+}
+
+/// Check if an ASCII byte is a decimal digit.
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Check if an ASCII byte is whitespace.
+pub fn is_ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C
+}

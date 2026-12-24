@@ -1,0 +1,202 @@
+namespace minimoon.app
+
+// Formatting helpers and folder status summarization for the desktop UI.
+
+pub fn format_number(n: u64) -> str {
+    let digits = "$n"
+    let len = digits.len()
+    if len <= 3 {
+        return digits
+    }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(digits.byte(i))
+    }
+    out.to_str() catch { std.Malformed { .. } => digits }
+}
+
+pub fn format_files(n: u64) -> str {
+    if n == 1 {
+        "1 file"
+    } else {
+        "${format_number(n)} files"
+    }
+}
+
+pub fn format_streams(n: u64) -> str {
+    if n == 0 {
+        "Nothing"
+    } else if n == 1 {
+        "1 stream"
+    } else {
+        "${format_number(n)} streams"
+    }
+}
+
+/// Strips `http://` or `https://` for cleaner address display in the header band.
+pub fn strip_http_scheme(url: str) -> str {
+    if url.starts_with("http://") {
+        url[7..].clone()
+    } else if url.starts_with("https://") {
+        url[8..].clone()
+    } else {
+        url.clone()
+    }
+}
+
+/// Formats remaining pairing countdown seconds as `M:SS left`.
+pub fn format_time_left(secs: u64) -> str {
+    let m = secs / 60
+    let s = secs % 60
+    let s2 = if s < 10 { "0$s" } else { "$s" }
+    "$m:$s2 left"
+}
+
+pub fn format_platform(platform: str) -> str {
+    match minimoon.ascii_lower(platform) {
+        "ios" => "iOS"
+        "ipados" => "iPadOS"
+        "macos" => "macOS"
+        "tvos" => "tvOS"
+        "visionos" => "visionOS"
+        "android" => "Android"
+        "windows" => "Windows"
+        "linux" => "Linux"
+        _ => if platform.is_empty() { "Device" } else { platform.clone() }
+    }
+}
+
+/// Formats a paired device's subtitle: `MiniMoon · iOS · paired today`.
+/// `paired_at_ms` is Unix epoch milliseconds (matching `settings.json` `pairedAt`).
+pub fn paired_subtitle(app: str, platform: str, paired_at_ms: u64, now_secs: u64) -> str {
+    let parts: Vec<str> = []
+    if !app.is_empty() {
+        parts.push(app.clone())
+    }
+    if !platform.is_empty() {
+        parts.push(format_platform(platform))
+    }
+    let paired_at_secs = paired_at_ms / 1000u64
+    let rel = if now_secs <= paired_at_secs {
+        "paired today"
+    } else {
+        let days = (now_secs - paired_at_secs) / 86400
+        if days == 0 {
+            "paired today"
+        } else if days == 1 {
+            "paired yesterday"
+        } else {
+            "paired $days days ago"
+        }
+    }
+    parts.push(rel)
+    std.text.join(parts, " · ")
+}
+
+/// Tone for the right-aligned folder status text.
+@derive(Copy, Eq, Show)
+pub enum StatusTone {
+    Normal
+    Busy
+    Warn
+    Quiet
+}
+
+/// Summarized display state for one shared folder row (matches folders.css two-line right status).
+@derive(Eq, Show)
+pub struct FolderSummary {
+    pub main_text: str
+    pub main_tone: StatusTone = .Normal
+    pub sub_text: Option<str> = .None
+    pub sub_tone: StatusTone = .Quiet
+    pub offline_badge: Option<str> = .None
+    pub progress_label: Option<str> = .None
+    pub progress_fraction: Option<f32> = .None
+    pub is_indeterminate: bool = false
+    pub error_count: u64 = 0
+}
+
+pub fn describe_folder(f: minimoon.SharedFolderStatus) -> FolderSummary {
+    let summary = FolderSummary {
+        main_text: ""
+        error_count: f.scan_errors.len()
+    }
+
+    // Active progress bar (reading > listing > background metadata update)
+    match f.activity {
+        .Reading { done, total } => {
+            let pct = if total == 0 { 100u64 } else { (done * 100) / total }
+            let verb = if !f.indexed { "Indexing" } else { "Reading" }
+            summary.progress_label = .Some("$verb $pct%")
+            let frac = if total == 0 { 1.0f32 } else { done.to_f64().to_f32() / total.to_f64().to_f32() }
+            summary.progress_fraction = .Some(if frac > 1.0f32 { 1.0f32 } else { frac })
+            summary.main_text = "$verb $pct%"
+            summary.main_tone = .Busy
+            summary.sub_text = .Some("${format_number(done)} of ${format_number(total)}")
+        }
+        .Listing => {
+            let lbl = if !f.indexed { "Scanning…" } else { "Checking…" }
+            summary.progress_label = .Some(lbl.clone())
+            summary.is_indeterminate = true
+            summary.main_text = lbl
+            summary.main_tone = .Busy
+            if f.indexed {
+                summary.sub_text = .Some(format_files(f.files))
+            }
+        }
+        .Idle => {
+            if f.outdated > 0 {
+                let total = if f.outdated_total > f.outdated { f.outdated_total } else { f.outdated }
+                let done = total - f.outdated
+                let pct = if total == 0 { 100u64 } else { (done * 100) / total }
+                summary.progress_label = .Some("Updating $pct%")
+                summary.progress_fraction = .Some(if total == 0 { 1.0f32 } else { done.to_f64().to_f32() / total.to_f64().to_f32() })
+                summary.main_text = "Updating $pct%"
+                summary.main_tone = .Busy
+                summary.sub_text = .Some(format_files(f.files))
+            }
+        }
+    }
+
+    // Offline / unavailable state wins over idle text
+    if !f.available {
+        if !f.indexed {
+            let reason = (f.unavailable_reason ?? minimoon.NOT_INDEXED_YET).clone()
+            if reason == minimoon.NOT_INDEXED_YET {
+                if summary.main_text.is_empty() {
+                    summary.main_text = "Waiting to scan"
+                    summary.main_tone = .Quiet
+                }
+            } else {
+                summary.offline_badge = .Some("Unavailable")
+                summary.main_text = ""
+                summary.sub_text = .Some(reason)
+                summary.sub_tone = .Warn
+            }
+        } else {
+            summary.offline_badge = .Some("Offline")
+            summary.main_text = ""
+            let reason = (f.unavailable_reason ?? "drive disconnected").clone()
+            summary.sub_text = .Some(reason)
+            summary.sub_tone = .Quiet
+        }
+        return summary
+    }
+
+    // Available & idle (no active progress)
+    if summary.main_text.is_empty() {
+        summary.main_text = format_files(f.files)
+        summary.main_tone = .Normal
+        if f.unreadable > 0 {
+            summary.sub_text = .Some("${format_number(f.unreadable)} unreadable")
+            summary.sub_tone = .Warn
+        } else if f.removable {
+            summary.sub_text = .Some("External drive")
+            summary.sub_tone = .Quiet
+        }
+    }
+    summary
+}

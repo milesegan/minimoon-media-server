@@ -1,0 +1,110 @@
+namespace audio_metadata
+
+/// The types of errors that can occur while reading ID3v2 tags.
+@derive(Eq, Show)
+pub enum Id3v2ErrorKind {
+    BadId3v2Version { major: u8, minor: u8 }
+    V2Compression
+    BadExtendedHeaderSize
+    BadFrameId { raw: Vec<u8> }
+    BadFrameLength
+    EmptyFrame { id: str }
+    MissingDataLengthIndicator
+    InvalidUnsynchronisation
+    V2InvalidTextEncoding
+    BadPictureFormat { format: str }
+    BadSyncText
+    MissingUfidOwner
+    BadRva2ChannelType
+    BadTimestampFormat
+    Decompression { message: str }
+}
+
+/// The types of errors that can occur in audio-metadata.
+@derive(Eq, Show)
+pub enum ErrorKind {
+    UnknownFormat
+    TooMuchData
+    SizeMismatch
+    FileDecoding { file_type: Option<FileType>, description: str }
+    NotAPicture
+    UnsupportedTag
+    FakeTag
+    TextDecode { message: str }
+    BadTimestamp { message: str }
+    Id3v2 { kind: Id3v2ErrorKind }
+    BadAtom { message: str }
+    OggPage { message: str }
+    Utf8 { message: str }
+    Io { message: str }
+}
+
+/// The primary error type returned by audio-metadata operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+}
+
+pub fn Error.new(move kind: ErrorKind) -> Error {
+    Error { kind }
+}
+
+pub fn Error.unknown_format() -> Error {
+    Error { kind: .UnknownFormat }
+}
+
+pub fn Error.too_much_data() -> Error {
+    Error { kind: .TooMuchData }
+}
+
+pub fn Error.size_mismatch() -> Error {
+    Error { kind: .SizeMismatch }
+}
+
+pub fn Error.file_decoding(file_type: FileType, description: str) -> Error {
+    Error { kind: .FileDecoding { file_type: .Some(file_type), description: description.clone() } }
+}
+
+pub fn Error.decoding(description: str) -> Error {
+    Error { kind: .FileDecoding { file_type: .None, description: description.clone() } }
+}
+
+pub fn Error.not_a_picture() -> Error {
+    Error { kind: .NotAPicture }
+}
+
+pub fn Error.unsupported_tag() -> Error {
+    Error { kind: .UnsupportedTag }
+}
+
+pub fn Error.fake_tag() -> Error {
+    Error { kind: .FakeTag }
+}
+
+pub fn Error.text_decode(message: str) -> Error {
+    Error { kind: .TextDecode { message: message.clone() } }
+}
+
+pub fn Error.bad_timestamp(message: str) -> Error {
+    Error { kind: .BadTimestamp { message: message.clone() } }
+}
+
+pub fn Error.id3v2(move kind: Id3v2ErrorKind) -> Error {
+    Error { kind: .Id3v2 { kind } }
+}
+
+pub fn Error.bad_atom(message: str) -> Error {
+    Error { kind: .BadAtom { message: message.clone() } }
+}
+
+pub fn Error.ogg_page(message: str) -> Error {
+    Error { kind: .OggPage { message: message.clone() } }
+}
+
+pub fn Error.utf8(message: str) -> Error {
+    Error { kind: .Utf8 { message: message.clone() } }
+}
+
+pub fn Error.io(message: str) -> Error {
+    Error { kind: .Io { message: message.clone() } }
+}

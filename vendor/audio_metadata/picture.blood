@@ -1,0 +1,478 @@
+namespace audio_metadata
+
+/// MIME types for pictures.
+@derive(Eq, Hash, Show)
+pub enum MimeType {
+    Png
+    Jpeg
+    Tiff
+    Bmp
+    Gif
+    Unknown { mime: str }
+}
+
+pub fn MimeType.from_str(mime_type: str) -> MimeType {
+    let lower = audio_metadata.internal.ascii_to_lower(mime_type)
+    if lower == "image/jpeg" || lower == "image/jpg" {
+        return .Jpeg
+    }
+    if lower == "image/png" {
+        return .Png
+    }
+    if lower == "image/tiff" {
+        return .Tiff
+    }
+    if lower == "image/bmp" {
+        return .Bmp
+    }
+    if lower == "image/gif" {
+        return .Gif
+    }
+    .Unknown { mime: mime_type.clone() }
+}
+
+pub fn MimeType.as_str(m: MimeType) -> str {
+    match m {
+        .Jpeg => "image/jpeg"
+        .Png => "image/png"
+        .Tiff => "image/tiff"
+        .Bmp => "image/bmp"
+        .Gif => "image/gif"
+        .Unknown { mime } => mime.clone()
+    }
+}
+
+pub fn MimeType.ext(m: MimeType) -> Option<str> {
+    match m {
+        .Jpeg => .Some("jpg")
+        .Png => .Some("png")
+        .Tiff => .Some("tif")
+        .Bmp => .Some("bmp")
+        .Gif => .Some("gif")
+        .Unknown { .. } => .None
+    }
+}
+
+/// The picture type, according to ID3v2 APIC.
+@derive(Copy, Eq, Hash, Show)
+pub enum PictureType {
+    Other
+    Icon
+    OtherIcon
+    CoverFront
+    CoverBack
+    Leaflet
+    Media
+    LeadArtist
+    Artist
+    Conductor
+    Band
+    Composer
+    Lyricist
+    RecordingLocation
+    DuringRecording
+    DuringPerformance
+    ScreenCapture
+    BrightFish
+    Illustration
+    BandLogo
+    PublisherLogo
+    Undefined { code: u8 }
+}
+
+pub fn PictureType.as_u8(pt: PictureType) -> u8 {
+    match pt {
+        .Other => 0
+        .Icon => 1
+        .OtherIcon => 2
+        .CoverFront => 3
+        .CoverBack => 4
+        .Leaflet => 5
+        .Media => 6
+        .LeadArtist => 7
+        .Artist => 8
+        .Conductor => 9
+        .Band => 10
+        .Composer => 11
+        .Lyricist => 12
+        .RecordingLocation => 13
+        .DuringRecording => 14
+        .DuringPerformance => 15
+        .ScreenCapture => 16
+        .BrightFish => 17
+        .Illustration => 18
+        .BandLogo => 19
+        .PublisherLogo => 20
+        .Undefined { code } => code
+    }
+}
+
+pub fn PictureType.from_u8(byte: u8) -> PictureType {
+    match byte {
+        0 => .Other
+        1 => .Icon
+        2 => .OtherIcon
+        3 => .CoverFront
+        4 => .CoverBack
+        5 => .Leaflet
+        6 => .Media
+        7 => .LeadArtist
+        8 => .Artist
+        9 => .Conductor
+        10 => .Band
+        11 => .Composer
+        12 => .Lyricist
+        13 => .RecordingLocation
+        14 => .DuringRecording
+        15 => .DuringPerformance
+        16 => .ScreenCapture
+        17 => .BrightFish
+        18 => .Illustration
+        19 => .BandLogo
+        20 => .PublisherLogo
+        i => .Undefined { code: i }
+    }
+}
+
+pub fn PictureType.as_ape_key(pt: PictureType) -> Option<str> {
+    match pt {
+        .Other => .Some("Cover Art (Other)")
+        .Icon => .Some("Cover Art (Png Icon)")
+        .OtherIcon => .Some("Cover Art (Icon)")
+        .CoverFront => .Some("Cover Art (Front)")
+        .CoverBack => .Some("Cover Art (Back)")
+        .Leaflet => .Some("Cover Art (Leaflet)")
+        .Media => .Some("Cover Art (Media)")
+        .LeadArtist => .Some("Cover Art (Lead Artist)")
+        .Artist => .Some("Cover Art (Artist)")
+        .Conductor => .Some("Cover Art (Conductor)")
+        .Band => .Some("Cover Art (Band)")
+        .Composer => .Some("Cover Art (Composer)")
+        .Lyricist => .Some("Cover Art (Lyricist)")
+        .RecordingLocation => .Some("Cover Art (Recording Location)")
+        .DuringRecording => .Some("Cover Art (During Recording)")
+        .DuringPerformance => .Some("Cover Art (During Performance)")
+        .ScreenCapture => .Some("Cover Art (Video Capture)")
+        .BrightFish => .Some("Cover Art (Fish)")
+        .Illustration => .Some("Cover Art (Illustration)")
+        .BandLogo => .Some("Cover Art (Band Logotype)")
+        .PublisherLogo => .Some("Cover Art (Publisher Logotype)")
+        .Undefined { .. } => .None
+    }
+}
+
+pub fn PictureType.from_ape_key(key: str) -> PictureType {
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Other)") { return .Other }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Png Icon)") { return .Icon }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Icon)") { return .OtherIcon }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Front)") { return .CoverFront }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Back)") { return .CoverBack }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Leaflet)") { return .Leaflet }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Media)") { return .Media }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Lead Artist)") { return .LeadArtist }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Artist)") { return .Artist }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Conductor)") { return .Conductor }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Band)") { return .Band }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Composer)") { return .Composer }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Lyricist)") { return .Lyricist }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Recording Location)") { return .RecordingLocation }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (During Recording)") { return .DuringRecording }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (During Performance)") { return .DuringPerformance }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Video Capture)") { return .ScreenCapture }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Fish)") { return .BrightFish }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Illustration)") { return .Illustration }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Band Logotype)") { return .BandLogo }
+    if audio_metadata.internal.eq_ignore_ascii_case(key, "Cover Art (Publisher Logotype)") { return .PublisherLogo }
+    .Undefined { code: 0 }
+}
+
+pub fn is_ape_picture_key(key: str) -> bool {
+    !(PictureType.from_ape_key(key) is .Undefined { .. })
+}
+
+/// Dimensions and color information for a Picture (used by FLAC METADATA_BLOCK_PICTURE).
+@derive(Copy, Eq, Hash, Show)
+pub struct PictureInformation {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub color_depth: u32 = 0
+    pub num_colors: u32 = 0
+}
+
+pub fn PictureInformation.from_png(data: [u8]) -> PictureInformation fails { Error } {
+    if data.len() < 26 {
+        fail Error.not_a_picture()
+    }
+    if !(data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
+        && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A) {
+        fail Error.not_a_picture()
+    }
+    if !(data[12] == 'I' && data[13] == 'H' && data[14] == 'D' && data[15] == 'R') {
+        fail Error.not_a_picture()
+    }
+    let width = std.bytes.load_u32_be(data, 16)
+    let height = std.bytes.load_u32_be(data, 20)
+    let depth = data[24].to_u32()
+    let color_type = data[25]
+    let color_depth = match color_type {
+        2 => depth * 3
+        4 => depth * 2
+        6 => depth * 4
+        _ => depth
+    }
+    let num_colors: u32 = 0
+    if color_type == 3 {
+        let pos: u64 = 33
+        while pos + 8 <= data.len() {
+            let chunk_size = std.bytes.load_u32_be(data, pos).to_u64()
+            let is_plte = data[pos + 4] == 'P' && data[pos + 5] == 'L' && data[pos + 6] == 'T' && data[pos + 7] == 'E'
+            pos += 8
+            if is_plte {
+                num_colors = (chunk_size / 3).to_u32()
+                break
+            }
+            if chunk_size + 4 > data.len() - pos {
+                break
+            }
+            pos += chunk_size + 4
+        }
+    }
+    PictureInformation { width, height, color_depth, num_colors }
+}
+
+pub fn PictureInformation.from_jpeg(data: [u8]) -> PictureInformation fails { Error } {
+    if data.len() < 4 {
+        fail Error.not_a_picture()
+    }
+    if !(data[0] == 0xFF && data[1] == 0xD8) {
+        fail Error.not_a_picture()
+    }
+    let pos: u64 = 2
+    while pos < data.len() {
+        // Skip fill 0xFF bytes; every marker begins with 0xFF
+        if data[pos] != 0xFF {
+            fail Error.not_a_picture()
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1
+        }
+        if pos >= data.len() {
+            break
+        }
+        let marker = data[pos]
+        pos += 1
+        // Standalone markers with no payload length (RST0..RST7, SOI, EOI, TEM)
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD9) {
+            if marker == 0xD9 {
+                break
+            }
+            continue
+        }
+        // Start of Scan marks the end of JPEG header segments
+        if marker == 0xDA {
+            break
+        }
+        if pos + 2 > data.len() {
+            break
+        }
+        let slen = std.bytes.load_u16_be(data, pos).to_u64()
+        if slen < 2 || slen - 2 > data.len() - (pos + 2) {
+            fail Error.not_a_picture()
+        }
+        let seg_start = pos + 2
+        if marker == 0xC0 || marker == 0xC2 {
+            if slen < 8 {
+                fail Error.not_a_picture()
+            }
+            let precision = data[seg_start].to_u32()
+            let height = std.bytes.load_u16_be(data, seg_start + 1).to_u32()
+            let width = std.bytes.load_u16_be(data, seg_start + 3).to_u32()
+            let components = data[seg_start + 5].to_u32()
+            return PictureInformation {
+                width,
+                height,
+                color_depth: precision * components,
+                num_colors: 0
+            }
+        }
+        pos = seg_start + (slen - 2)
+    }
+    fail Error.not_a_picture()
+}
+
+pub fn PictureInformation.from_picture(pic: Picture) -> PictureInformation fails { Error } {
+    let data = pic.data.view_of()
+    if data.len() < 8 {
+        fail Error.not_a_picture()
+    }
+    if data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' {
+        return PictureInformation.from_png(data) ?? PictureInformation {}
+    }
+    if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return PictureInformation.from_jpeg(data) ?? PictureInformation {}
+    }
+    PictureInformation {}
+}
+
+/// An embedded image (cover art or related picture).
+@derive(Eq, Hash, Show)
+pub struct Picture {
+    pub pic_type: PictureType = .Other
+    pub mime_type: Option<MimeType> = .None
+    pub description: Option<str> = .None
+    pub data: Vec<u8> = []
+}
+
+pub fn Picture.mimetype_from_bin(bytes: [u8]) -> MimeType fails { Error } {
+    if bytes.len() < 8 {
+        fail Error.not_a_picture()
+    }
+    if bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A {
+        return .Png
+    }
+    if bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return .Jpeg
+    }
+    if bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F'
+        && bytes[3] == '8' && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a' {
+        return .Gif
+    }
+    if bytes[0] == 'B' && bytes[1] == 'M' {
+        return .Bmp
+    }
+    if (bytes[0] == 'I' && bytes[1] == 'I' && bytes[2] == '*' && bytes[3] == 0)
+        || (bytes[0] == 'M' && bytes[1] == 'M' && bytes[2] == 0 && bytes[3] == '*') {
+        return .Tiff
+    }
+    fail Error.not_a_picture()
+}
+
+/// Parse a Picture and its PictureInformation from FLAC METADATA_BLOCK_PICTURE bytes.
+/// When `encoded` is true, the input is base64-encoded (as in Vorbis Comments).
+pub fn Picture.from_flac_bytes(bytes: [u8], encoded: bool, parse_mode: ParsingMode) -> (Picture, PictureInformation) fails { Error } {
+    if encoded {
+        let decoded = try {
+            std.enc.base64_decode_vec_with(bytes, .Standard, .Lenient)?
+        } catch {
+            std.Malformed { .. } => fail Error.not_a_picture()
+        }
+        return parse_flac_picture_inner(decoded.view_of(), parse_mode)?
+    }
+    parse_flac_picture_inner(bytes, parse_mode)?
+}
+
+priv fn parse_flac_picture_inner(content: [u8], parse_mode: ParsingMode) -> (Picture, PictureInformation) fails { Error } {
+    let size = content.len()
+    if size < 32 {
+        fail Error.not_a_picture()
+    }
+    let c = audio_metadata.internal.Cursor.new(content)
+    let pic_ty = c.read_u32_be(content)?
+    size -= 4
+
+    if pic_ty > 255 && parse_mode is .Strict {
+        fail Error.not_a_picture()
+    }
+
+    let mime_len = c.read_u32_be(content)?.to_u64()
+    size -= 4
+    if mime_len > size {
+        fail Error.size_mismatch()
+    }
+    let mime_slice = c.read_slice(content, mime_len)?
+    let mime_type_str = audio_metadata.internal.utf8_decode(mime_slice)?
+    size -= mime_len
+
+    if size < 4 {
+        fail Error.not_a_picture()
+    }
+    let desc_len = c.read_u32_be(content)?.to_u64()
+    size -= 4
+
+    let description: Option<str> = .None
+    if desc_len > 0 {
+        if desc_len > size {
+            fail Error.size_mismatch()
+        }
+        let desc_slice = c.read_slice(content, desc_len)?
+        let parsed_desc = try audio_metadata.internal.utf8_decode(desc_slice)
+        match parsed_desc {
+            .Ok(d) => description = .Some(d)
+            .Err(err) => {
+                if parse_mode is .Strict {
+                    fail err
+                }
+            }
+        }
+        size -= desc_len
+    }
+
+    if size < 20 {
+        fail Error.not_a_picture()
+    }
+    let width = c.read_u32_be(content)?
+    let height = c.read_u32_be(content)?
+    let color_depth = c.read_u32_be(content)?
+    let num_colors = c.read_u32_be(content)?
+    let data_len = c.read_u32_be(content)?.to_u64()
+    size -= 20
+
+    if data_len > size {
+        fail Error.not_a_picture()
+    }
+    let pic_data = c.read_vec(content, data_len)?
+    let mime_type: Option<MimeType> = if mime_type_str.is_empty() {
+        .None
+    } else {
+        .Some(MimeType.from_str(mime_type_str))
+    }
+
+    let pic_type = if pic_ty > 255 {
+        PictureType.Other
+    } else {
+        PictureType.from_u8(pic_ty.to_u8())
+    }
+    let pic = Picture {
+        pic_type,
+        mime_type,
+        description,
+        data: pic_data
+    }
+    let info = PictureInformation { width, height, color_depth, num_colors }
+    (pic, info)
+}
+
+/// Parse a Picture from an APEv2 binary picture item value.
+pub fn Picture.from_ape_bytes(key: str, bytes: [u8]) -> Picture fails { Error } {
+    if bytes.is_empty() {
+        fail Error.not_a_picture()
+    }
+    let pic_type = PictureType.from_ape_key(key)
+    let pos: u64 = 0
+    let desc_bytes = std.bytes.Bytes.new()
+    while pos < bytes.len() {
+        let ch = bytes[pos]
+        pos += 1
+        if ch == 0 {
+            break
+        }
+        desc_bytes.push_byte(ch)
+    }
+    let description: Option<str> = if desc_bytes.is_empty() {
+        .None
+    } else {
+        .Some(audio_metadata.internal.latin1_decode(desc_bytes.view_of()))
+    }
+    if pos + 8 > bytes.len() {
+        fail Error.not_a_picture()
+    }
+    let mime_type = Picture.mimetype_from_bin(bytes[pos..pos + 8])?
+    let data = audio_metadata.internal.slice_to_vec(bytes[pos..])
+    Picture {
+        pic_type,
+        mime_type: .Some(mime_type),
+        description,
+        data
+    }
+}

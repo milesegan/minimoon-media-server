@@ -1,0 +1,266 @@
+namespace audio_metadata.aac
+
+/// MPEG-4 Audio Object Type (used in AAC ADTS and MP4 ESDS).
+@derive(Copy, Eq, Hash, Show)
+pub enum AudioObjectType {
+    AacMain
+    AacLowComplexity
+    AacScalableSampleRate
+    AacLongTermPrediction
+    Sbr
+    AacScalable
+    TwinVq
+    AudioLosslessCoding
+    Other { code: u8 }
+}
+
+pub fn AudioObjectType.from_u8(v: u8) -> AudioObjectType {
+    match v {
+        1 => .AacMain
+        2 => .AacLowComplexity
+        3 => .AacScalableSampleRate
+        4 => .AacLongTermPrediction
+        5 => .Sbr
+        6 => .AacScalable
+        7 => .TwinVq
+        36 => .AudioLosslessCoding
+        code => .Other { code }
+    }
+}
+
+pub const MPEG4_SAMPLE_RATES: [u32; 15] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0, 0
+]
+
+priv const ADTS_HEADER_MASK: u32 = 0xFFFF_FFE0
+
+/// An AAC (ADTS) file's audio properties.
+@derive(Copy, Eq, Show)
+pub struct Properties {
+    pub version: audio_metadata.mpeg.Version = .V4
+    pub audio_object_type: AudioObjectType = .AacLowComplexity
+    pub duration: std.time.Duration = std.time.Duration { ns: 0 }
+    pub overall_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 0
+    pub sample_rate: u32 = 0
+    pub channels: u8 = 0
+    pub channel_mask: Option<audio_metadata.ChannelMask> = .None
+    pub copyright: bool = false
+    pub original: bool = false
+}
+
+pub fn Properties.to_file_properties(p: Properties) -> audio_metadata.FileProperties {
+    audio_metadata.FileProperties {
+        duration: p.duration,
+        overall_bitrate: .Some(p.overall_bitrate),
+        audio_bitrate: .Some(p.audio_bitrate),
+        sample_rate: .Some(p.sample_rate),
+        bit_depth: .None,
+        channels: .Some(p.channels),
+        channel_mask: p.channel_mask
+    }
+}
+
+/// A parsed AAC (ADTS) file.
+@derive(Eq, Show)
+pub struct File {
+    pub id3v2_tag: Option<audio_metadata.id3v2.Tag> = .None
+    pub id3v1_tag: Option<audio_metadata.id3v1.Tag> = .None
+    pub properties: Properties = Properties {}
+}
+
+pub fn File.to_tagged_file(f: File) -> audio_metadata.TaggedFile {
+    let tags: Vec<audio_metadata.Tag> = []
+    if f.id3v2_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    if f.id3v1_tag is .Some(t) {
+        tags.push(t.to_tag())
+    }
+    audio_metadata.TaggedFile.new(.Aac, f.properties.to_file_properties(), move tags)
+}
+
+priv type AdtsFrameLen = u16 where self >= 7
+
+@derive(Copy, Eq, Show)
+priv struct AdtsHeader {
+    version: audio_metadata.mpeg.Version
+    audio_object_type: AudioObjectType
+    sample_rate: u32
+    channels: u8
+    copyright: bool
+    original: bool
+    frame_len: AdtsFrameLen
+    bitrate: u32
+    raw_first4: u32
+}
+
+priv fn parse_adts_header(data: [u8], pos: u64) -> Option<AdtsHeader> {
+    if pos + 7 > data.len() {
+        return .None
+    }
+    if !(data[pos] == 0xFF && (data[pos + 1] & 0xF0) == 0xF0 && (data[pos + 1] & 0b110) == 0) {
+        return .None
+    }
+    let b1 = data[pos + 1]
+    let version: audio_metadata.mpeg.Version = if ((b1 >> 3) & 1) == 0 { .V4 } else { .V2 }
+    let b2 = data[pos + 2]
+    let aot = AudioObjectType.from_u8(((b2 >> 6) & 0b11) + 1)
+    let sr_idx = ((b2 >> 2) & 0xF).to_u64()
+    if sr_idx >= 15 {
+        return .None
+    }
+    let sample_rate = MPEG4_SAMPLE_RATES[sr_idx]
+    let b3 = data[pos + 3]
+    let channels = (((b2 & 1) << 2) | ((b3 >> 6) & 0b11))
+    let original = ((b3 >> 5) & 1) == 1
+    let copyright = ((b3 >> 4) & 1) == 1
+    let b4 = data[pos + 4]
+    let b5 = data[pos + 5]
+    let raw_frame_len: u16 = ((b3 & 0b11).to_u16() << 11) | (b4.to_u16() << 3) | (b5.to_u16() >> 5)
+    let .Some(frame_len) = AdtsFrameLen.check(raw_frame_len) else {
+        return .None
+    }
+    let bitrate = ((frame_len.to_u32() * sample_rate / 1024) * 8) / 1024
+    let raw_first4 = std.bytes.load_u32_be(data, pos)
+    .Some(AdtsHeader {
+        version,
+        audio_object_type: aot,
+        sample_rate,
+        channels,
+        copyright,
+        original,
+        frame_len,
+        bitrate,
+        raw_first4
+    })
+}
+
+priv fn find_next_adts_frame(data: [u8], start: u64, end: u64) -> Option<(AdtsHeader, u64)> {
+    let limit = if end <= data.len() { end } else { data.len() }
+    let pos = start
+    while pos + 7 <= limit {
+        let .Some(sync_pos) = audio_metadata.mpeg.search_for_frame_sync(data, pos, limit) else {
+            return .None
+        }
+        if parse_adts_header(data, sync_pos) is .Some(hdr) {
+            let next_pos = sync_pos + hdr.frame_len.to_u64()
+            if next_pos + 4 <= limit {
+                let next_raw = std.bytes.load_u32_be(data, next_pos)
+                if (hdr.raw_first4 & ADTS_HEADER_MASK) == (next_raw & ADTS_HEADER_MASK) {
+                    return .Some((hdr, next_pos))
+                }
+            }
+        }
+        pos = sync_pos + 1
+    }
+    .None
+}
+
+/// Read an AAC (ADTS) file from raw bytes.
+pub fn read(data: [u8], options: audio_metadata.ParseOptions) -> File fails { audio_metadata.Error } {
+    let file = File {}
+    let c = audio_metadata.internal.Cursor.new(data)
+
+    while !c.is_empty() && data[c.pos] == 0 {
+        c.pos += 1
+    }
+
+    let stream_len = data.len()
+    let first_frame: Option<(AdtsHeader, u64)> = .None
+
+    while c.remaining() >= 4 {
+        if data[c.pos] == 'I' && data[c.pos + 1] == 'D' && data[c.pos + 2] == '3' {
+            let hdr = audio_metadata.id3v2.parse_header(mut c, data)?
+            let tag_total = hdr.size.to_u64() + (if hdr.flags.footer { 10 } else { 0 })
+            if tag_total > stream_len {
+                fail audio_metadata.Error.size_mismatch()
+            }
+            stream_len -= tag_total
+            if options.read_tags {
+                let id3 = audio_metadata.id3v2.parse(mut c, data, hdr, options)?
+                if file.id3v2_tag is .Some(_) {
+                    let .Some(existing) = std.mem.take(mut file.id3v2_tag) else { continue }
+                    existing.append_frames(move id3)
+                    file.id3v2_tag = .Some(existing)
+                } else {
+                    file.id3v2_tag = .Some(id3)
+                }
+            } else {
+                audio_metadata.id3v2.skip(mut c, hdr, options.parsing_mode)?
+            }
+            continue
+        }
+
+        first_frame = find_next_adts_frame(data, c.pos, data.len())
+        break
+    }
+
+    // Trailing ID3v1
+    let audio_end = data.len()
+    let id3v1_res = audio_metadata.id3v1.find(data, audio_end, options.parsing_mode)?
+    if id3v1_res.0 is .Some(v1) {
+        if options.read_tags {
+            file.id3v1_tag = .Some(v1)
+        }
+        if stream_len >= 128 {
+            stream_len -= 128
+        }
+        audio_end = id3v1_res.1
+    }
+
+    if options.read_properties {
+        let .Some(pair) = first_frame else {
+            fail audio_metadata.Error.file_decoding(.Aac, "File contains an invalid frame")
+        }
+        let fh = pair.0
+        let pos = pair.1
+        if fh.sample_rate == 0 && options.parsing_mode is .Strict {
+            fail audio_metadata.Error.file_decoding(.Aac, "Sample rate is 0")
+        }
+        if fh.bitrate == 0 && options.parsing_mode is .Strict {
+            fail audio_metadata.Error.file_decoding(.Aac, "Bitrate is 0")
+        }
+
+        // Average bitrate over subsequent ADTS frames
+        let total_bitrate: u64 = fh.bitrate.to_u64()
+        let frame_count: u64 = 1
+        while pos + 7 <= audio_end {
+            let .Some(next_pair) = find_next_adts_frame(data, pos, audio_end) else {
+                break
+            }
+            total_bitrate += next_pair.0.bitrate.to_u64()
+            frame_count += 1
+            pos = next_pair.1
+        }
+        let avg_bitrate = (total_bitrate / frame_count).to_u32()
+
+        let duration = std.time.Duration { ns: 0 }
+        let br_u64 = avg_bitrate.to_u64()
+        if br_u64 > 0 {
+            let ms = audio_metadata.internal.mul_div_u64(stream_len, 8, br_u64)
+            duration = audio_metadata.internal.duration_from_millis_clamped(ms)
+        }
+
+        let channel_mask: Option<audio_metadata.ChannelMask> = if audio_metadata.Mp4Channels.check(fh.channels) is .Some(ch) {
+            .Some(audio_metadata.ChannelMask.from_mp4_channels(ch))
+        } else {
+            .None
+        }
+
+        file.properties = Properties {
+            version: fh.version,
+            audio_object_type: fh.audio_object_type,
+            duration,
+            overall_bitrate: avg_bitrate,
+            audio_bitrate: avg_bitrate,
+            sample_rate: fh.sample_rate,
+            channels: fh.channels,
+            channel_mask,
+            copyright: fh.copyright,
+            original: fh.original
+        }
+    }
+
+    file
+}

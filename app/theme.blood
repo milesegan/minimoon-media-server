@@ -1,0 +1,298 @@
+namespace minimoon.app
+
+// Polished design tokens, Apple-squircle surfaces, gradients, and typography
+// matching MiniMoon's dark palette from tokens.css.
+
+// Core dark surfaces
+pub fn color_bg() -> ui.Color { ui.Color.from_rgb(0x17171cu32, 1.0) }
+pub fn color_card() -> ui.Color { ui.Color.from_rgb(0x222228u32, 1.0) }
+pub fn color_field_bg() -> ui.Color { ui.Color.from_rgb(0x1b1b20u32, 1.0) }
+pub fn color_border() -> ui.Color { ui.Color.from_rgb(0x34343cu32, 1.0) }
+pub fn color_control_border() -> ui.Color { ui.Color.from_rgb(0x44444cu32, 1.0) }
+pub fn color_divider() -> ui.Color { ui.Color.from_rgb(0x2e2e36u32, 1.0) }
+pub fn color_track() -> ui.Color { ui.Color.from_rgb(0x34343cu32, 1.0) }
+pub fn color_hover() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 0.07) }
+pub fn color_pressed() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 0.12) }
+
+// Header band (icon navy + cream)
+pub fn color_navy_top() -> ui.Color { ui.Color.from_rgb(0x2c317au32, 1.0) }
+pub fn color_navy_bottom() -> ui.Color { ui.Color.from_rgb(0x212560u32, 1.0) }
+pub fn color_navy_state() -> ui.Color { ui.Color.from_rgb(0xd0d2f0u32, 1.0) }
+pub fn color_navy_label() -> ui.Color { ui.Color.from_rgb(0xc3c6eau32, 1.0) }
+pub fn color_navy_rule() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.14) }
+pub fn color_moon() -> ui.Color { ui.Color.from_rgb(0xf1e3a3u32, 1.0) }
+pub fn color_moon_hover() -> ui.Color { ui.Color.from_rgb(0xf6ecbfu32, 1.0) }
+pub fn color_moon_pressed() -> ui.Color { ui.Color.from_rgb(0xe6d690u32, 1.0) }
+pub fn color_moon_ink() -> ui.Color { ui.Color.from_rgb(0x1f2259u32, 1.0) }
+
+// Text & neutral chips
+pub fn color_text() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 1.0) }
+pub fn color_muted() -> ui.Color { ui.Color.from_rgb(0xa3a3adu32, 1.0) }
+pub fn color_subtle() -> ui.Color { ui.Color.from_rgb(0x7c7c88u32, 1.0) }
+pub fn color_chip_bg() -> ui.Color { ui.Color.from_rgb(0x2e2e36u32, 1.0) }
+pub fn color_chip_text() -> ui.Color { ui.Color.from_rgb(0xc4c4ccu32, 1.0) }
+pub fn color_offline_text() -> ui.Color { ui.Color.from_rgb(0xc4c4ccu32, 1.0) }
+
+// Indigo accents & pairing tiles
+pub fn color_accent() -> ui.Color { ui.Color.from_rgb(0xb5baffu32, 1.0) }
+pub fn color_accent_fill() -> ui.Color { ui.Color.from_rgb(0x6c73e0u32, 1.0) }
+pub fn color_accent_tint() -> ui.Color { ui.Color.from_rgb(0x2f3160u32, 1.0) }
+pub fn color_primary() -> ui.Color { ui.Color.from_rgb(0x5960d4u32, 1.0) }
+pub fn color_primary_hover() -> ui.Color { ui.Color.from_rgb(0x6c73e0u32, 1.0) }
+pub fn color_primary_pressed() -> ui.Color { ui.Color.from_rgb(0x4b52c2u32, 1.0) }
+pub fn color_code_text() -> ui.Color { ui.Color.from_rgb(0xe4e6ffu32, 1.0) }
+
+// Semantic states
+pub fn color_live() -> ui.Color { ui.Color.from_rgb(0x5fd083u32, 1.0) }
+pub fn color_live_halo() -> ui.Color { ui.Color.from_rgb(0x5fd083u32, 0.24) }
+pub fn color_amber() -> ui.Color { ui.Color.from_rgb(0xf0b13cu32, 1.0) }
+pub fn color_amber_bg() -> ui.Color { ui.Color.from_rgb(0x2e2617u32, 1.0) }
+pub fn color_amber_border() -> ui.Color { ui.Color.from_rgb(0x54431fu32, 1.0) }
+pub fn color_down() -> ui.Color { ui.Color.from_rgb(0xff8a80u32, 1.0) }
+pub fn color_danger() -> ui.Color { ui.Color.from_rgb(0xff9b92u32, 1.0) }
+pub fn color_danger_bg() -> ui.Color { ui.Color.from_rgb(0x3a1f21u32, 1.0) }
+pub fn color_danger_border() -> ui.Color { ui.Color.from_rgb(0x5e2b2cu32, 1.0) }
+pub fn color_danger_hover() -> ui.Color { ui.Color.from_rgb(0x4d2629u32, 1.0) }
+
+// Overlays & high-contrast dark-mode toasts (from toast.css)
+pub fn color_overlay_scrim() -> ui.Color { ui.Color.from_rgb(0x0b0b0fu32, 0.62) }
+pub fn color_toast_info_bg() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 1.0) }
+pub fn color_toast_info_text() -> ui.Color { ui.Color.from_rgb(0x17171cu32, 1.0) }
+pub fn color_toast_err_bg() -> ui.Color { ui.Color.from_rgb(0xb3261eu32, 1.0) }
+pub fn color_toast_err_text() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 1.0) }
+
+// Typography scale matching band.css / sections.css / folders.css / pairing.css
+pub fn font_band_title() -> ui.Font {
+    ui.Font { size_pt: 19.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_section_title() -> ui.Font {
+    ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_pairing_title() -> ui.Font {
+    ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_row_title() -> ui.Font {
+    ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_figure_value() -> ui.Font {
+    ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_figure_muted() -> ui.Font {
+    ui.Font { size_pt: 13.5, face: ui.FACE_MEDIUM, explicit_face: true }
+}
+
+pub fn font_body() -> ui.Font {
+    ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, explicit_face: true }
+}
+
+pub fn font_body_medium() -> ui.Font {
+    ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true }
+}
+
+pub fn font_status_main() -> ui.Font {
+    ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true, align: ui.TextAlign.Right }
+}
+
+pub fn font_status_sub() -> ui.Font {
+    ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR, explicit_face: true, align: ui.TextAlign.Right }
+}
+
+pub fn font_small() -> ui.Font {
+    ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR, explicit_face: true }
+}
+
+pub fn font_small_medium() -> ui.Font {
+    ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true }
+}
+
+pub fn font_pill() -> ui.Font {
+    ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+}
+
+pub fn font_address() -> ui.Font {
+    ui.Font { size_pt: 13.0, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+}
+
+pub fn font_mono_small() -> ui.Font {
+    ui.Font { size_pt: 11.5, face: ui.FACE_MONO, explicit_face: true }
+}
+
+pub fn font_code_digit() -> ui.Font {
+    ui.Font { size_pt: 23.0, face: ui.FACE_TABULAR_MONO, explicit_face: true, align: ui.TextAlign.Center }
+}
+
+// Surface & control styles
+pub fn style_card() -> ui.Style {
+    ui.Style {
+        bg: .Some(color_card())
+        border: .Some(color_border())
+        border_w: 1.0
+        radius: 12.0
+        corners: .Squircle
+    }
+}
+
+pub fn style_band() -> ui.Style {
+    ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: color_navy_top()
+            to: color_navy_bottom()
+            vertical: true
+            rim_alpha: 0.14
+        })
+        radius: 14.0
+        corners: .Squircle
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.28
+    }
+}
+
+pub fn style_primary_btn() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(14.0, 7.0)
+        bg: .Some(color_primary())
+        hover_bg: .Some(color_primary_hover())
+        pressed_bg: .Some(color_primary_pressed())
+        color: .Some(color_text())
+        radius: 8.0
+        corners: .Squircle
+        font: font_body_medium()
+        text_trim: .Cap
+    }
+}
+
+pub fn style_secondary_btn() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(11.0, 6.0)
+        bg: .Some(ui.Color.from_rgb(0x2a2a32u32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x34343eu32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x24242cu32, 1.0))
+        border: .Some(color_control_border())
+        border_w: 1.0
+        color: .Some(color_text())
+        radius: 7.0
+        corners: .Squircle
+        font: font_small_medium()
+        text_trim: .Cap
+    }
+}
+
+/// Accent text button (used for "Add folder…" in the section header).
+pub fn style_accent_text_btn() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(color_accent_tint())
+        pressed_bg: .Some(color_pressed())
+        color: .Some(color_accent())
+        radius: 6.0
+        corners: .Squircle
+        font: font_small_medium()
+        text_trim: .Cap
+    }
+}
+
+/// Quiet muted text button (used in the footer and subtle row actions).
+pub fn style_quiet_text_btn() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(7.0, 4.0)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(color_hover())
+        pressed_bg: .Some(color_pressed())
+        color: .Some(color_muted())
+        hover_color: .Some(color_text())
+        radius: 6.0
+        corners: .Squircle
+        font: font_small()
+        text_trim: .Cap
+    }
+}
+
+/// Quiet action button that turns danger-tinted on hover (e.g. Revoke / Stop Sharing).
+pub fn style_quiet_danger_btn() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(8.0, 5.0)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(color_danger_bg())
+        pressed_bg: .Some(color_danger_hover())
+        color: .Some(color_muted())
+        hover_color: .Some(color_danger())
+        radius: 6.0
+        corners: .Squircle
+        font: font_small_medium()
+        text_trim: .Cap
+    }
+}
+
+pub fn style_danger_btn() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(12.0, 6.0)
+        bg: .Some(color_danger_bg())
+        hover_bg: .Some(color_danger_hover())
+        pressed_bg: .Some(color_danger_bg())
+        border: .Some(color_danger_border())
+        border_w: 1.0
+        color: .Some(color_danger())
+        radius: 7.0
+        corners: .Squircle
+        font: font_small_medium()
+        text_trim: .Cap
+    }
+}
+
+/// Translucent button inside the navy header band ("Pause Sharing").
+pub fn style_band_pause_btn() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(14.0, 7.0)
+        bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.12))
+        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.18))
+        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.24))
+        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.24))
+        hover_border: .Some(ui.Color.from_rgb(0xffffffu32, 0.36))
+        border_w: 1.0
+        color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+        radius: 8.0
+        corners: .Squircle
+        font: font_body_medium()
+        text_trim: .Cap
+    }
+}
+
+/// High-contrast cream button inside the navy header band when paused ("Resume Sharing").
+pub fn style_band_resume_btn() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(14.0, 7.0)
+        bg: .Some(color_moon())
+        hover_bg: .Some(color_moon_hover())
+        pressed_bg: .Some(color_moon_pressed())
+        border: .Some(color_moon())
+        hover_border: .Some(color_moon_hover())
+        border_w: 1.0
+        color: .Some(color_moon_ink())
+        radius: 8.0
+        corners: .Squircle
+        font: font_body_medium()
+        text_trim: .Cap
+    }
+}
+
+pub fn style_field() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0)
+        bg: .Some(color_field_bg())
+        border: .Some(color_control_border())
+        hover_border: .Some(ui.Color.from_rgb(0x5a5a68u32, 1.0))
+        pressed_border: .Some(color_accent_fill())
+        border_w: 1.0
+        color: .Some(color_text())
+        radius: 7.0
+        corners: .Squircle
+        font: font_body()
+    }
+}

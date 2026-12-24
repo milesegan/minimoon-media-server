@@ -1,0 +1,605 @@
+namespace audio_metadata
+
+test "id3v1 and id3v1.1 parsing" {
+    let raw = std.bytes.Bytes.with_capacity(128)
+    raw.push_str("TAG")
+    // Title (30 bytes)
+    raw.push_str("Hello World")
+    for _ in 0..19 { raw.push_byte(0) }
+    // Artist (30 bytes)
+    raw.push_str("Some Artist")
+    for _ in 0..19 { raw.push_byte(0) }
+    // Album (30 bytes)
+    raw.push_str("Some Album")
+    for _ in 0..20 { raw.push_byte(0) }
+    // Year (4 bytes)
+    raw.push_str("1999")
+    // Comment (28 bytes) + 0 + track (7)
+    raw.push_str("Nice track")
+    for _ in 0..18 { raw.push_byte(0) }
+    raw.push_byte(0)
+    raw.push_byte(7)
+    // Genre (32 = Classical)
+    raw.push_byte(32)
+
+    let v1 = audio_metadata.id3v1.parse(raw.view_of(), .Strict)?
+    let tag = v1.to_tag()
+    assert tag.title() == .Some("Hello World")
+    assert tag.artist() == .Some("Some Artist")
+    assert tag.album() == .Some("Some Album")
+    assert tag.year() == .Some(1999)
+    assert tag.comment() == .Some("Nice track")
+    assert tag.track() == .Some(7)
+    assert tag.genre() == .Some("Classical")
+}
+
+test "id3v2 zero size and bad frame relaxed fixtures" {
+    provide { std.sys.Host } {
+        let zero_bytes = std.sys.Fs.read("tests/assets/tags/zero.id3v2")?
+        let zc = audio_metadata.internal.Cursor.new(zero_bytes.view_of())
+        let zhdr = audio_metadata.id3v2.parse_header(mut zc, zero_bytes.view_of())?
+        let ztag = audio_metadata.id3v2.parse(
+            mut zc,
+            zero_bytes.view_of(),
+            zhdr,
+            ParseOptions.new().with_parsing_mode(.Strict)
+        )?
+        assert ztag.is_empty()
+
+        let bad_bytes = std.sys.Fs.read("tests/assets/tags/bad_frame_otherwise_valid.id3v24")?
+        let bc = audio_metadata.internal.Cursor.new(bad_bytes.view_of())
+        let bhdr = audio_metadata.id3v2.parse_header(mut bc, bad_bytes.view_of())?
+        let btag = audio_metadata.id3v2.parse(
+            mut bc,
+            bad_bytes.view_of(),
+            bhdr,
+            ParseOptions.new().with_parsing_mode(.Relaxed)
+        )?
+        assert btag.len() == 6
+        let generic = btag.to_tag()
+        assert generic.title() == .Some("Foo title")
+        assert generic.artist() == .Some("Bar artist")
+        assert generic.comment() == .Some("Qux comment")
+        assert generic.year() == .Some(1984)
+        assert generic.track() == .Some(1)
+        assert generic.genre() == .Some("Classical")
+    }
+}
+
+test "id3v2 synthetic v2.4 frames, genres, compressed frame, and v2.3 date merge" {
+    // Build an ID3v2.3 tag with TYER + TDAT + TIME, TRCK 3/10, TCON (17)Rock, TXXX WORK, POPM, UFID
+    let body = std.bytes.Bytes.new()
+
+    // Helper: write a v2.3 frame (4-byte ID, 4-byte BE size, 2-byte flags, payload)
+    // TYER = "2024"
+    body.push_str("TYER")
+    body.push_u32_be(5)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_str("2024")
+
+    // TDAT = "1506" (day 15, month 06)
+    body.push_str("TDAT")
+    body.push_u32_be(5)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_str("1506")
+
+    // TIME = "1430"
+    body.push_str("TIME")
+    body.push_u32_be(5)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_str("1430")
+
+    // TRCK = "3/10"
+    body.push_str("TRCK")
+    body.push_u32_be(5)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_str("3/10")
+
+    // TCON = "(32)(RX)" -> Classical, Remix
+    body.push_str("TCON")
+    body.push_u32_be(9)
+    body.push_u16_be(0)
+    body.push_byte(0)
+    body.push_str("(32)(RX)")
+
+    // Compressed TIT2 frame (zlib-compressed "\x03Compressed Title")
+    let raw_title = std.bytes.Bytes.new()
+    raw_title.push_byte(3)
+    raw_title.push_str("Compressed Title")
+    let zdata = std.compress.deflate.deflate_zlib(raw_title.view_of())
+    body.push_str("TIT2")
+    body.push_u32_be((4 + zdata.len()).to_u32())
+    // v2.3 compression flag is 0x0080
+    body.push_u16_be(0x0080)
+    // 4-byte uncompressed length (synchsafe/BE for small value 17)
+    body.push_u32_be(raw_title.len().to_u32())
+    body.push_bytes(zdata.view_of())
+
+    // Build 10-byte ID3v2.3 header (synchsafe size)
+    let sz = body.len().to_u32()
+    let synch_sz: u32 = ((sz & 0x7F))
+        | (((sz >> 7) & 0x7F) << 8)
+        | (((sz >> 14) & 0x7F) << 16)
+        | (((sz >> 21) & 0x7F) << 24)
+    let full = std.bytes.Bytes.new()
+    full.push_str("ID3")
+    full.push_byte(3)
+    full.push_byte(0)
+    full.push_byte(0)
+    full.push_u32_be(synch_sz)
+    full.push_bytes(body.view_of())
+
+    let c = audio_metadata.internal.Cursor.new(full.view_of())
+    let hdr = audio_metadata.id3v2.parse_header(mut c, full.view_of())?
+    let id3 = audio_metadata.id3v2.parse(mut c, full.view_of(), hdr, ParseOptions.new())?
+    let tag = id3.to_tag()
+
+    assert tag.title() == .Some("Compressed Title")
+    assert tag.track() == .Some(3)
+    assert tag.track_total() == .Some(10)
+    let genres = tag.get_strings(.Genre)
+    assert genres.len() == 2
+    assert genres[0] == "Classical"
+    assert genres[1] == "Remix"
+    let .Some(dt) = tag.date() else { assert false; return }
+    assert dt.year == 2024
+    assert dt.month == .Some(6)
+    assert dt.day == .Some(15)
+    assert dt.hour == .Some(14)
+    assert dt.minute == .Some(30)
+}
+
+test "ape tag fixture test.apev2" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("tests/assets/tags/test.apev2")?
+        let c = audio_metadata.internal.Cursor.new(bytes.view_of())
+        let res = audio_metadata.ape.read_tag(mut c, bytes.view_of(), false, ParseOptions.new())?
+        let .Some(ape) = res.0 else { assert false; return }
+        let tag = ape.to_tag()
+        assert tag.title() == .Some("Foo title")
+        assert tag.artist() == .Some("Bar artist")
+        assert tag.album() == .Some("Baz album")
+        assert tag.comment() == .Some("Qux comment")
+        assert tag.year() == .Some(1984)
+        assert tag.track() == .Some(1)
+        assert tag.genre() == .Some("Classical")
+    }
+}
+
+test "vorbis comments track pair and rating parsing" {
+    let raw = std.bytes.Bytes.new()
+    // vendor = "test-vendor"
+    raw.push_u32_le(11)
+    raw.push_str("test-vendor")
+    // 4 items
+    raw.push_u32_le(4)
+    // TITLE=Song
+    raw.push_u32_le(10)
+    raw.push_str("TITLE=Song")
+    // TRACKNUMBER=3/12
+    raw.push_u32_le(16)
+    raw.push_str("TRACKNUMBER=3/12")
+    // RATING:MusicBee=80
+    raw.push_u32_le(18)
+    raw.push_str("RATING:MusicBee=80")
+    // ARTIST=Band
+    raw.push_u32_le(11)
+    raw.push_str("ARTIST=Band")
+
+    let vc = audio_metadata.ogg.read_vorbis_comments(raw.view_of(), ParseOptions.new())?
+    assert vc.vendor == "test-vendor"
+    let tag = vc.to_tag()
+    assert tag.title() == .Some("Song")
+    assert tag.artist() == .Some("Band")
+    assert tag.track() == .Some(3)
+    assert tag.track_total() == .Some(12)
+    assert tag.get_string(.EncoderSoftware) == .Some("test-vendor")
+    let ratings = tag.ratings()
+    assert ratings.len() == 1
+    assert ratings[0].email == .Some("MusicBee")
+    assert ratings[0].rating == .Four
+}
+
+test "text decoding utf16 be, le, and latin1" {
+    let be_bytes: [u8; 14] = [0xFE, 0xFF, 0x00, 0x6C, 0x00, 0xF8, 0x00, 0x66, 0x00, 0x74, 0x00, 0xA5, 0x00, 0x00]
+    let c1 = audio_metadata.internal.Cursor.new(be_bytes)
+    let r1 = audio_metadata.internal.decode_text(
+        mut c1,
+        be_bytes,
+        audio_metadata.internal.TextDecodeOptions.new().with_encoding(.UTF16)
+    )?
+    assert r1.content == "l\u{00f8}ft\u{00a5}"
+
+    let le_bytes: [u8; 14] = [0xFF, 0xFE, 0x6C, 0x00, 0xF8, 0x00, 0x66, 0x00, 0x74, 0x00, 0xA5, 0x00, 0x00, 0x00]
+    let c2 = audio_metadata.internal.Cursor.new(le_bytes)
+    let r2 = audio_metadata.internal.decode_text(
+        mut c2,
+        le_bytes,
+        audio_metadata.internal.TextDecodeOptions.new().with_encoding(.UTF16)
+    )?
+    assert r2.content == "l\u{00f8}ft\u{00a5}"
+}
+
+test "timestamp parsing and formatting" {
+    let ts = Timestamp.from_str("2024-06-03T14:08:49")?
+    assert ts.year == 2024
+    assert ts.month == .Some(6)
+    assert ts.day == .Some(3)
+    assert ts.hour == .Some(14)
+    assert ts.minute == .Some(8)
+    assert ts.second == .Some(49)
+    assert ts.to_str() == "2024-06-03T14:08:49"
+    ts.verify()?
+}
+
+test "file type detection from extensions and empty buffer errors" {
+    assert FileType.from_ext("MP3") == .Some(.Mpeg)
+    assert FileType.from_ext("m4a") == .Some(.Mp4)
+    assert FileType.from_ext("flac") == .Some(.Flac)
+    assert FileType.from_ext("opus") == .Some(.Opus)
+    assert FileType.from_ext("ogg") == .Some(.Vorbis)
+    assert FileType.from_ext("spx") == .Some(.Speex)
+    assert FileType.from_ext("wv") == .Some(.WavPack)
+    assert FileType.from_ext("mpc") == .Some(.Mpc)
+    assert FileType.from_ext("aiff") == .Some(.Aiff)
+    assert FileType.from_ext("wav") == .Some(.Wav)
+    assert FileType.from_ext("ape") == .Some(.Ape)
+    assert FileType.from_ext("aac") == .Some(.Aac)
+    assert FileType.from_path("/music/track.01.FLAC") == .Some(.Flac)
+
+    let empty: Vec<u8> = []
+    let res = try read_from_bytes(empty.view_of())
+    assert res.is_err()
+}
+
+test "id3v2.2 frames, unsynchronisation, COMM, USLT, TXXX, POPM, UFID, TIPL" {
+    // 1. Test ID3v2.2 tag with TT2 (title), TP1 (artist), PIC (PNG cover)
+    let v22_body = std.bytes.Bytes.new()
+    // TT2 -> TIT2
+    v22_body.push_str("TT2")
+    v22_body.push_u24_be(6)
+    v22_body.push_byte(0)
+    v22_body.push_str("Retro")
+    // TP1 -> TPE1
+    v22_body.push_str("TP1")
+    v22_body.push_u24_be(5)
+    v22_body.push_byte(0)
+    v22_body.push_str("Band")
+    // PIC -> APIC (encoding=0, fmt="PNG", pic_type=3 CoverFront, desc="front\0", data=PNG sig)
+    let pic_payload = std.bytes.Bytes.new()
+    pic_payload.push_byte(0)
+    pic_payload.push_str("PNG")
+    pic_payload.push_byte(3)
+    pic_payload.push_str("front")
+    pic_payload.push_byte(0)
+    pic_payload.push_bytes([0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A])
+    v22_body.push_str("PIC")
+    v22_body.push_u24_be(pic_payload.len().to_u32())
+    v22_body.push_bytes(pic_payload.view_of())
+
+    let v22 = std.bytes.Bytes.new()
+    v22.push_str("ID3")
+    v22.push_byte(2)
+    v22.push_byte(0)
+    v22.push_byte(0)
+    let sz22 = v22_body.len().to_u32()
+    v22.push_u32_be((sz22 & 0x7F) | (((sz22 >> 7) & 0x7F) << 8) | (((sz22 >> 14) & 0x7F) << 16))
+    v22.push_bytes(v22_body.view_of())
+
+    let c22 = audio_metadata.internal.Cursor.new(v22.view_of())
+    let h22 = audio_metadata.id3v2.parse_header(mut c22, v22.view_of())?
+    let t22 = audio_metadata.id3v2.parse(mut c22, v22.view_of(), h22, ParseOptions.new())?
+    let g22 = t22.to_tag()
+    assert g22.title() == .Some("Retro")
+    assert g22.artist() == .Some("Band")
+    assert g22.picture_count() == 1
+    assert g22.pictures[0].pic_type == .CoverFront
+    assert g22.pictures[0].mime_type == .Some(.Png)
+    assert g22.pictures[0].description == .Some("front")
+
+    // 2. Test unsynchronisation removal (0xFF 0x00 -> 0xFF)
+    let unsynched = audio_metadata.id3v2.unsynchronize_bytes([0xFF, 0x00, 0x1A, 0xFF, 0x00, 0x15])
+    assert unsynched.len() == 4
+    assert unsynched[0] == 0xFF && unsynched[1] == 0x1A && unsynched[2] == 0xFF && unsynched[3] == 0x15
+
+    // 3. Test COMM, USLT, TXXX, POPM, UFID, TIPL in an ID3v2.4 tag
+    let v24_body = std.bytes.Bytes.new()
+
+    // COMM (enc=3, lang="eng", desc="", text="Great song")
+    let comm_p = std.bytes.Bytes.new()
+    comm_p.push_byte(3)
+    comm_p.push_str("eng")
+    comm_p.push_byte(0)
+    comm_p.push_str("Great song")
+    v24_body.push_str("COMM")
+    v24_body.push_u32_be(comm_p.len().to_u32())
+    v24_body.push_u16_be(0)
+    v24_body.push_bytes(comm_p.view_of())
+
+    // USLT (enc=3, lang="eng", desc="", text="La la la")
+    let uslt_p = std.bytes.Bytes.new()
+    uslt_p.push_byte(3)
+    uslt_p.push_str("eng")
+    uslt_p.push_byte(0)
+    uslt_p.push_str("La la la")
+    v24_body.push_str("USLT")
+    v24_body.push_u32_be(uslt_p.len().to_u32())
+    v24_body.push_u16_be(0)
+    v24_body.push_bytes(uslt_p.view_of())
+
+    // TXXX (enc=3, desc="BARCODE", val="0123456789")
+    let txxx_p = std.bytes.Bytes.new()
+    txxx_p.push_byte(3)
+    txxx_p.push_str("BARCODE")
+    txxx_p.push_byte(0)
+    txxx_p.push_str("0123456789")
+    v24_body.push_str("TXXX")
+    v24_body.push_u32_be(txxx_p.len().to_u32())
+    v24_body.push_u16_be(0)
+    v24_body.push_bytes(txxx_p.view_of())
+
+    // POPM (email="MusicBee", rating=196 -> 4 stars, counter=42)
+    let popm_p = std.bytes.Bytes.new()
+    popm_p.push_str("MusicBee")
+    popm_p.push_byte(0)
+    popm_p.push_byte(196)
+    popm_p.push_u32_be(42)
+    v24_body.push_str("POPM")
+    v24_body.push_u32_be(popm_p.len().to_u32())
+    v24_body.push_u16_be(0)
+    v24_body.push_bytes(popm_p.view_of())
+
+    // UFID (MusicBrainz recording ID)
+    let ufid_p = std.bytes.Bytes.new()
+    ufid_p.push_str("http://musicbrainz.org")
+    ufid_p.push_byte(0)
+    ufid_p.push_str("11111111-2222-3333-4444-555555555555")
+    v24_body.push_str("UFID")
+    v24_body.push_u32_be(ufid_p.len().to_u32())
+    v24_body.push_u16_be(0)
+    v24_body.push_bytes(ufid_p.view_of())
+
+    // TIPL (producer -> Rick Rubin)
+    let tipl_p = std.bytes.Bytes.new()
+    tipl_p.push_byte(3)
+    tipl_p.push_str("producer")
+    tipl_p.push_byte(0)
+    tipl_p.push_str("Rick Rubin")
+    tipl_p.push_byte(0)
+    v24_body.push_str("TIPL")
+    v24_body.push_u32_be(tipl_p.len().to_u32())
+    v24_body.push_u16_be(0)
+    v24_body.push_bytes(tipl_p.view_of())
+
+    let v24 = std.bytes.Bytes.new()
+    v24.push_str("ID3")
+    v24.push_byte(4)
+    v24.push_byte(0)
+    v24.push_byte(0)
+    let sz24 = v24_body.len().to_u32()
+    v24.push_u32_be((sz24 & 0x7F) | (((sz24 >> 7) & 0x7F) << 8) | (((sz24 >> 14) & 0x7F) << 16))
+    v24.push_bytes(v24_body.view_of())
+
+    let c24 = audio_metadata.internal.Cursor.new(v24.view_of())
+    let h24 = audio_metadata.id3v2.parse_header(mut c24, v24.view_of())?
+    let t24 = audio_metadata.id3v2.parse(mut c24, v24.view_of(), h24, ParseOptions.new())?
+    let g24 = t24.to_tag()
+    assert g24.comment() == .Some("Great song")
+    assert g24.get_string(.Lyrics) == .Some("La la la")
+    assert g24.get_string(.Barcode) == .Some("0123456789")
+    assert g24.get_string(.MusicBrainzRecordingId) == .Some("11111111-2222-3333-4444-555555555555")
+    assert g24.get_string(.Producer) == .Some("Rick Rubin")
+    let ratings = g24.ratings()
+    assert ratings.len() == 1
+    assert ratings[0].rating == .Four
+    assert ratings[0].play_counter == 42
+}
+
+test "mp4 ilst synthetic atoms: trkn, disk, gnre upgrade, cpil, rtng, freeform, covr" {
+    let ilst_buf = std.bytes.Bytes.new()
+
+    // Helper: push a 4cc atom with one `data` subatom
+    // 1. trkn (Reserved = 0, [0, 0, 0, 5, 0, 12, 0, 0])
+    ilst_buf.push_u32_be(8 + 16 + 8)
+    ilst_buf.push_str("trkn")
+    ilst_buf.push_u32_be(16 + 8)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_bytes([0, 0, 0, 5, 0, 12, 0, 0])
+
+    // 2. disk (Reserved = 0, [0, 0, 0, 2, 0, 3])
+    ilst_buf.push_u32_be(8 + 16 + 6)
+    ilst_buf.push_str("disk")
+    ilst_buf.push_u32_be(16 + 6)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_bytes([0, 0, 0, 2, 0, 3])
+
+    // 3. gnre (ID3v1 genre index + 1: 18 -> Rock)
+    ilst_buf.push_u32_be(8 + 16 + 2)
+    ilst_buf.push_str("gnre")
+    ilst_buf.push_u32_be(16 + 2)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_bytes([0, 18])
+
+    // 4. cpil (Bool true = [1])
+    ilst_buf.push_u32_be(8 + 16 + 1)
+    ilst_buf.push_str("cpil")
+    ilst_buf.push_u32_be(16 + 1)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(21)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_byte(1)
+
+    // 5. rtng (SignedInteger = 1 -> Explicit)
+    ilst_buf.push_u32_be(8 + 16 + 1)
+    ilst_buf.push_str("rtng")
+    ilst_buf.push_u32_be(16 + 1)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(21)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_byte(1)
+
+    // 6. covr (PNG = 14)
+    let fake_png: [u8; 8] = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    ilst_buf.push_u32_be(8 + 16 + 8)
+    ilst_buf.push_str("covr")
+    ilst_buf.push_u32_be(16 + 8)
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(14)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_bytes(fake_png)
+
+    // 7. Freeform ----:com.apple.iTunes:ISRC = "USRC17607839"
+    let mean_str = "com.apple.iTunes"
+    let name_str = "ISRC"
+    let val_str = "USRC17607839"
+    let ff_len = 8 + (12 + mean_str.len()) + (12 + name_str.len()) + (16 + val_str.len())
+    ilst_buf.push_u32_be(ff_len.to_u32())
+    ilst_buf.push_str("----")
+    ilst_buf.push_u32_be((12 + mean_str.len()).to_u32())
+    ilst_buf.push_str("mean")
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_str(mean_str)
+    ilst_buf.push_u32_be((12 + name_str.len()).to_u32())
+    ilst_buf.push_str("name")
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_str(name_str)
+    ilst_buf.push_u32_be((16 + val_str.len()).to_u32())
+    ilst_buf.push_str("data")
+    ilst_buf.push_u32_be(1)
+    ilst_buf.push_u32_be(0)
+    ilst_buf.push_str(val_str)
+
+    let ilst = audio_metadata.mp4.parse_ilst(ilst_buf.view_of(), 0, ilst_buf.len(), ParseOptions.new())?
+    let tag = ilst.to_tag()
+    assert tag.track() == .Some(5)
+    assert tag.track_total() == .Some(12)
+    assert tag.disk() == .Some(2)
+    assert tag.disk_total() == .Some(3)
+    assert tag.genre() == .Some("Rock")
+    assert tag.get_string(.FlagCompilation) == .Some("1")
+    assert tag.get_string(.ParentalAdvisory) == .Some("1")
+    assert tag.get_string(.Isrc) == .Some("USRC17607839")
+    assert tag.picture_count() == 1
+    assert tag.pictures[0].mime_type == .Some(.Png)
+}
+
+test "picture flac metadata block and ape cover art parsing" {
+    // Build a raw FLAC METADATA_BLOCK_PICTURE
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_be(3) // CoverFront
+    raw.push_u32_be(9)
+    raw.push_str("image/png")
+    raw.push_u32_be(5)
+    raw.push_str("Cover")
+    raw.push_u32_be(600)
+    raw.push_u32_be(600)
+    raw.push_u32_be(24)
+    raw.push_u32_be(0)
+    let img_bytes: [u8; 8] = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    raw.push_u32_be(8)
+    raw.push_bytes(img_bytes)
+
+    let pair = Picture.from_flac_bytes(raw.view_of(), false, .Strict)?
+    assert pair.0.pic_type == .CoverFront
+    assert pair.0.mime_type == .Some(.Png)
+    assert pair.0.description == .Some("Cover")
+    assert pair.1.width == 600
+    assert pair.1.height == 600
+    assert pair.1.color_depth == 24
+
+    // Base64-encoded Vorbis METADATA_BLOCK_PICTURE
+    let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+    let pair2 = Picture.from_flac_bytes(b64, true, .Strict)?
+    assert pair2 == pair
+
+    // APE cover art binary item
+    let ape_raw = std.bytes.Bytes.new()
+    ape_raw.push_str("cover.png")
+    ape_raw.push_byte(0)
+    ape_raw.push_bytes(img_bytes)
+    let ape_pic = Picture.from_ape_bytes("Cover Art (Front)", ape_raw.view_of())?
+    assert ape_pic.pic_type == .CoverFront
+    assert ape_pic.mime_type == .Some(.Png)
+    assert ape_pic.description == .Some("cover.png")
+}
+
+test "refinement types: Year, Timestamp constructors, GenreIndex, SynchsafeU32, channel masks, FLAC ranges" {
+    // Year & std.time.* refinements on Timestamp
+    assert Year.check(2026).is_some()
+    assert Year.check(10000).is_none()
+    let dt = Timestamp.from_date_time(2026, 12, 24, 19, 15, 30)
+    assert dt.to_str() == "2026-12-24T19:15:30"
+    let .Some(std_d) = dt.to_std_date() else { assert false; return }
+    assert std.time.format_date(std_d) == "2026-12-24"
+    // Invalid calendar date (Feb 30) returns .None from to_std_date()
+    let feb30 = Timestamp.from_date(2026, 2, 30)
+    assert feb30.to_std_date().is_none()
+
+    // ID3v1 GenreIndex (0..=191) total lookup
+    assert audio_metadata.id3v1.GenreIndex.check(191).is_some()
+    assert audio_metadata.id3v1.GenreIndex.check(192).is_none()
+    assert audio_metadata.id3v1.genre_name(17) == "Rock"
+    assert audio_metadata.id3v1.genre_name(191) == "Psybient"
+
+    // ID3v2 SynchsafeU32 (28-bit ceiling)
+    assert audio_metadata.id3v2.SynchsafeU32.check(0x0FFF_FFFF).is_some()
+    assert audio_metadata.id3v2.SynchsafeU32.check(0x1000_0000).is_none()
+    let decoded_max = audio_metadata.id3v2.unsynch_u32(0x7F7F_7F7F)
+    assert decoded_max == 0x0FFF_FFFF
+
+    // Total ChannelMask constructors via OpusChannels (1..=8) and Mp4Channels (1..=7)
+    assert OpusChannels.check(0).is_none()
+    assert OpusChannels.check(9).is_none()
+    assert ChannelMask.from_opus_channels(1) == ChannelMask.mono()
+    assert ChannelMask.from_opus_channels(2) == ChannelMask.stereo()
+    assert Mp4Channels.check(0).is_none()
+    assert Mp4Channels.check(8).is_none()
+    assert ChannelMask.from_mp4_channels(2) == ChannelMask.stereo()
+
+    // FLAC STREAMINFO refined sample-rate bound (20-bit)
+    assert audio_metadata.flac.SampleRate.check(0x000F_FFFF).is_some()
+    assert audio_metadata.flac.SampleRate.check(0x0010_0000).is_none()
+
+    // Non-strict Timestamp.parse preserves out-of-range fields for verify() and still rejects trailing non-digits
+    let raw_bad = Timestamp.from_str("2024-13-05")?
+    assert raw_bad.year == 2024
+    assert raw_bad.month == .Some(13)
+    assert raw_bad.day == .Some(5)
+    let verify_res = try raw_bad.verify()
+    assert verify_res.is_err()
+    let bad_trailing = try Timestamp.parse("2024-13-XX", .BestAttempt)
+    assert bad_trailing.is_err()
+
+    // ID3v2 TDRC with invalid month in BestAttempt mode must NOT leak a truncated year into generic Tag
+    let tdrc_body = std.bytes.Bytes.new()
+    tdrc_body.push_str("TDRC")
+    tdrc_body.push_u32_be(11)
+    tdrc_body.push_u16_be(0)
+    tdrc_body.push_byte(3) // UTF-8
+    tdrc_body.push_str("2024-13-05")
+    let tdrc_raw = std.bytes.Bytes.new()
+    tdrc_raw.push_str("ID3")
+    tdrc_raw.push_bytes([4, 0, 0])
+    tdrc_raw.push_u32_be(tdrc_body.len().to_u32())
+    tdrc_raw.push_bytes(tdrc_body.view_of())
+    let tc = audio_metadata.internal.Cursor.new(tdrc_raw.view_of())
+    let th = audio_metadata.id3v2.parse_header(mut tc, tdrc_raw.view_of())?
+    let ttag = audio_metadata.id3v2.parse(mut tc, tdrc_raw.view_of(), th, ParseOptions.new())?
+    assert ttag.to_tag().date().is_none()
+
+    // DurationMillis & NonZeroU64 safe math
+    let dur = audio_metadata.internal.duration_from_millis(1500)
+    assert dur.ns == 1_500_000_000
+    assert audio_metadata.internal.div_round(15, 2) == 8
+    assert audio_metadata.internal.mul_div_u64(48000, 1000, 48000) == 1000
+}

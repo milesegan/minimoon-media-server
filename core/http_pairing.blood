@@ -1,0 +1,182 @@
+namespace minimoon
+
+// Pairing codes, token hashing, rate limits, and HMAC-SHA256 signed URLs (MMP v1 §4).
+
+pub const PAIRING_LIFETIME_SECS: u64 = 300
+pub const MAX_WRONG_CODES: u32 = 5
+pub const PAIRING_RATE_LIMIT: u64 = 10
+pub const PAIRING_RATE_WINDOW_NS: u64 = 600_000_000_000u64 // 10 min
+pub const SIGNED_URL_LIFETIME_SECS: u64 = 43200 // 12 hours
+
+/// A pairing request waiting for the user to enter its 6-digit code on the client.
+@derive(Eq, Show)
+pub struct PairingRequest {
+    pub pairing_id: str
+    pub code: str
+    pub client_name: str
+    pub app: str
+    pub platform: str
+    pub expires_in_secs: u64
+}
+
+priv struct PendingPairing {
+    request: PairingRequest
+    expires_ns: u64
+    wrong: u32 = 0
+}
+
+/// Pairings in progress, per-IP rate limiting, and notification history for UI/CLI subscribers.
+pub struct PairingStore {
+    priv pending: Map<str, PendingPairing> = Map.new()
+    priv recent: Map<str, Vec<u64>> = Map.new()
+    priv emitted: Vec<(u64, PairingRequest)> = []
+    priv next_seq: u64 = 0
+}
+
+pub fn PairingStore.new() -> PairingStore {
+    PairingStore {}
+}
+
+pub fn PairingStore.allow(mut p: PairingStore, addr: str, now_ns: u64) -> bool {
+    let times = p.recent.remove(addr) ?? []
+    let kept: Vec<u64> = []
+    for t in times {
+        if now_ns >= t && (now_ns - t) < PAIRING_RATE_WINDOW_NS {
+            kept.push(t)
+        }
+    }
+    if kept.len() >= PAIRING_RATE_LIMIT {
+        p.recent.insert(addr.clone(), move kept)
+        return false
+    }
+    kept.push(now_ns)
+    p.recent.insert(addr.clone(), move kept)
+    true
+}
+
+pub fn PairingStore.create_pairing(
+    mut p: PairingStore,
+    client_name: str,
+    app: str,
+    platform: str,
+    now_ns: u64,
+) -> PairingRequest needs { std.sys.Random } {
+    // Prune expired entries
+    let expired: Vec<str> = []
+    for k in p.pending.keys_view() {
+        if p.pending.get_view(k) is .Some(entry) {
+            if entry.expires_ns <= now_ns {
+                expired.push(k.clone())
+            }
+        }
+    }
+    for k in expired { let _ = p.pending.remove(k) }
+
+    let pairing_id = random_base64url(16)
+    let code = random_six_digits()
+    let req = PairingRequest {
+        pairing_id: pairing_id.clone()
+        code
+        client_name: client_name.clone()
+        app: app.clone()
+        platform: platform.clone()
+        expires_in_secs: PAIRING_LIFETIME_SECS
+    }
+    p.pending.insert(pairing_id, PendingPairing {
+        request: req.clone()
+        expires_ns: now_ns + PAIRING_LIFETIME_SECS * 1_000_000_000u64
+        wrong: 0
+    })
+    p.next_seq += 1
+    if p.emitted.len() >= 64 {
+        let kept: Vec<(u64, PairingRequest)> = []
+        for i in 1..p.emitted.len() {
+            kept.push(p.emitted[i].clone())
+        }
+        p.emitted = move kept
+    }
+    p.emitted.push((p.next_seq, req.clone()))
+    req
+}
+
+/// Returns all pairing requests emitted after `after_seq`, plus the new sequence cursor.
+pub fn PairingStore.poll_requests(p: PairingStore, after_seq: u64) -> (u64, Vec<PairingRequest>) {
+    let out: Vec<PairingRequest> = []
+    let latest = after_seq
+    for item in p.emitted {
+        if item.0 > after_seq {
+            out.push(item.1.clone())
+            if item.0 > latest { latest = item.0 }
+        }
+    }
+    (latest, out)
+}
+
+@derive(Eq, Show)
+pub enum ConfirmOutcome {
+    Accepted(PairingRequest)
+    NotFound
+    Expired
+    WrongCode
+    Locked
+}
+
+pub fn PairingStore.confirm(mut p: PairingStore, pairing_id: str, code: str, now_ns: u64) -> ConfirmOutcome {
+    let .Some(entry) = p.pending.remove(pairing_id) else {
+        return .NotFound
+    }
+    if entry.expires_ns <= now_ns {
+        return .Expired
+    }
+    if entry.wrong >= MAX_WRONG_CODES {
+        p.pending.insert(pairing_id.clone(), move entry)
+        return .Locked
+    }
+    if code.trim() != entry.request.code {
+        entry.wrong += 1
+        let locked = entry.wrong >= MAX_WRONG_CODES
+        p.pending.insert(pairing_id.clone(), move entry)
+        if locked { return .Locked } else { return .WrongCode }
+    }
+    .Accepted(entry.request)
+}
+
+pub fn random_base64url(n: u64) -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(n) catch { _ => Vec.new() }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+pub fn random_six_digits() -> str needs { std.sys.Random } {
+    let fallback: Vec<u8> = [0u8, 0, 0, 0]
+    let raw: Vec<u8> = std.sys.Random.bytes(4) catch { _ => fallback }
+    let v: u32 = if raw.len() >= 4 { std.bytes.load_u32_be(raw, 0) } else { 0 }
+    let code = (v.to_u64()) % 1_000_000u64
+    let s = "$code"
+    let out = std.bytes.Bytes.with_capacity(6)
+    let pad = if s.len() < 6 { 6 - s.len() } else { 0 }
+    for _ in 0..pad { out.push_byte('0') }
+    out.push_str(s)
+    out.to_str() ?? "000000"
+}
+
+/// SHA-256 hex digest of a bearer token (what `settings.json` stores).
+pub fn token_hash(token: str) -> str {
+    let digest = std.crypto.sha256(token)
+    std.enc.hex_str(digest)
+}
+
+/// Generates a 32-byte random URL-signing key, base64url encoded.
+pub fn new_signing_key() -> str needs { std.sys.Random } {
+    random_base64url(32)
+}
+
+/// Computes HMAC-SHA256 over `item\nclient\ngeneration\nexpires`.
+pub fn sign_content_url(key: [u8], item: str, client: str, generation: u64, expires: u64) -> [u8; 32] {
+    let payload = "$item\n$client\n$generation\n$expires"
+    std.crypto.hmac_sha256(key, payload)
+}
+
+pub fn verify_content_url_sig(key: [u8], item: str, client: str, generation: u64, expires: u64, sig: [u8]) -> bool {
+    let payload = "$item\n$client\n$generation\n$expires"
+    std.crypto.hmac_sha256_verify(key, payload, sig)
+}

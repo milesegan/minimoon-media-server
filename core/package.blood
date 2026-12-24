@@ -1,0 +1,45 @@
+Package {
+    name: "minimoon"
+    version: "1.0.7"
+    ffi: Ffi {
+        symbols: ["mmp_*"]
+        common: Link {
+            c_sources: ["c/platform.c"]
+        }
+        macos: Link {
+            frameworks: ["CoreFoundation", "CoreServices", "DiskArbitration", "IOKit"]
+        }
+    }
+    deps: [
+        Dep { name: "audio_metadata" }
+        Dep {
+            name: "mdns_sd"
+            source: .Git {
+                url: "https://github.com/milesegan/mdns-sd.git"
+                branch: "main"
+            }
+            caps: [.Clock, .Net, .Random, .Scheduler]
+            allow_ffi: true
+        }
+        Dep {
+            name: "remux"
+            source: .Git {
+                url: "https://github.com/8bury/remux.blood.git"
+                rev: "53e06be346e71e3dc84dd6f34787a2277829c9e3"
+                path: "remux"
+            }
+        }
+        Dep {
+            name: "remux.file"
+            source: .Git {
+                url: "https://github.com/8bury/remux.blood.git"
+                rev: "53e06be346e71e3dc84dd6f34787a2277829c9e3"
+                path: "file"
+            }
+            caps: [.Fs]
+        }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

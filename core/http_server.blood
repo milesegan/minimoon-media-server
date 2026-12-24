@@ -1,0 +1,955 @@
+namespace minimoon
+
+// HTTP/1.1 MMP v1 server over `std.sys.Net` (MMP v1 §3–§6).
+
+priv const STREAM_CHUNK_BYTES: u64 = 256 * 1024
+priv const MAX_REQ_HEAD_BYTES: u64 = 64 * 1024
+priv const MAX_REQ_BODY_BYTES: u64 = 64 * 1024
+priv const SSE_KEEPALIVE_NS: u64 = 20_000_000_000u64 // 20s
+
+/// Active download / SSE stream entry so device revocation or pausing closes them immediately.
+priv struct OpenTransfer {
+    client_id: Option<str>
+    is_download: bool
+    cancelled: bool = false
+}
+
+/// Shared registry of active content downloads and SSE streams + sleep state.
+pub struct TransferRegistry {
+    priv next_id: u64 = 0
+    priv active: Map<u64, OpenTransfer> = Map.new()
+    pub sleep: SleepState = SleepState {}
+}
+
+pub fn TransferRegistry.new(grace_ns: u64) -> TransferRegistry {
+    TransferRegistry { sleep: SleepState.new(grace_ns) }
+}
+
+pub fn TransferRegistry.register(mut r: TransferRegistry, client_id: Option<str>, is_download: bool) -> u64 {
+    r.next_id += 1
+    let id = r.next_id
+    r.active.insert(id, OpenTransfer { client_id: client_id.clone(), is_download, cancelled: false })
+    if is_download {
+        r.sleep.started()
+    }
+    id
+}
+
+pub fn TransferRegistry.unregister(mut r: TransferRegistry, id: u64, now_ns: u64) {
+    if r.active.remove(id) is .Some(t) {
+        if t.is_download {
+            r.sleep.finished(now_ns)
+        }
+    }
+}
+
+pub fn TransferRegistry.is_cancelled(r: TransferRegistry, id: u64) -> bool {
+    if r.active.get_view(id) is .Some(t) { t.cancelled } else { true }
+}
+
+pub fn TransferRegistry.cancel_client(mut r: TransferRegistry, client_id: str) -> u64 {
+    let count: u64 = 0
+    let ids: Vec<u64> = []
+    for k in r.active.keys_view() { ids.push(k) }
+    for id in ids {
+        if r.active.remove(id) is .Some(t) {
+            if t.client_id == .Some(client_id.clone()) {
+                t.cancelled = true
+                if t.is_download { count += 1 }
+            }
+            r.active.insert(id, move t)
+        }
+    }
+    count
+}
+
+pub fn TransferRegistry.cancel_all(mut r: TransferRegistry) {
+    let ids: Vec<u64> = []
+    for k in r.active.keys_view() { ids.push(k) }
+    for id in ids {
+        if r.active.remove(id) is .Some(t) {
+            t.cancelled = true
+            r.active.insert(id, move t)
+        }
+    }
+}
+
+pub fn TransferRegistry.active_download_count(r: TransferRegistry) -> u64 {
+    let n: u64 = 0
+    for k in r.active.keys_view() {
+        if r.active.get_view(k) is .Some(t) {
+            if t.is_download && !t.cancelled { n += 1 }
+        }
+    }
+    n
+}
+
+/// Shared state passed to each HTTP connection handler.
+pub linear struct HttpContext {
+    pub library: LibraryHandle
+    pub transfers: std.sync.Shared<std.sync.Mutex<TransferRegistry>>
+    pub pairing: std.sync.Shared<std.sync.Mutex<PairingStore>>
+    pub art_cache_dir: str
+    pub software_version: str
+}
+
+pub fn HttpContext.share(c: HttpContext) -> HttpContext {
+    HttpContext {
+        library: c.library.share()
+        transfers: c.transfers.share()
+        pairing: c.pairing.share()
+        art_cache_dir: c.art_cache_dir.clone()
+        software_version: c.software_version.clone()
+    }
+}
+
+pub fn HttpContext.release(move c: HttpContext) {
+    let HttpContext { library, transfers, pairing, art_cache_dir, software_version } = move c
+    let _ = art_cache_dir
+    let _ = software_version
+    LibraryHandle.release(move library)
+    std.sync.Shared.release_mutex(move transfers)
+    std.sync.Shared.release_mutex(move pairing)
+}
+
+priv struct ParsedHttpReq {
+    method: str
+    path: str
+    query: str
+    headers: Map<str, str> // lowercased header names
+    body: Vec<u8>
+    keep_alive: bool
+}
+
+/// Handles one TCP client connection (HTTP/1.1 with optional keep-alive).
+pub fn handle_http_connection(move fd: std.os.Fd, move ctx: HttpContext) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, PlatformSys } {
+    defer {
+        std.sys.Net.close_quiet(move fd)
+        HttpContext.release(move ctx)
+    }
+    let peer_ip = platform_peer_ip(fd)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        let req_opt = read_http_request(fd, mut buf)
+        let .Some(req) = req_opt else { break }
+        let keep = dispatch_http_request(fd, peer_ip, req, ctx)
+        if !keep { break }
+    }
+}
+
+priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<ParsedHttpReq> needs { std.sys.Net } {
+    // Wait for `\r\n\r\n`
+    let hdr_end: Option<u64> = .None
+    while hdr_end.is_none() {
+        let view_b = buf.view_of()
+        let pos = std.bytes.find(view_b, 0, view_b.len(), b"\r\n\r\n")
+        if pos < view_b.len() {
+            hdr_end = .Some(pos)
+            break
+        }
+        if view_b.len() >= MAX_REQ_HEAD_BYTES { return .None }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { _ => return .None }
+        if n == 0 { return .None }
+    }
+    let .Some(end_pos) = hdr_end else { return .None }
+    let head_str = std.text.from_utf8_lossy(buf.view_range(0, end_pos))
+    buf.consume(end_pos + 4)
+
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_line = lines[0].split(" ")
+    if req_line.len() < 2 { return .None }
+    let method = req_line[0].clone()
+    let target = req_line[1].clone()
+    let version = if req_line.len() >= 3 { req_line[2].clone() } else { "HTTP/1.1" }
+
+    let (path, query): (str, str) = if (try target.find("?")) is .Ok(q) {
+        let p = target[0..q].clone()
+        let qs = target[q + 1..].clone()
+        (p, qs)
+    } else {
+        (target, "")
+    }
+
+    let headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if (try line.find(":")) is .Ok(colon) {
+            let k = ascii_lower(line[0..colon].trim())
+            let v = line[colon + 1..].trim()
+            if headers.remove(k) is .Some(prev) {
+                headers.insert(k, "$prev, $v")
+            } else {
+                headers.insert(k, v)
+            }
+        }
+    }
+
+    let content_len: u64 = if headers.lookup("content-length") is .Some(cl) {
+        let parsed: Option<u64> = try std.num.parse_u64(cl)
+        parsed ?? 0
+    } else {
+        0
+    }
+    if content_len > MAX_REQ_BODY_BYTES { return .None }
+    while buf.len() < content_len {
+        let need = content_len - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, if need > 4096 { 4096 } else { need }) catch { _ => return .None }
+        if n == 0 { return .None }
+    }
+    let body: Vec<u8> = []
+    if content_len > 0 {
+        body.push_bytes(buf.view_range(0, content_len))
+        buf.consume(content_len)
+    }
+    let conn_hdr = ascii_lower(headers.lookup("connection") ?? "")
+    let keep_alive = if version == "HTTP/1.0" {
+        conn_hdr.contains("keep-alive")
+    } else {
+        !conn_hdr.contains("close")
+    }
+    .Some(ParsedHttpReq { method, path, query, headers, body, keep_alive })
+}
+
+priv fn dispatch_http_request(fd: std.os.Fd, peer_ip: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, PlatformSys } {
+    let is_get = req.method == "GET"
+    let is_head = req.method == "HEAD"
+    let is_post = req.method == "POST"
+
+    // Route matching
+    if req.path == "/v1/server" {
+        if !is_get && !is_head {
+            return send_error(fd, 405, "method_not_allowed", "this route only answers GET and HEAD", req.keep_alive)
+        }
+        return handle_server_info(fd, req, ctx, is_head)
+    }
+    if req.path == "/v1/index" {
+        if !is_get && !is_head {
+            return send_error(fd, 405, "method_not_allowed", "this route only answers GET and HEAD", req.keep_alive)
+        }
+        return handle_index(fd, req, ctx, is_head)
+    }
+    if req.path == "/v1/events" {
+        if !is_get {
+            return send_error(fd, 405, "method_not_allowed", "this route only answers GET", req.keep_alive)
+        }
+        handle_events(fd, req, ctx)
+        return false
+    }
+    if req.path == "/v1/pair" {
+        if !is_post {
+            return send_error(fd, 405, "method_not_allowed", "this route only answers POST", req.keep_alive)
+        }
+        return handle_pair(fd, peer_ip, req, ctx)
+    }
+    if req.path.starts_with("/v1/pair/") && req.path.ends_with("/confirm") {
+        let inner_len = req.path.len() - 9 - 8
+        if inner_len > 0 {
+            let pid = req.path[9..9 + inner_len].clone()
+            if !pid.contains("/") {
+                if !is_post {
+                    return send_error(fd, 405, "method_not_allowed", "this route only answers POST", req.keep_alive)
+                }
+                return handle_pair_confirm(fd, peer_ip, pid, req, ctx)
+            }
+        }
+    }
+    if req.path.starts_with("/v1/c/") {
+        let id = req.path[6..].clone()
+        if !id.is_empty() && !id.contains("/") {
+            if !is_get && !is_head {
+                return send_error(fd, 405, "method_not_allowed", "this route only answers GET and HEAD", req.keep_alive)
+            }
+            return handle_signed_content(fd, id, req, ctx, is_head)
+        }
+    }
+    if req.path.starts_with("/v1/items/") {
+        let rest = req.path[10..].clone()
+        if (try rest.find("/")) is .Ok(slash) {
+            let id = rest[0..slash].clone()
+            let sub = rest[slash + 1..].clone()
+            if !id.is_empty() && !sub.contains("/") {
+                if sub == "content" || sub == "content-url" || sub == "art" || sub == "lyrics" {
+                    if !is_get && !is_head {
+                        return send_error(fd, 405, "method_not_allowed", "this route only answers GET and HEAD", req.keep_alive)
+                    }
+                    if sub == "content" {
+                        return handle_item_content(fd, id, req, ctx, is_head)
+                    } else if sub == "content-url" {
+                        return handle_content_url(fd, id, req, ctx)
+                    } else if sub == "art" {
+                        return handle_item_art(fd, id, req, ctx, is_head)
+                    } else {
+                        return handle_item_lyrics(fd, id, req, ctx, is_head)
+                    }
+                }
+            }
+        }
+    }
+    send_error(fd, 404, "not_found", "no such route", req.keep_alive)
+}
+
+@derive(Eq)
+priv enum AuthResult {
+    Allowed(Option<str>)
+    Denied { code: str, message: str }
+}
+
+priv fn check_auth(pub_view: Published, headers: Map<str, str>) -> AuthResult {
+    if pub_view.auth.mode != .Pairing {
+        return .Allowed(.None)
+    }
+    let .Some(auth_hdr) = headers.lookup("authorization") else {
+        return .Denied { code: "not_paired", message: "this server requires pairing" }
+    }
+    if !auth_hdr.starts_with("Bearer ") {
+        return .Denied { code: "not_paired", message: "this server requires pairing" }
+    }
+    let tok = auth_hdr[7..].trim()
+    let hash = token_hash(tok)
+    for d in pub_view.auth.devices {
+        if d.token_hash == hash {
+            if d.revoked {
+                return .Denied { code: "token_revoked", message: "this device was revoked" }
+            }
+            return .Allowed(.Some(d.client_id.clone()))
+        }
+    }
+    .Denied { code: "not_paired", message: "this device isn't paired" }
+}
+
+priv fn still_paired(ctx: HttpContext, client: Option<str>) -> bool {
+    let .Some(cid) = client else { return true }
+    let pub_view = ctx.library.published()
+    for d in pub_view.auth.devices {
+        if d.client_id == cid && !d.revoked {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net } {
+    let pub_view = ctx.library.published()
+    let paired = check_auth(pub_view, req.headers) is .Allowed(_)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, pub_view.server_id)
+    out.push_str(",\"name\":")
+    push_json_str(mut out, pub_view.name)
+    out.push_str(",\"auth\":")
+    push_json_str(mut out, pub_view.auth.mode.as_str())
+    out.push_str(",\"protocol\":{\"major\":")
+    out.push_u64(PROTOCOL_MAJOR.to_u64())
+    out.push_str(",\"minor\":")
+    out.push_u64(PROTOCOL_MINOR.to_u64())
+    out.push_str(",\"features\":[\"art-resize\",\"events\"]},\"software\":{\"name\":\"minimoon-media-server\",\"version\":")
+    push_json_str(mut out, ctx.software_version)
+    out.push_byte('}')
+    if paired {
+        out.push_str(",\"sharedFolders\":[")
+        for i in 0..pub_view.folders.len() {
+            if i > 0 { out.push_byte(',') }
+            let f = pub_view.folders[i]
+            out.push_str("{\"id\":")
+            push_json_str(mut out, f.id)
+            out.push_str(",\"name\":")
+            push_json_str(mut out, f.name)
+            out.push_str(",\"available\":")
+            out.push_str(if f.available { "true" } else { "false" })
+            out.push_byte('}')
+        }
+        out.push_str("],\"index\":{\"etag\":")
+        push_json_str(mut out, pub_view.index.full.etag)
+        out.push_str(",\"filesEtag\":")
+        push_json_str(mut out, pub_view.index.files.etag)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    let body = std.bytes.Bytes.into_vec(move out)
+    send_response(fd, 200, [("Content-Type", "application/json"), ("Cache-Control", "no-cache")], body, head, req.keep_alive)
+}
+
+priv fn handle_index(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net } {
+    let pub_view = ctx.library.published()
+    if check_auth(pub_view, req.headers) is .Denied { code, message } {
+        return send_error(fd, 401, code, message, req.keep_alive)
+    }
+    let view_kind = "full"
+    if !req.query.is_empty() {
+        for pair in req.query.split("&") {
+            if pair.starts_with("view=") {
+                let v = pair[5..].clone()
+                if v == "full" || v == "files" {
+                    view_kind = v
+                } else {
+                    return send_error(fd, 400, "unsupported_feature", "view must be full or files", req.keep_alive)
+                }
+            }
+        }
+    }
+    let rep = if view_kind == "files" { pub_view.index.files } else { pub_view.index.full }
+    let etag = rep.etag.clone()
+    if none_match(req.headers.lookup("if-none-match"), etag) {
+        return send_response(fd, 304, [("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")], [], true, req.keep_alive)
+    }
+    let want_gz = accepts_gzip(req.headers.lookup("accept-encoding"))
+    if want_gz {
+        let body = rep.gzipped()
+        send_response(
+            fd,
+            200,
+            [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache"), ("Content-Encoding", "gzip")],
+            body,
+            head,
+            req.keep_alive,
+        )
+    } else {
+        send_response(
+            fd,
+            200,
+            [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")],
+            rep.plain,
+            head,
+            req.keep_alive,
+        )
+    }
+}
+
+priv fn handle_item_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
+    let pub_view = ctx.library.published()
+    let client = match check_auth(pub_view, req.headers) {
+        .Allowed(c) => c
+        .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
+    }
+    let .Some(item) = pub_view.items.lookup(id) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    serve_content(fd, pub_view, item, req, ctx, head, client)
+}
+
+priv fn serve_content(
+    fd: std.os.Fd,
+    pub_view: Published,
+    item: ServedItem,
+    req: ParsedHttpReq,
+    ctx: HttpContext,
+    head: bool,
+    client: Option<str>,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
+    let .Some(folder) = pub_view.folder_cloned(item.folder) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    if !folder.available {
+        return send_error(fd, 503, "folder_unavailable", "the item's shared folder is unavailable", req.keep_alive)
+    }
+    let .Some(resolved_path) = resolve_inside(folder.root, item.path) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    let canon_path = std.sys.Fs.resolve(resolved_path) catch { _ => resolved_path.clone() }
+    let file = SafeFile.open(folder.root, item.path) catch {
+        _ => return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    defer SafeFile.close(move file)
+
+    let stat_res = try { file.stat()? }
+    let .Ok((file_size, mtime_ns)) = stat_res else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    let etag = content_etag(file_size, mtime_ns, item.rev)
+    let last_mod = format_http_date(mtime_ns / 1_000_000_000i64)
+    let content_type: str = if item.mime is .Some(m) { m.clone() } else { "application/octet-stream" }
+
+    if none_match(req.headers.lookup("if-none-match"), etag) {
+        return send_response(fd, 304, [("Accept-Ranges", "bytes"), ("ETag", etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
+    }
+
+    let range_req: RangeRequest = if if_range_allows(req.headers.lookup("if-range"), etag) {
+        parse_range(req.headers.lookup("range"), file_size)
+    } else {
+        .Whole
+    }
+
+    let (status, start, length, content_range_opt): (u16, u64, u64, Option<str>) = match range_req {
+        .Whole => (200, 0, file_size, .None)
+        .Range { start, end } => (206, start, end - start + 1, .Some("bytes $start-$end/$file_size"))
+        .Unsatisfiable => {
+            let err_body = error_json_bytes("range_not_satisfiable", "the range starts past the end of the file")
+            return send_response(
+                fd,
+                416,
+                [("Content-Type", "application/json"), ("Accept-Ranges", "bytes"), ("ETag", etag), ("Last-Modified", last_mod), ("Content-Range", "bytes */$file_size")],
+                err_body,
+                head,
+                req.keep_alive,
+            )
+        }
+    }
+
+    let resp_hdrs: Vec<(str, str)> = [
+        ("Accept-Ranges", "bytes"),
+        ("ETag", etag),
+        ("Last-Modified", last_mod),
+        ("Content-Type", content_type),
+    ]
+    if content_range_opt is .Some(cr) {
+        resp_hdrs.push(("Content-Range", cr))
+    }
+
+    if head || length == 0 {
+        return send_response_with_len(fd, status, resp_hdrs, length, [], true, req.keep_alive)
+    }
+
+    let transfer_id = ctx.transfers.with_mutex { mut r => r.register(client.clone(), true) }
+    defer {
+        let now_ns = std.sys.Clock.now()
+        ctx.transfers.with_mutex { mut r => r.unregister(transfer_id, now_ns) }
+    }
+    if !still_paired(ctx, client) {
+        return send_error(fd, 401, "token_revoked", "this device was revoked", req.keep_alive)
+    }
+
+    // Send response head
+    let head_bytes = format_response_head(status, resp_hdrs, length, req.keep_alive)
+    if (try std.sys.Net.send(fd, head_bytes)) is .Err(_) {
+        return false
+    }
+
+    // Stream chunks with mid-transfer file change & cancellation check (MMP v1 §6)
+    let started_write = ctx.library.last_write(canon_path)
+    let pos = start
+    let rem = length
+    while rem > 0 {
+        let cancelled = ctx.transfers.with_mutex { r => r.is_cancelled(transfer_id) }
+        if cancelled { return false }
+        let chunk_len = if rem > STREAM_CHUNK_BYTES { STREAM_CHUNK_BYTES } else { rem }
+        let chunk = file.read_exact_at(pos, chunk_len) catch { _ => return false }
+        pos += chunk_len
+        rem -= chunk_len
+        if rem == 0 {
+            // Final chunk: verify size, mtime_ns, and watcher write log before sending (RFC 9112 §6.3)
+            let cur_stat = try { file.stat()? }
+            let changed = match cur_stat {
+                .Ok((sz2, mt2)) => sz2 != file_size || mt2 != mtime_ns || ctx.library.last_write(canon_path) != started_write
+                .Err(_) => true
+            }
+            if changed {
+                return false
+            }
+        }
+        if (try std.sys.Net.send(fd, chunk)) is .Err(_) {
+            return false
+        }
+    }
+    req.keep_alive
+}
+
+priv fn handle_item_art(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
+    let pub_view = ctx.library.published()
+    let client = match check_auth(pub_view, req.headers) {
+        .Allowed(c) => c
+        .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
+    }
+    let max_size = match parse_max_size(req.query) {
+        .Ok(ms) => ms
+        .Err(msg) => return send_error(fd, 400, "unsupported_feature", msg, req.keep_alive)
+    }
+    let .Some(item) = pub_view.items.lookup(id) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    let .Some(folder) = pub_view.folder_cloned(item.folder) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    if !folder.available {
+        return send_error(fd, 503, "folder_unavailable", "the item's shared folder is unavailable", req.keep_alive)
+    }
+    let .Some(path) = resolve_inside(folder.root, item.path) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    let st = std.sys.Fs.stat(path) catch { _ => return send_error(fd, 404, "not_found", "no such item", req.keep_alive) }
+    let c_etag = content_etag(st.len, st.modified.ns, item.rev)
+    let c_etag_inner = if c_etag.len() >= 2 { c_etag[1..c_etag.len() - 1].clone() } else { c_etag.clone() }
+    let last_mod = format_http_date(st.modified.ns / 1_000_000_000i64)
+    let is_image = file_type(split_name(item.path)).kind == .Image
+
+    let .Some(ms) = max_size else {
+        if is_image {
+            return serve_content(fd, pub_view, item, req, ctx, head, client)
+        }
+        let art_etag = "\"$c_etag_inner-art\""
+        if none_match(req.headers.lookup("if-none-match"), art_etag) {
+            return send_response(fd, 304, [("ETag", art_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
+        }
+        let pic_opt = read_art(path, item.reader) catch { _ => .None }
+        let .Some(pic) = pic_opt else {
+            return send_error(fd, 404, "not_found", "this item has no embedded art", req.keep_alive)
+        }
+        return send_response(fd, 200, [("ETag", art_etag), ("Last-Modified", last_mod), ("Content-Type", pic.mime)], pic.data, head, req.keep_alive)
+    }
+
+    let resized_etag = "\"$c_etag_inner-art$ms-r$ART_RESIZER_VERSION\""
+    if none_match(req.headers.lookup("if-none-match"), resized_etag) {
+        return send_response(fd, 304, [("ETag", resized_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
+    }
+    let .Some(jpeg) = load_or_resize_art(ctx.art_cache_dir, id, c_etag, ms, path, is_image, item.reader) else {
+        return send_error(fd, 404, "not_found", "this item has no art to resize", req.keep_alive)
+    }
+    send_response(fd, 200, [("ETag", resized_etag), ("Last-Modified", last_mod), ("Content-Type", "image/jpeg")], jpeg, head, req.keep_alive)
+}
+
+priv fn handle_item_lyrics(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs } {
+    let pub_view = ctx.library.published()
+    if check_auth(pub_view, req.headers) is .Denied { code, message } {
+        return send_error(fd, 401, code, message, req.keep_alive)
+    }
+    let .Some(item) = pub_view.items.lookup(id) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    let .Some(folder) = pub_view.folder_cloned(item.folder) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    if !folder.available {
+        return send_error(fd, 503, "folder_unavailable", "the item's shared folder is unavailable", req.keep_alive)
+    }
+    let .Some(path) = resolve_inside(folder.root, item.path) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    let st = std.sys.Fs.stat(path) catch { _ => return send_error(fd, 404, "not_found", "no such item", req.keep_alive) }
+    let c_etag = content_etag(st.len, st.modified.ns, item.rev)
+    let c_etag_inner = if c_etag.len() >= 2 { c_etag[1..c_etag.len() - 1].clone() } else { c_etag.clone() }
+    let lyr_etag = "\"$c_etag_inner-lyrics\""
+    let last_mod = format_http_date(st.modified.ns / 1_000_000_000i64)
+    if none_match(req.headers.lookup("if-none-match"), lyr_etag) {
+        return send_response(fd, 304, [("ETag", lyr_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
+    }
+    let text_opt = read_lyrics(path, item.reader) catch { _ => .None }
+    let .Some(text) = text_opt else {
+        return send_error(fd, 404, "not_found", "this item has no embedded lyrics", req.keep_alive)
+    }
+    send_response(fd, 200, [("ETag", lyr_etag), ("Last-Modified", last_mod), ("Content-Type", "text/plain; charset=utf-8")], std.bytes.of_str(text), head, req.keep_alive)
+}
+
+priv fn handle_pair(fd: std.os.Fd, peer_ip: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let pub_view = ctx.library.published()
+    if pub_view.auth.mode != .Pairing {
+        return send_error(fd, 400, "unsupported_feature", "this server doesn't require pairing", req.keep_alive)
+    }
+    let now_ns = std.sys.Clock.now()
+    let allowed = ctx.pairing.with_mutex { mut p => p.allow(peer_ip, now_ns) }
+    if !allowed {
+        return send_error(fd, 429, "pairing_locked", "too many pairing attempts from this address", req.keep_alive)
+    }
+    let (client_name, app_name, platform) = parse_pair_body(req.body)
+    let preq = ctx.pairing.with_mutex { mut p => p.create_pairing(client_name, app_name, platform, now_ns) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"pairingId\":")
+    push_json_str(mut out, preq.pairing_id)
+    out.push_str(",\"expiresIn\":")
+    out.push_u64(preq.expires_in_secs)
+    out.push_byte('}')
+    send_response(fd, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive)
+}
+
+priv fn handle_pair_confirm(fd: std.os.Fd, peer_ip: str, pairing_id: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now_ns = std.sys.Clock.now()
+    let allowed = ctx.pairing.with_mutex { mut p => p.allow(peer_ip, now_ns) }
+    if !allowed {
+        return send_error(fd, 429, "pairing_locked", "too many pairing attempts from this address", req.keep_alive)
+    }
+    let code = parse_confirm_code(req.body)
+    let outcome = ctx.pairing.with_mutex { mut p => p.confirm(pairing_id, code, now_ns) }
+    let preq = match move outcome {
+        .Accepted(r) => r
+        .NotFound => return send_error(fd, 404, "not_found", "no such pairing", req.keep_alive)
+        .Expired => return send_error(fd, 410, "pairing_expired", "the pairing code expired", req.keep_alive)
+        .WrongCode => return send_error(fd, 403, "pairing_code_wrong", "wrong pairing code", req.keep_alive)
+        .Locked => return send_error(fd, 403, "pairing_locked", "too many wrong codes for this pairing", req.keep_alive)
+    }
+    let token = random_base64url(32)
+    let client_id = new_uuid_v4()
+    let now_ms = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+    let device = PairedDevice {
+        client_id: client_id.clone()
+        client_name: preq.client_name
+        app: preq.app
+        platform: preq.platform
+        token_hash: token_hash(token)
+        generation: 1
+        paired_at: now_ms
+        revoked: false
+    }
+    let server_id = ctx.library.add_paired_device(move device) catch {
+        _ => return send_error(fd, 500, "internal_error", "can't save the pairing", req.keep_alive)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"clientId\":")
+    push_json_str(mut out, client_id)
+    out.push_str(",\"token\":")
+    push_json_str(mut out, token)
+    out.push_str(",\"serverId\":")
+    push_json_str(mut out, server_id)
+    out.push_byte('}')
+    send_response(fd, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive)
+}
+
+priv fn handle_content_url(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let pub_view = ctx.library.published()
+    let client_opt = match check_auth(pub_view, req.headers) {
+        .Allowed(c) => c
+        .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
+    }
+    if !pub_view.items.contains(id) {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    let (client_id, key) = match (client_opt, pub_view.auth.signing_key) {
+        (.Some(c), .Some(k)) => (c, k)
+        _ => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"url\":")
+            push_json_str(mut out, "/v1/items/$id/content")
+            out.push_byte('}')
+            return send_response(fd, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive)
+        }
+    }
+    let gen_opt: Option<u64> = .None
+    for d in pub_view.auth.devices {
+        if d.client_id == client_id {
+            gen_opt = .Some(d.generation)
+            break
+        }
+    }
+    let .Some(gen) = gen_opt else {
+        return send_error(fd, 401, "not_paired", "this device isn't paired", req.keep_alive)
+    }
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let expires = now_s + SIGNED_URL_LIFETIME_SECS
+    let sig_bytes = sign_content_url(key, id, client_id, gen, expires)
+    let sig = std.enc.base64_str(sig_bytes, .UrlNoPad)
+    let url = "/v1/c/$id?client=$client_id&gen=$gen&exp=$expires&sig=$sig"
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"url\":")
+    push_json_str(mut out, url)
+    out.push_str(",\"expiresIn\":")
+    out.push_u64(SIGNED_URL_LIFETIME_SECS)
+    out.push_byte('}')
+    send_response(fd, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive)
+}
+
+priv fn handle_signed_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
+    let pub_view = ctx.library.published()
+    let .Some(item) = pub_view.items.lookup(id) else {
+        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+    }
+    if pub_view.auth.mode != .Pairing {
+        return serve_content(fd, pub_view, item, req, ctx, head, .None)
+    }
+    let params: Map<str, str> = Map.new()
+    for pair in req.query.split("&") {
+        if (try pair.find("=")) is .Ok(eq) {
+            params.insert(pair[0..eq].clone(), pair[eq + 1..].clone())
+        }
+    }
+    let .Some(client) = params.lookup("client") else {
+        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+    }
+    let .Some(gen_s) = params.lookup("gen") else {
+        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+    }
+    let .Some(exp_s) = params.lookup("exp") else {
+        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+    }
+    let .Some(sig_s) = params.lookup("sig") else {
+        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+    }
+    let gen_opt: Option<u64> = try std.num.parse_u64(gen_s)
+    let exp_opt: Option<u64> = try std.num.parse_u64(exp_s)
+    let (.Some(gen), .Some(exp)) = (gen_opt, exp_opt) else {
+        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+    }
+    let .Some(key) = pub_view.auth.signing_key else {
+        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+    }
+    let sig_dec: Option<Vec<u8>> = try std.enc.base64_decode_vec(sig_s, .UrlNoPad)
+    let .Some(sig_bytes) = sig_dec else {
+        return send_error(fd, 401, "not_paired", "bad signature", req.keep_alive)
+    }
+    if !verify_content_url_sig(key, id, client, gen, exp, sig_bytes) {
+        return send_error(fd, 401, "not_paired", "bad signature", req.keep_alive)
+    }
+    let matched_dev: Option<PairedDevice> = .None
+    for d in pub_view.auth.devices {
+        if d.client_id == client {
+            matched_dev = .Some(d.clone())
+            break
+        }
+    }
+    let .Some(dev) = matched_dev else {
+        return send_error(fd, 401, "not_paired", "this device isn't paired", req.keep_alive)
+    }
+    if dev.revoked || dev.generation != gen {
+        return send_error(fd, 401, "token_revoked", "this device was revoked", req.keep_alive)
+    }
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    if exp < now_s {
+        return send_error(fd, 401, "url_expired", "the URL expired", req.keep_alive)
+    }
+    serve_content(fd, pub_view, item, req, ctx, head, .Some(client))
+}
+
+priv fn handle_events(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext) needs { std.sys.Net, std.sys.Clock } {
+    let pub_view = ctx.library.published()
+    let client = match check_auth(pub_view, req.headers) {
+        .Allowed(c) => c
+        .Denied { code, message } => {
+            let _ = send_error(fd, 401, code, message, false)
+            return
+        }
+    }
+    let stream_id = ctx.transfers.with_mutex { mut r => r.register(client.clone(), false) }
+    defer {
+        let now_ns = std.sys.Clock.now()
+        ctx.transfers.with_mutex { mut r => r.unregister(stream_id, now_ns) }
+    }
+    if !still_paired(ctx, client) {
+        let _ = send_error(fd, 401, "token_revoked", "this device was revoked", false)
+        return
+    }
+    let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    if (try std.sys.Net.send(fd, sse_head)) is .Err(_) { return }
+
+    let cursor = ctx.library.event_cursor()
+    let last_ping = std.sys.Clock.now()
+    loop {
+        let cancelled = ctx.transfers.with_mutex { r => r.is_cancelled(stream_id) }
+        if cancelled { break }
+        let (next_cur, lagged, events) = ctx.library.poll_events(cursor)
+        cursor = next_cur
+        if lagged {
+            if (try std.sys.Net.send(fd, "event: shared-folders-changed\ndata: {}\n\n")) is .Err(_) { break }
+            last_ping = std.sys.Clock.now()
+        }
+        for ev in events {
+            let frame = format_sse_event(ev)
+            if (try std.sys.Net.send(fd, frame)) is .Err(_) { return }
+            last_ping = std.sys.Clock.now()
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= last_ping && (now_ns - last_ping) >= SSE_KEEPALIVE_NS {
+            if (try std.sys.Net.send(fd, ": keep-alive\n\n")) is .Err(_) { break }
+            last_ping = now_ns
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+}
+
+priv fn format_sse_event(ev: ServerEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    match ev {
+        .IndexChanged { etag, files_etag } => {
+            out.push_str("event: index-changed\ndata: {\"etag\":")
+            push_json_str(mut out, etag)
+            out.push_str(",\"filesEtag\":")
+            push_json_str(mut out, files_etag)
+            out.push_str("}\n\n")
+        }
+        .FolderAvailability { shared_folder_id, available } => {
+            out.push_str("event: folder-availability\ndata: {\"sharedFolderId\":")
+            push_json_str(mut out, shared_folder_id)
+            out.push_str(",\"available\":")
+            out.push_str(if available { "true" } else { "false" })
+            out.push_str("}\n\n")
+        }
+        .SharedFoldersChanged => {
+            out.push_str("event: shared-folders-changed\ndata: {}\n\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_pair_body(body: [u8]) -> (str, str, str) {
+    let c = std.json.Cursor.new(body)
+    let name = c.str_or("clientName", "") catch { _ => "" }
+    let app = c.str_or("app", "") catch { _ => "" }
+    let plat = c.str_or("platform", "") catch { _ => "" }
+    (name, app, plat)
+}
+
+priv fn parse_confirm_code(body: [u8]) -> str {
+    let c = std.json.Cursor.new(body)
+    c.str_or("code", "") catch { _ => "" }
+}
+
+priv fn error_json_bytes(code: str, message: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"error\":{\"code\":")
+    push_json_str(mut out, code)
+    out.push_str(",\"message\":")
+    push_json_str(mut out, message)
+    out.push_str("}}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn send_error(fd: std.os.Fd, status: u16, code: str, message: str, keep_alive: bool) -> bool needs { std.sys.Net } {
+    let body = error_json_bytes(code, message)
+    send_response(fd, status, [("Content-Type", "application/json")], body, false, keep_alive)
+}
+
+priv fn send_response(fd: std.os.Fd, status: u16, headers: [(str, str)], body: [u8], head: bool, keep_alive: bool) -> bool needs { std.sys.Net } {
+    send_response_with_len(fd, status, headers, body.len(), body, head, keep_alive)
+}
+
+priv fn send_response_with_len(
+    fd: std.os.Fd,
+    status: u16,
+    headers: [(str, str)],
+    content_len: u64,
+    body: [u8],
+    head: bool,
+    keep_alive: bool,
+) -> bool needs { std.sys.Net } {
+    let head_bytes = format_response_head(status, headers, content_len, keep_alive)
+    if (try std.sys.Net.send(fd, head_bytes)) is .Err(_) { return false }
+    if !head && !body.is_empty() {
+        if (try std.sys.Net.send(fd, body)) is .Err(_) { return false }
+    }
+    keep_alive
+}
+
+priv fn format_response_head(status: u16, headers: [(str, str)], content_len: u64, keep_alive: bool) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK"
+        206 => "Partial Content"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        410 => "Gone"
+        416 => "Range Not Satisfiable"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        503 => "Service Unavailable"
+        _ => "OK"
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\n")
+    for h in headers {
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    if status != 304 {
+        out.push_str("Content-Length: ")
+        out.push_u64(content_len)
+        out.push_str("\r\n")
+    }
+    out.push_str(if keep_alive { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    std.bytes.Bytes.into_vec(move out)
+}

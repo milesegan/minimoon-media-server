@@ -1,0 +1,130 @@
+namespace audio_metadata
+
+/// Format-agnostic reader that detects file types (by extension or content) and reads tags and properties.
+pub struct Probe {
+    data: Vec<u8>
+    pub options: ParseOptions = ParseOptions {}
+    pub file_type: Option<FileType> = .None
+}
+
+/// Create a Probe from an owned byte vector.
+pub fn Probe.new(move data: Vec<u8>) -> Probe {
+    Probe { data }
+}
+
+/// Create a Probe by copying a byte slice.
+pub fn Probe.from_bytes(bytes: [u8]) -> Probe {
+    Probe { data: audio_metadata.internal.slice_to_vec(bytes) }
+}
+
+/// Create a Probe with an explicitly known FileType.
+pub fn Probe.with_file_type(move data: Vec<u8>, file_type: FileType) -> Probe {
+    Probe { data, file_type: .Some(file_type) }
+}
+
+/// Open an audio file from disk and infer an initial FileType from its path extension.
+pub fn Probe.open(path: str) -> Probe needs { std.sys.Fs } fails { Error } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.io("Failed to read file: $path")
+    }
+    let guessed = FileType.from_path(path)
+    Probe { data: bytes, file_type: guessed }
+}
+
+pub fn Probe.set_file_type(move p: Probe, file_type: FileType) -> Probe {
+    Probe { file_type: .Some(file_type), ..p }
+}
+
+pub fn Probe.with_options(move p: Probe, options: ParseOptions) -> Probe {
+    Probe { options, ..p }
+}
+
+/// Guess the FileType by inspecting the content bytes (skipping leading ID3v2/APEv2 tags or junk bytes).
+pub fn Probe.guess_file_type(move p: Probe) -> Probe {
+    let guessed = guess_file_type_from_bytes(p.data.view_of(), p.options.max_junk_bytes)
+    let resolved: Option<FileType> = match guessed {
+        .Some(ft) => .Some(ft)
+        .None => p.file_type
+    }
+    Probe { file_type: resolved, ..p }
+}
+
+/// Read the probed audio file into a format-agnostic `TaggedFile`.
+pub fn Probe.read(p: Probe) -> TaggedFile fails { Error } {
+    let .Some(ft) = p.file_type else {
+        fail Error.unknown_format()
+    }
+    read_bytes_as(p.data.view_of(), ft, p.options)?
+}
+
+/// Detect the audio file type from raw file bytes (handling leading ID3v2/APEv2 tags and junk bytes).
+pub fn guess_file_type_from_bytes(data: [u8], max_junk_bytes: u64) -> Option<FileType> {
+    if data.is_empty() {
+        return .None
+    }
+    let head_len = if data.len() < 36 { data.len() } else { 36 }
+    if FileType.from_buffer(data[0..head_len]) is .Some(ft) {
+        return .Some(ft)
+    }
+
+    // Skip any consecutive leading ID3v2 or APEv2 headers
+    let pos: u64 = 0
+    while pos < data.len() {
+        let rem = data[pos..]
+        if rem.len() >= 10 && rem[0] == 'I' && rem[1] == 'D' && rem[2] == '3' {
+            let sub_head = if rem.len() < 36 { rem.len() } else { 36 }
+            if FileType.from_buffer_inner(rem[0..sub_head]) is .Some(.MaybePrecededById3 { size }) {
+                let advance = 10 + size.to_u64()
+                if advance > data.len() - pos {
+                    return .None
+                }
+                pos += advance
+                continue
+            }
+            break
+        }
+        if rem.len() >= 32 && std.bytes.eq(rem[0..8], audio_metadata.ape.PREAMBLE) {
+            let raw_size = std.bytes.load_u32_le(rem, 12).to_u64()
+            let advance = 32 + raw_size
+            if advance > data.len() - pos {
+                return .None
+            }
+            pos += advance
+            continue
+        }
+        break
+    }
+
+    if pos >= data.len() {
+        return .None
+    }
+    if pos > 0 {
+        let rem = data[pos..]
+        let rem_head = if rem.len() < 36 { rem.len() } else { 36 }
+        if FileType.from_buffer(rem[0..rem_head]) is .Some(ft) {
+            return .Some(ft)
+        }
+    }
+    check_mpeg_or_aac(data, pos, max_junk_bytes)
+}
+
+priv fn check_mpeg_or_aac(data: [u8], start: u64, max_junk_bytes: u64) -> Option<FileType> {
+    let search_end = if max_junk_bytes > data.len() - start {
+        data.len()
+    } else {
+        start + max_junk_bytes
+    }
+    let .Some(sync_pos) = audio_metadata.mpeg.search_for_frame_sync(data, start, search_end) else {
+        return .None
+    }
+    if sync_pos + 2 > data.len() {
+        return .None
+    }
+    let b1 = data[sync_pos + 1]
+    if (b1 & 0b10000) > 0 && (b1 & 0b110) == 0 {
+        return .Some(.Aac)
+    }
+    .Some(.Mpeg)
+}

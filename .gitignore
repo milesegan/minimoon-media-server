@@ -1,3 +1,3 @@
-/target
+/.blood
+/build
 *.log
-/gui/src-tauri/gen

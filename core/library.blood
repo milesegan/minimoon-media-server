@@ -1,0 +1,1251 @@
+namespace minimoon
+
+// The library engine: shared folders, scans, metadata reads, `rev` bumps, and publication
+// (MMP v1 §5 and §8).
+
+pub const NOT_INDEXED_YET: str = "not scanned yet"
+
+priv const MAX_READ_ATTEMPTS: u32 = 5
+priv const FIRST_RETRY_MS: i64 = 60_000
+priv const BACKGROUND_BATCH: u64 = 256
+priv const DEBOUNCE_NS: u64 = 1_500_000_000u64 // 1.5s
+priv const DEBOUNCE_CAP_NS: u64 = 8_000_000_000u64 // 8s
+priv const VOLUME_CHECK_INTERVAL_NS: u64 = 15_000_000_000u64 // 15s
+priv const ERROR_RETRY_NS: u64 = 60_000_000_000u64 // 60s
+priv const EVENT_ID_SAVE_INTERVAL_NS: u64 = 5_000_000_000u64 // 5s
+
+@derive(Eq, Show)
+pub struct LibraryOptions {
+    pub data_dir: str
+    pub read_timeout_ns: u64 = 60_000_000_000u64
+    pub rescan_interval_ns: u64 = 1_800_000_000_000u64 // 30 min
+    pub workers: u64 = 4
+    pub watch: bool = true
+}
+
+pub fn LibraryOptions.new(data_dir: str) -> LibraryOptions {
+    LibraryOptions { data_dir: data_dir.clone() }
+}
+
+/// Push events broadcast to `/v1/events` SSE clients (MMP v1 §5).
+@derive(Eq, Show)
+pub enum ServerEvent {
+    IndexChanged { etag: str, files_etag: str }
+    FolderAvailability { shared_folder_id: str, available: bool }
+    SharedFoldersChanged
+}
+
+/// What a shared folder's scan is doing right now.
+@derive(Copy, Eq, Show)
+pub enum IndexActivity {
+    Idle
+    Listing
+    Reading { done: u64, total: u64 }
+}
+
+/// Status of one shared folder, for the CLI and desktop UI.
+@derive(Eq, Show)
+pub struct SharedFolderStatus {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub removable: bool
+    pub available: bool
+    pub unavailable_reason: Option<str>
+    pub unavailable: Option<Unavailable>
+    pub indexed: bool
+    pub scanning: bool
+    pub activity: IndexActivity
+    pub outdated: u64
+    pub outdated_total: u64
+    pub scan_errors: Vec<ScanError>
+    pub failed_scans: u32
+    pub files: u64
+    pub temporary_failures: u64
+    pub unreadable: u64
+}
+
+/// Tracks watcher-reported writes per canonical file path for the mid-transfer check (MMP v1 §6).
+pub struct WriteLog {
+    priv seq: u64 = 0
+    priv last: Map<str, u64> = Map.new()
+}
+
+pub fn WriteLog.record(mut w: WriteLog, path: str) {
+    w.seq += 1
+    if w.last.len() > 50_000 {
+        w.last = Map.new()
+    }
+    w.last.insert(path.clone(), w.seq)
+}
+
+pub fn WriteLog.last_write(w: WriteLog, path: str) -> u64 {
+    w.last.lookup(path) ?? 0
+}
+
+priv struct FolderRuntime {
+    canonical_root: Option<str> = .None
+    snapshot: Option<Snapshot> = .None
+    volume_ok: bool = false
+    unavailable: Option<Unavailable> = .None
+    activity: IndexActivity = .Idle
+    scan_due_ns: Option<u64> = .None
+    debounce_cap_ns: Option<u64> = .None
+    last_scan_ns: Option<u64> = .None
+    last_volume_check_ns: Option<u64> = .None
+    scan_errors: Vec<ScanError> = []
+    failures: u32 = 0
+    pending_writes: Set<str> = Set.new()
+    outdated: u64 = 0
+    outdated_total: u64 = 0
+}
+
+priv struct LibraryShared {
+    options: LibraryOptions
+    settings: Settings
+    folders: Map<str, FolderRuntime>
+    cache: ItemCache
+    published: Published
+    write_log: WriteLog
+    events: Vec<(u64, ServerEvent)>
+    event_seq: u64
+    publish_due: bool
+    pending_reset_versions: bool
+    removed_folders: Vec<str>
+    event_id_candidate: Option<u64>
+    event_id_saved_at_ns: Option<u64>
+    stop: bool
+}
+
+/// Thread-safe handle to the library, shareable across HTTP, CLI, and GUI tasks.
+pub linear struct LibraryHandle {
+    priv shared: std.sync.Shared<std.sync.Mutex<LibraryShared>>
+}
+
+/// Background driver that owns the SQLite store, FSEvents watcher, and DiskArbitration monitor.
+pub linear struct LibraryRunner {
+    priv shared: std.sync.Shared<std.sync.Mutex<LibraryShared>>
+    priv store: IndexStore
+    priv watcher: FsWatcher
+    priv watched_roots: Vec<str>
+    priv vol_monitor: VolumeMonitor
+}
+
+pub fn Library.create(options: LibraryOptions) -> (LibraryHandle, LibraryRunner) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PlatformSys } fails { ServerError } {
+    std.sys.Fs.make_dir_all(options.data_dir) catch { e => fail ServerError.new("can't create ${options.data_dir}: ${io_error_message(e)}") }
+    let settings = Settings.load_or_create(options.data_dir)?
+    let store = IndexStore.open(std.path.join(options.data_dir, "index.sqlite"))?
+    let snapshots = store.load() catch {
+        e => {
+            IndexStore.close(move store)
+            fail e
+        }
+    }
+    let now_ns = std.sys.Clock.now()
+    let folders: Map<str, FolderRuntime> = Map.new()
+    let active_ids: Set<str> = Set.new()
+    for f in settings.shared_folders {
+        active_ids.insert(f.id.clone())
+        let snap = snapshots.remove(f.id)
+        let rt = FolderRuntime {
+            snapshot: move snap
+            scan_due_ns: .Some(now_ns)
+        }
+        folders.insert(f.id.clone(), move rt)
+    }
+    // Remove stale folders deleted from settings while stopped
+    for stale_id in snapshots.keys_view() {
+        if !active_ids.contains(stale_id) {
+            let _ = try store.remove_folder(stale_id)
+        }
+    }
+
+    // Perform initial volume checks synchronously so initial published view is accurate
+    for f in settings.shared_folders {
+        let vres = check_volume(f.path, f.volume)
+        if folders.remove(f.id) is .Some(rt) {
+            rt.last_volume_check_ns = .Some(now_ns)
+            match vres {
+                .Ok(()) => {
+                    rt.volume_ok = true
+                    rt.unavailable = .None
+                    rt.canonical_root = try std.sys.Fs.resolve(f.path)
+                }
+                .Err(u) => {
+                    rt.volume_ok = false
+                    rt.unavailable = .Some(u)
+                    rt.canonical_root = .None
+                }
+            }
+            folders.insert(f.id.clone(), move rt)
+        }
+    }
+
+    let cache = ItemCache {}
+    let views = build_folder_views(settings, folders)
+    let pub_view = build_published(settings, views, mut cache)
+    let state = LibraryShared {
+        options: options.clone()
+        settings
+        folders
+        cache
+        published: move pub_view
+        write_log: WriteLog {}
+        events: []
+        event_seq: 0
+        publish_due: false
+        pending_reset_versions: false
+        removed_folders: []
+        event_id_candidate: .None
+        event_id_saved_at_ns: .None
+        stop: false
+    }
+    let shared = std.sync.Shared.new_mutex(move state)
+    let runner_shared = shared.share()
+    let vol_monitor = if options.watch { VolumeMonitor.start() } else { VolumeMonitor { handle: 0 } }
+    let runner = LibraryRunner {
+        shared: runner_shared
+        store
+        watcher: FsWatcher { handle: 0 }
+        watched_roots: []
+        vol_monitor
+    }
+    (LibraryHandle { shared }, runner)
+}
+
+pub fn LibraryHandle.share(h: LibraryHandle) -> LibraryHandle {
+    LibraryHandle { shared: h.shared.share() }
+}
+
+pub fn LibraryHandle.release(move h: LibraryHandle) {
+    let LibraryHandle { shared } = move h
+    std.sync.Shared.release_mutex(move shared)
+}
+
+pub fn LibraryHandle.shutdown(h: LibraryHandle) {
+    h.shared.with_mutex { mut s => s.stop = true }
+}
+
+pub fn LibraryHandle.data_dir(h: LibraryHandle) -> str {
+    h.shared.with_mutex { s => s.options.data_dir.clone() }
+}
+
+pub fn LibraryHandle.settings(h: LibraryHandle) -> Settings {
+    h.shared.with_mutex { s => s.settings.clone() }
+}
+
+pub fn LibraryHandle.published(h: LibraryHandle) -> Published {
+    h.shared.with_mutex { s => s.published.clone() }
+}
+
+pub fn LibraryHandle.last_write(h: LibraryHandle, path: str) -> u64 {
+    h.shared.with_mutex { s => s.write_log.last_write(path) }
+}
+
+pub fn LibraryHandle.event_cursor(h: LibraryHandle) -> u64 {
+    h.shared.with_mutex { s => s.event_seq }
+}
+
+/// Returns `(new_cursor, lagged, events)` since `after_seq`.
+pub fn LibraryHandle.poll_events(h: LibraryHandle, after_seq: u64) -> (u64, bool, Vec<ServerEvent>) {
+    h.shared.with_mutex { s =>
+        if s.events.is_empty() || s.event_seq <= after_seq {
+            return (s.event_seq, false, [])
+        }
+        let first_seq = s.events[0].0
+        let lagged = after_seq > 0 && first_seq > after_seq + 1
+        let out: Vec<ServerEvent> = []
+        for item in s.events {
+            if item.0 > after_seq {
+                out.push(item.1.clone())
+            }
+        }
+        (s.event_seq, lagged, out)
+    }
+}
+
+pub fn LibraryHandle.is_idle(h: LibraryHandle) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    h.shared.with_mutex { s =>
+        if s.publish_due || s.pending_reset_versions {
+            return false
+        }
+        for f in s.settings.shared_folders {
+            let .Some(rt) = s.folders.get_view(f.id) else { continue }
+            if !(rt.activity is .Idle) { return false }
+            if rt.volume_ok && rt.outdated > 0 { return false }
+            if rt.volume_ok {
+                if rt.scan_due_ns is .Some(due) {
+                    if due <= now + DEBOUNCE_CAP_NS && rt.failures == 0 {
+                        return false
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+pub fn LibraryHandle.shared_folders(h: LibraryHandle) -> Vec<SharedFolderStatus> {
+    h.shared.with_mutex { s =>
+        let out: Vec<SharedFolderStatus> = []
+        for f in s.settings.shared_folders {
+            out.push(compute_folder_status(f, s.folders.get_view(f.id)))
+        }
+        out
+    }
+}
+
+pub fn LibraryHandle.set_name(h: LibraryHandle, name: Option<str>) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
+    h.shared.with_mutex { mut s =>
+        let cleaned: Option<str> = if name is .Some(n) {
+            let t = n.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        } else {
+            .None
+        }
+        if s.settings.name != cleaned {
+            s.settings.name = cleaned
+            s.settings.save(s.options.data_dir)?
+            s.published.name = s.settings.display_name()
+        }
+    }
+}
+
+pub fn LibraryHandle.set_auth_mode(h: LibraryHandle, mode: AuthMode) needs { std.sys.Fs, std.sys.Random, PlatformSys } fails { ServerError } {
+    h.shared.with_mutex { mut s =>
+        let changed = s.settings.auth != mode
+        s.settings.auth = mode
+        if mode == .Pairing && s.settings.pairing.signing_key.is_none() {
+            s.settings.pairing.signing_key = .Some(new_signing_key())
+            changed = true
+        }
+        if changed {
+            s.settings.save(s.options.data_dir)?
+            s.published.auth = auth_state_from_settings(s.settings)
+        }
+    }
+}
+
+pub fn LibraryHandle.set_keep_awake(h: LibraryHandle, on: bool) needs { std.sys.Fs } fails { ServerError } {
+    h.shared.with_mutex { mut s =>
+        if s.settings.keep_awake != on {
+            s.settings.keep_awake = on
+            s.settings.save(s.options.data_dir)?
+        }
+    }
+}
+
+pub fn LibraryHandle.add_paired_device(h: LibraryHandle, move device: PairedDevice) -> str needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    h.shared.with_mutex { mut s =>
+        if s.settings.pairing.signing_key.is_none() {
+            s.settings.pairing.signing_key = .Some(new_signing_key())
+        }
+        s.settings.pairing.devices.push(move device)
+        s.settings.save(s.options.data_dir)?
+        s.published.auth = auth_state_from_settings(s.settings)
+        s.settings.server_id.clone()
+    }
+}
+
+pub fn LibraryHandle.revoke_device(h: LibraryHandle, client_id: str) needs { std.sys.Fs } fails { ServerError } {
+    h.shared.with_mutex { mut s =>
+        let found = false
+        for i in 0..s.settings.pairing.devices.len() {
+            if s.settings.pairing.devices[i].client_id == client_id && !s.settings.pairing.devices[i].revoked {
+                s.settings.pairing.devices[i].revoked = true
+                s.settings.pairing.devices[i].generation += 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail ServerError.new("no paired device $client_id")
+        }
+        s.settings.save(s.options.data_dir)?
+        s.published.auth = auth_state_from_settings(s.settings)
+    }
+}
+
+/// Shares a folder. Returns its UUID (or existing UUID if already shared).
+pub fn LibraryHandle.add_shared_folder(h: LibraryHandle, path: str, name: Option<str>) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PlatformSys } fails { ServerError } {
+    let canonical = std.sys.Fs.resolve(path) catch { e => fail ServerError.new("can't open $path: ${io_error_message(e)}") }
+    let st = std.sys.Fs.stat(canonical) catch { e => fail ServerError.new("can't open $path: ${io_error_message(e)}") }
+    if st.kind != .Dir {
+        fail ServerError.new("$path isn't a folder")
+    }
+    let vol = VolumeIdentity.of(canonical)?
+    let now_ns = std.sys.Clock.now()
+    h.shared.with_mutex { mut s =>
+        for f in s.settings.shared_folders {
+            let existing = std.sys.Fs.resolve(f.path) catch { _ => continue }
+            if existing == canonical {
+                return f.id.clone()
+            }
+            if paths_overlap(existing, canonical) {
+                fail ServerError.new("$path overlaps the shared folder ${f.path}")
+            }
+        }
+        let base = if name is .Some(n) {
+            n.clone()
+        } else {
+            let (_, leaf) = split_path(canonical)
+            if leaf.is_empty() { "Folder" } else { leaf }
+        }
+        let id = new_uuid_v4()
+        let folder_name = s.settings.unique_folder_name(base)
+        s.settings.shared_folders.push(SharedFolderSettings {
+            id: id.clone()
+            path: canonical.clone()
+            name: folder_name
+            volume: vol
+        })
+        let rt = FolderRuntime {
+            canonical_root: .Some(canonical.clone())
+            volume_ok: true
+            scan_due_ns: .Some(now_ns)
+            last_volume_check_ns: .Some(now_ns)
+        }
+        s.folders.insert(id.clone(), move rt)
+        s.settings.save(s.options.data_dir)?
+        publish_locked(mut s)
+        id
+    }
+}
+
+pub fn LibraryHandle.remove_shared_folder(h: LibraryHandle, id: str) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
+    h.shared.with_mutex { mut s =>
+        let kept: Vec<SharedFolderSettings> = []
+        let found = false
+        for f in s.settings.shared_folders {
+            if f.id == id {
+                found = true
+            } else {
+                kept.push(f.clone())
+            }
+        }
+        if !found {
+            fail ServerError.new("no shared folder $id")
+        }
+        s.settings.shared_folders = move kept
+        let _ = s.settings.revs.files.remove(id)
+        let _ = s.folders.remove(id)
+        s.removed_folders.push(id.clone())
+        s.settings.save(s.options.data_dir)?
+        publish_locked(mut s)
+    }
+}
+
+pub fn LibraryHandle.rename_shared_folder(h: LibraryHandle, id: str, name: str) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail ServerError.new("a shared folder needs a name")
+    }
+    h.shared.with_mutex { mut s =>
+        let .Some(idx) = s.settings.folder_index(id) else {
+            fail ServerError.new("no shared folder $id")
+        }
+        s.settings.shared_folders[idx].name = trimmed
+        s.settings.save(s.options.data_dir)?
+        publish_locked(mut s)
+    }
+}
+
+pub fn LibraryHandle.rescan(h: LibraryHandle, folder: Option<str>) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    h.shared.with_mutex { mut s =>
+        let ids: Vec<str> = if folder is .Some(fid) {
+            [fid.clone()]
+        } else {
+            let all: Vec<str> = []
+            for f in s.settings.shared_folders { all.push(f.id.clone()) }
+            all
+        }
+        for fid in ids {
+            if s.folders.remove(fid) is .Some(rt) {
+                rt.last_volume_check_ns = .None
+                rt.scan_due_ns = .Some(now_ns)
+                rt.debounce_cap_ns = .None
+                s.folders.insert(fid.clone(), move rt)
+            }
+        }
+    }
+}
+
+pub fn LibraryHandle.reindex_everything(h: LibraryHandle) {
+    h.shared.with_mutex { mut s =>
+        s.pending_reset_versions = true
+        let fids: Vec<str> = []
+        for f in s.settings.shared_folders { fids.push(f.id.clone()) }
+        for fid in fids {
+            if s.folders.remove(fid) is .Some(rt) {
+                rt.outdated = 0
+                rt.outdated_total = 0
+                if rt.snapshot is .Some(snap0) {
+                    let snap = snap0.clone()
+                    let keys: Vec<str> = []
+                    for k in snap.files.keys_view() { keys.push(k.clone()) }
+                    for k in keys {
+                        if snap.files.remove(k) is .Some(rec0) {
+                            let rec = rec0
+                            rec.reader_version = 0
+                            if rec.status is .Temporary { .. } {
+                                rec.status = .Read
+                            }
+                            snap.files.insert(k.clone(), move rec)
+                        }
+                    }
+                    rt.snapshot = .Some(move snap)
+                }
+                s.folders.insert(fid.clone(), move rt)
+            }
+        }
+    }
+}
+
+/// Runs the library background driver until `LibraryHandle.shutdown()` is called.
+pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys.Clock, PlatformSys } {
+    let LibraryRunner { shared, store, watcher, watched_roots, vol_monitor } = move runner
+    defer {
+        FsWatcher.stop(move watcher)
+        VolumeMonitor.stop(move vol_monitor)
+        IndexStore.close(move store)
+        std.sync.Shared.release_mutex(move shared)
+    }
+
+    loop {
+        let should_stop = shared.with_mutex { s => s.stop }
+        if should_stop { break }
+
+        // 1. Apply deferred SQLite maintenance (folder removals / reindex reset)
+        let (to_remove, do_reset) = shared.with_mutex { mut s =>
+            let rem = std.mem.take(mut s.removed_folders)
+            let rst = s.pending_reset_versions
+            s.pending_reset_versions = false
+            (rem, rst)
+        }
+        for fid in to_remove {
+            let _ = try store.remove_folder(fid)
+        }
+        if do_reset {
+            let _ = try store.reset_reader_versions()
+        }
+
+        // 2. Poll DiskArbitration volume changes & run due volume checks outside lock
+        let vol_dirty = vol_monitor.poll_changed()
+        let now_ns = std.sys.Clock.now()
+        let due_vols = shared.with_mutex { mut s =>
+            if vol_dirty {
+                let fids: Vec<str> = []
+                for f in s.settings.shared_folders { fids.push(f.id.clone()) }
+                for fid in fids {
+                    if s.folders.remove(fid) is .Some(rt) {
+                        rt.last_volume_check_ns = .None
+                        s.folders.insert(fid.clone(), move rt)
+                    }
+                }
+            }
+            let due: Vec<(str, str, VolumeIdentity)> = []
+            for f in s.settings.shared_folders {
+                if s.folders.remove(f.id) is .Some(rt) {
+                    let check_now = rt.last_volume_check_ns.is_none() || (if rt.last_volume_check_ns is .Some(at) { now_ns >= at && (now_ns - at) >= VOLUME_CHECK_INTERVAL_NS } else { false })
+                    if check_now && (rt.activity is .Idle) {
+                        rt.last_volume_check_ns = .Some(now_ns)
+                        due.push((f.id.clone(), f.path.clone(), f.volume.clone()))
+                    }
+                    s.folders.insert(f.id.clone(), move rt)
+                }
+            }
+            due
+        }
+        for item in due_vols {
+            let (fid, fpath, fvol) = item
+            let vres = check_volume(fpath, fvol)
+            let rem_opt: Option<bool> = if vres.is_ok() { platform_is_removable(fpath) } else { .None }
+            let canon_opt: Option<str> = if vres.is_ok() { try std.sys.Fs.resolve(fpath) } else { .None }
+            shared.with_mutex { mut s =>
+                if s.folders.remove(fid) is .Some(rt) {
+                    let ok = vres.is_ok()
+                    if ok != rt.volume_ok {
+                        rt.volume_ok = ok
+                        if ok {
+                            rt.canonical_root = canon_opt
+                            rt.scan_due_ns = .Some(now_ns)
+                        } else {
+                            rt.canonical_root = .None
+                        }
+                        s.publish_due = true
+                    } else if !ok {
+                        rt.canonical_root = .None
+                    }
+                    rt.unavailable = match vres {
+                        .Ok(()) => .None
+                        .Err(u) => .Some(u)
+                    }
+                    s.folders.insert(fid.clone(), move rt)
+                }
+                if rem_opt is .Some(rem) {
+                    if s.settings.folder_index(fid) is .Some(idx) {
+                        if s.settings.shared_folders[idx].volume.removable != rem {
+                            s.settings.shared_folders[idx].volume.removable = rem
+                            let _ = try s.settings.save(s.options.data_dir)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Reconcile FSEvents watcher roots & poll watch events
+        let (want_watch, desired_roots, since_id) = shared.with_mutex { mut s =>
+            let roots: Vec<str> = []
+            if s.options.watch {
+                for f in s.settings.shared_folders {
+                    if s.folders.get_view(f.id) is .Some(rt) {
+                        if rt.canonical_root is .Some(cr) {
+                            roots.push(cr.clone())
+                        }
+                    }
+                }
+            }
+            let since = if s.event_id_candidate.is_some() { s.event_id_candidate } else { s.settings.fsevents_event_id }
+            if s.options.watch && !roots.is_empty() && since.is_none() {
+                s.event_id_candidate = FsWatcher.current_event_id()
+            }
+            (s.options.watch, roots, since)
+        }
+        if want_watch && (desired_roots != watched_roots || (!desired_roots.is_empty() && !watcher.is_active())) {
+            FsWatcher.stop(move watcher)
+            watcher = FsWatcher.start(desired_roots, since_id)
+            watched_roots = desired_roots
+        } else if !want_watch && watcher.is_active() {
+            FsWatcher.stop(move watcher)
+            watcher = FsWatcher { handle: 0 }
+            watched_roots = []
+        }
+
+        if watcher.is_active() {
+            let batch = watcher.poll()
+            if !batch.events.is_empty() || batch.latest_event_id.is_some() {
+                let now2 = std.sys.Clock.now()
+                shared.with_mutex { mut s =>
+                    if batch.latest_event_id is .Some(eid) {
+                        let cur = s.event_id_candidate ?? 0
+                        if eid > cur { s.event_id_candidate = .Some(eid) }
+                    }
+                    for ev in batch.events {
+                        match ev {
+                            .Changed { path, write } => {
+                                if write {
+                                    s.write_log.record(path)
+                                }
+                                if locate_watched_path(s, path) is .Some((fid, rel)) {
+                                    if s.folders.remove(fid) is .Some(rt) {
+                                        if write && !rel.is_empty() {
+                                            rt.pending_writes.insert(rel)
+                                        }
+                                        let cap = if rt.debounce_cap_ns is .Some(c) { c } else { now2 + DEBOUNCE_CAP_NS }
+                                        rt.debounce_cap_ns = .Some(cap)
+                                        let target = now2 + DEBOUNCE_NS
+                                        rt.scan_due_ns = .Some(if target < cap { target } else { cap })
+                                        s.folders.insert(fid, move rt)
+                                    }
+                                }
+                            }
+                            .Rescan { path } => {
+                                let fids: Vec<str> = []
+                                for f in s.settings.shared_folders {
+                                    if s.folders.get_view(f.id) is .Some(rt) {
+                                        if rt.canonical_root is .Some(cr) {
+                                            if cr.starts_with(path) || path.starts_with(cr) {
+                                                fids.push(f.id.clone())
+                                            }
+                                        }
+                                    }
+                                }
+                                for fid in fids {
+                                    if s.folders.remove(fid) is .Some(rt) {
+                                        rt.last_volume_check_ns = .None
+                                        rt.scan_due_ns = .Some(now2)
+                                        rt.debounce_cap_ns = .None
+                                        s.folders.insert(fid.clone(), move rt)
+                                    }
+                                }
+                            }
+                            .HistoryDone => ()
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Run due scans (one folder at a time, publishing atomically when all reads finish)
+        let scan_candidate = shared.with_mutex { mut s =>
+            let now3 = std.sys.Clock.now()
+            let interval = s.options.rescan_interval_ns
+            let picked: Option<(SharedFolderSettings, Set<str>, Snapshot)> = .None
+            for f in s.settings.shared_folders {
+                if s.folders.remove(f.id) is .Some(rt) {
+                    let periodic = if rt.last_scan_ns is .Some(ls) { now3 >= ls && (now3 - ls) >= interval } else { false }
+                    let due = if rt.scan_due_ns is .Some(d) { d <= now3 } else { false }
+                    if picked.is_none() && (rt.activity is .Idle) && (periodic || due) {
+                        rt.scan_due_ns = .None
+                        rt.debounce_cap_ns = .None
+                        rt.last_scan_ns = .Some(now3)
+                        if rt.volume_ok {
+                            rt.activity = .Listing
+                            let writes = std.mem.take(mut rt.pending_writes)
+                            let prev = if rt.snapshot is .Some(sn) { sn.clone() } else { Snapshot {} }
+                            picked = .Some((f.clone(), move writes, move prev))
+                        }
+                    }
+                    s.folders.insert(f.id.clone(), move rt)
+                }
+            }
+            picked
+        }
+
+        if scan_candidate is .Some((folder_cfg, writes, prev_snap)) {
+            run_folder_scan(shared.share(), mut store, folder_cfg, writes, prev_snap)
+        }
+
+        // 5. Run one background batch of outdated / retryable metadata reads
+        let bg_batch = shared.with_mutex { mut s =>
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let picked: Option<(str, str, Vec<(str, FileRecord, ReaderKind)>)> = .None
+            for f in s.settings.shared_folders {
+                if picked.is_some() { break }
+                if s.folders.remove(f.id) is .Some(rt) {
+                    if (rt.activity is .Idle) && rt.volume_ok {
+                        if rt.snapshot is .Some(snap) {
+                            let counting = rt.outdated == 0
+                            let complete = true
+                            let outdated: u64 = 0
+                            let wanted: Vec<(str, FileRecord, ReaderKind)> = []
+                            let keys = snap.files.keys_view()
+                            for k in keys {
+                                if wanted.len() >= BACKGROUND_BATCH && !counting {
+                                    complete = false
+                                    break
+                                }
+                                let ft = file_type(split_name(k))
+                                let .Some(rk) = ft.reader else { continue }
+                                let .Some(rec) = snap.files.get_view(k) else { continue }
+                                let due = match rec.status {
+                                    .Temporary { retry_at_ms, .. } => retry_at_ms <= now_ms
+                                    _ => {
+                                        let old = rec.reader_version < reader_version(.Some(rk))
+                                        if old { outdated += 1 }
+                                        old
+                                    }
+                                }
+                                if due && wanted.len() < BACKGROUND_BATCH {
+                                    wanted.push((k.clone(), rec.to_owned(), rk))
+                                }
+                            }
+                            if complete {
+                                rt.outdated = outdated
+                                rt.outdated_total = if outdated == 0 { 0 } else if rt.outdated_total > outdated { rt.outdated_total } else { outdated }
+                            }
+                            if !wanted.is_empty() {
+                                picked = .Some((f.id.clone(), f.path.clone(), move wanted))
+                            }
+                        }
+                    }
+                    s.folders.insert(f.id.clone(), move rt)
+                }
+            }
+            picked
+        }
+
+        if bg_batch is .Some((fid, root, items)) {
+            let results: Vec<(str, FileRecord, FileRecord, bool)> = []
+            for item in items {
+                let stop_now = shared.with_mutex { s => s.stop }
+                if stop_now { break }
+                let (rel, orig, rk) = item
+                let full_path = std.path.join(root, rel)
+                let res = try { read_metadata(full_path, .Some(rk))? }
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let new_rec = make_record_after_read(orig.size, orig.mtime_ns, orig.ctime_ns, .Some(rk), .Some(orig.clone()), res, now_ms)
+                let was_outdated = !(orig.status is .Temporary { .. })
+                results.push((rel.clone(), new_rec, orig.clone(), was_outdated))
+            }
+            let changes: Vec<IndexChange> = []
+            shared.with_mutex { mut s =>
+                if s.folders.remove(fid) is .Some(rt) {
+                    let dec: u64 = 0
+                    for r in results {
+                        if r.3 { dec += 1 }
+                    }
+                    rt.outdated = if rt.outdated > dec { rt.outdated - dec } else { 0 }
+                    if rt.snapshot is .Some(snap0) {
+                        let snap = snap0.clone()
+                        for r in results {
+                            let (rel, new_rec, orig, _) = r
+                            if snap.files.get_view(rel) is .Some(cur) {
+                                if cur == orig && cur != new_rec {
+                                    snap.files.insert(rel.clone(), new_rec.clone())
+                                    changes.push(.Upsert { path: rel.clone(), record: new_rec.clone() })
+                                }
+                            }
+                        }
+                        rt.snapshot = .Some(move snap)
+                    }
+                    s.folders.insert(fid.clone(), move rt)
+                }
+            }
+            if !changes.is_empty() {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let _ = try store.apply(fid, changes, now_ms)
+                shared.with_mutex { mut s => s.publish_due = true }
+            }
+        }
+
+        // 6. Publish pending changes & persist FSEvents event id when settled
+        shared.with_mutex { mut s =>
+            if s.publish_due {
+                publish_locked(mut s)
+            }
+            let now4 = std.sys.Clock.now()
+            if s.event_id_candidate is .Some(cand) {
+                let need_save = s.settings.fsevents_event_id != .Some(cand)
+                let interval_ok = s.event_id_saved_at_ns.is_none() || (if s.event_id_saved_at_ns is .Some(at) { now4 >= at && (now4 - at) >= EVENT_ID_SAVE_INTERVAL_NS } else { false })
+                if need_save && interval_ok {
+                    let settled = true
+                    for f in s.settings.shared_folders {
+                        if s.folders.get_view(f.id) is .Some(rt) {
+                            if !(rt.activity is .Idle) || !rt.pending_writes.is_empty() {
+                                settled = false
+                                break
+                            }
+                            if rt.scan_due_ns is .Some(due) {
+                                if due <= now4 + DEBOUNCE_CAP_NS {
+                                    settled = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if settled {
+                        s.settings.fsevents_event_id = .Some(cand)
+                        s.event_id_saved_at_ns = .Some(now4)
+                        let _ = try s.settings.save(s.options.data_dir)
+                    }
+                }
+            }
+        }
+
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 }) // 50ms tick
+    }
+}
+
+priv fn run_folder_scan(
+    move shared: std.sync.Shared<std.sync.Mutex<LibraryShared>>,
+    mut store: IndexStore,
+    folder_cfg: SharedFolderSettings,
+    writes: Set<str>,
+    prev_snap: Snapshot,
+) needs { std.sys.Fs, std.sys.Clock, PlatformSys } {
+    defer std.sync.Shared.release_mutex(move shared)
+    let id = folder_cfg.id
+
+    // Volume check before and after walk (MMP v1 §5 scan safety)
+    let v1 = check_volume(folder_cfg.path, folder_cfg.volume)
+    if v1 is .Err(unavail) {
+        mark_scan_unavailable(shared, id, unavail, writes)
+        return
+    }
+    let scan_res = scan_folder(folder_cfg.path)
+    let v2 = check_volume(folder_cfg.path, folder_cfg.volume)
+    if v2 is .Err(unavail) {
+        mark_scan_unavailable(shared, id, unavail, writes)
+        return
+    }
+
+    // Diff scanned files against previous snapshot
+    let scanned_set: Set<str> = Set.new()
+    for f in scan_res.files {
+        scanned_set.insert(f.path.clone())
+    }
+    let removed: Vec<str> = []
+    for k in prev_snap.files.keys_view() {
+        if !scanned_set.contains(k) {
+            removed.push(k.clone())
+        }
+    }
+    let to_read: Vec<ScannedFile> = []
+    let bumps: Vec<str> = []
+    for f in scan_res.files {
+        match prev_snap.files.get_view(f.path) {
+            .None => to_read.push(f.clone())
+            .Some(rec) => {
+                if rec.size == f.size && rec.mtime_ns == f.mtime_ns {
+                    let ctime_moved = match (rec.ctime_ns, f.ctime_ns) {
+                        (.Some(before), .Some(now_c)) => before != now_c
+                        _ => true
+                    }
+                    if writes.contains(f.path) && ctime_moved {
+                        bumps.push(f.path.clone())
+                        to_read.push(f.clone())
+                    }
+                } else {
+                    if f.mtime_ns <= rec.mtime_ns {
+                        bumps.push(f.path.clone())
+                    }
+                    to_read.push(f.clone())
+                }
+            }
+        }
+    }
+
+    let bumped = !bumps.is_empty()
+    if bumped {
+        shared.with_mutex { mut s =>
+            for p in bumps {
+                let _ = s.settings.bump_rev(id, p)
+            }
+            let _ = try s.settings.save(s.options.data_dir)
+        }
+    }
+
+    let total_reads = to_read.len()
+    let read_results: Map<str, FileRecord> = Map.new()
+    let done: u64 = 0
+
+    shared.with_mutex { mut s =>
+        if s.folders.remove(id) is .Some(rt) {
+            rt.activity = if total_reads > 0 { .Reading { done: 0, total: total_reads } } else { .Idle }
+            s.folders.insert(id.clone(), move rt)
+        }
+    }
+
+    for f in to_read {
+        let stop_now = shared.with_mutex { s => s.stop }
+        if stop_now {
+            shared.with_mutex { mut s =>
+                if s.folders.remove(id) is .Some(rt) {
+                    rt.activity = .Idle
+                    s.folders.insert(id.clone(), move rt)
+                }
+            }
+            return
+        }
+        let ft = file_type(split_name(f.path))
+        let rec = if ft.reader.is_none() {
+            FileRecord {
+                size: f.size
+                mtime_ns: f.mtime_ns
+                ctime_ns: f.ctime_ns
+                reader_version: 0
+                status: .Read
+                meta: .None
+            }
+        } else {
+            let full_path = std.path.join(folder_cfg.path, f.path)
+            let res = try { read_metadata(full_path, ft.reader)? }
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            make_record_after_read(f.size, f.mtime_ns, f.ctime_ns, ft.reader, .None, res, now_ms)
+        }
+        read_results.insert(f.path.clone(), move rec)
+        done += 1
+        if done % 8 == 0 || done == total_reads {
+            shared.with_mutex { mut s =>
+                if s.folders.remove(id) is .Some(rt) {
+                    rt.activity = .Reading { done, total: total_reads }
+                    s.folders.insert(id.clone(), move rt)
+                }
+            }
+        }
+    }
+
+    // Apply snapshot delta to SQLite & publish atomically
+    let changes: Vec<IndexChange> = []
+    let new_snap = prev_snap.clone()
+    for p in removed {
+        let _ = new_snap.files.remove(p)
+        changes.push(.Delete { path: p.clone() })
+    }
+    let rkeys: Vec<str> = []
+    for k in read_results.keys_view() { rkeys.push(k.clone()) }
+    for p in rkeys {
+        if read_results.remove(p) is .Some(owned_rec) {
+            changes.push(.Upsert { path: p.clone(), record: owned_rec.clone() })
+            new_snap.files.insert(p.clone(), move owned_rec)
+        }
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let _ = try store.apply(id, changes, now_ms)
+
+    shared.with_mutex { mut s =>
+        let was_missing = false
+        if s.folders.remove(id) is .Some(rt) {
+            was_missing = rt.snapshot.is_none()
+            rt.activity = .Idle
+            rt.failures = 0
+            rt.scan_errors = scan_res.errors
+            rt.snapshot = .Some(move new_snap)
+            s.folders.insert(id.clone(), move rt)
+        }
+        let snap_ref: Option<Snapshot> = if s.folders.get_view(id) is .Some(rt) {
+            rt.snapshot.clone()
+        } else {
+            .None
+        }
+        let pruned = if snap_ref is .Some(sn) {
+            s.settings.prune_revs(id) { p => sn.files.contains(p) }
+        } else {
+            false
+        }
+        if pruned {
+            let _ = try s.settings.save(s.options.data_dir)
+        }
+        if !changes.is_empty() || was_missing || bumped || pruned {
+            s.publish_due = true
+        }
+    }
+}
+
+priv fn mark_scan_unavailable(
+    shared: std.sync.Shared<std.sync.Mutex<LibraryShared>>,
+    id: str,
+    unavail: Unavailable,
+    writes: Set<str>,
+) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    shared.with_mutex { mut s =>
+        if s.folders.remove(id) is .Some(rt) {
+            rt.activity = .Idle
+            for w in writes.items_view() { rt.pending_writes.insert(w.clone()) }
+            rt.failures += 1
+            rt.scan_due_ns = .Some(now + ERROR_RETRY_NS)
+            rt.canonical_root = .None
+            rt.volume_ok = false
+            rt.unavailable = .Some(unavail.clone())
+            rt.last_volume_check_ns = .Some(now)
+            s.folders.insert(id.clone(), move rt)
+        }
+        s.publish_due = true
+    }
+}
+
+priv fn make_record_after_read(
+    size: u64,
+    mtime_ns: i64,
+    ctime_ns: Option<i64>,
+    reader: Option<ReaderKind>,
+    unchanged: Option<FileRecord>,
+    res: Result<Option<str>, ReadError>,
+    now_ms: i64,
+) -> FileRecord {
+    let ver = reader_version(reader)
+    match res {
+        .Ok(meta) => FileRecord {
+            size
+            mtime_ns
+            ctime_ns
+            reader_version: ver
+            status: .Read
+            meta: meta.clone()
+        }
+        .Err(.Unreadable(_)) => FileRecord {
+            size
+            mtime_ns
+            ctime_ns
+            reader_version: ver
+            status: .Unreadable
+            meta: .None
+        }
+        .Err(.Temporary(_)) => {
+            let (prev_att, prev_meta, prev_ver): (u32, Option<str>, u32) = if unchanged is .Some(prev) {
+                let pa = match prev.status {
+                    .Temporary { attempts, .. } => attempts
+                    _ => 0
+                }
+                (pa, prev.meta.clone(), prev.reader_version)
+            } else {
+                (0, .None, ver)
+            }
+            let att = prev_att + 1
+            if att >= MAX_READ_ATTEMPTS {
+                FileRecord {
+                    size
+                    mtime_ns
+                    ctime_ns
+                    reader_version: ver
+                    status: .Unreadable
+                    meta: prev_meta
+                }
+            } else {
+                let wait = FIRST_RETRY_MS
+                for _ in 1..att { wait = wait * 4 }
+                FileRecord {
+                    size
+                    mtime_ns
+                    ctime_ns
+                    reader_version: prev_ver
+                    status: .Temporary { attempts: att, retry_at_ms: now_ms + wait }
+                    meta: prev_meta
+                }
+            }
+        }
+    }
+}
+
+priv fn build_folder_views(s: Settings, folders: Map<str, FolderRuntime>) -> Vec<FolderSnapshotView> {
+    let views: Vec<FolderSnapshotView> = []
+    for f in s.shared_folders {
+        if folders.get_view(f.id) is .Some(rt) {
+            views.push(FolderSnapshotView {
+                settings: f.clone()
+                snapshot: rt.snapshot.clone()
+                volume_ok: rt.volume_ok
+            })
+        } else {
+            views.push(FolderSnapshotView {
+                settings: f.clone()
+                snapshot: .None
+                volume_ok: false
+            })
+        }
+    }
+    views
+}
+
+priv fn publish_locked(mut s: LibraryShared) needs { PlatformSys } {
+    s.publish_due = false
+    let views = build_folder_views(s.settings, s.folders)
+    let new_pub = build_published(s.settings, views, mut s.cache)
+    let evs = compute_events(s.published, new_pub)
+    s.published = move new_pub
+    for ev in evs {
+        s.event_seq += 1
+        if s.events.len() >= 256 {
+            let trimmed: Vec<(u64, ServerEvent)> = []
+            for i in 1..s.events.len() { trimmed.push(s.events[i].clone()) }
+            s.events = move trimmed
+        }
+        s.events.push((s.event_seq, ev.clone()))
+    }
+}
+
+priv fn compute_events(old: Published, new_p: Published) -> Vec<ServerEvent> {
+    let out: Vec<ServerEvent> = []
+    for nf in new_p.folders {
+        let was_opt: Option<bool> = if old.folder_cloned(nf.id) is .Some(of) { .Some(of.available) } else { .None }
+        if was_opt != .Some(nf.available) && (was_opt.is_some() || !nf.available) {
+            out.push(.FolderAvailability { shared_folder_id: nf.id.clone(), available: nf.available })
+        }
+    }
+    let folders_changed = old.folders.len() != new_p.folders.len()
+    if !folders_changed {
+        for i in 0..old.folders.len() {
+            if old.folders[i].id != new_p.folders[i].id || old.folders[i].name != new_p.folders[i].name {
+                folders_changed = true
+                break
+            }
+        }
+    }
+    if folders_changed {
+        out.push(.SharedFoldersChanged)
+    }
+    if old.index.full.etag != new_p.index.full.etag || old.index.files.etag != new_p.index.files.etag {
+        out.push(.IndexChanged {
+            etag: new_p.index.full.etag.clone()
+            files_etag: new_p.index.files.etag.clone()
+        })
+    }
+    out
+}
+
+priv fn locate_watched_path(s: LibraryShared, abs_path: str) -> Option<(str, str)> {
+    for f in s.settings.shared_folders {
+        let .Some(rt) = s.folders.get_view(f.id) else { continue }
+        let .Some(root) = rt.canonical_root else { continue }
+        if abs_path == root {
+            return .Some((f.id.clone(), ""))
+        }
+        let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+        if abs_path.starts_with(prefix) {
+            let rel = abs_path[prefix.len()..].clone()
+            let parts = rel.split("/")
+            for part in parts {
+                if is_hidden_name(part) { return .None }
+            }
+            return .Some((f.id.clone(), rel))
+        }
+    }
+    .None
+}
+
+priv fn paths_overlap(a: str, b: str) -> bool {
+    if a == b { return true }
+    let pa = if a.ends_with("/") { a.clone() } else { "$a/" }
+    let pb = if b.ends_with("/") { b.clone() } else { "$b/" }
+    b.starts_with(pa) || a.starts_with(pb)
+}
+
+priv fn compute_folder_status(f: SharedFolderSettings, rt_opt: Option<view FolderRuntime>) -> SharedFolderStatus {
+    let .Some(rt) = rt_opt else {
+        return SharedFolderStatus {
+            id: f.id.clone()
+            name: f.name.clone()
+            path: f.path.clone()
+            removable: f.volume.removable
+            available: false
+            unavailable_reason: .Some(NOT_INDEXED_YET)
+            unavailable: .None
+            indexed: false
+            scanning: false
+            activity: .Idle
+            outdated: 0
+            outdated_total: 0
+            scan_errors: []
+            failed_scans: 0
+            files: 0
+            temporary_failures: 0
+            unreadable: 0
+        }
+    }
+    let temp_count: u64 = 0
+    let unread_count: u64 = 0
+    let file_count: u64 = 0
+    let indexed = rt.snapshot.is_some()
+    if rt.snapshot is .Some(snap) {
+        file_count = snap.files.len()
+        for k in snap.files.keys_view() {
+            if snap.files.get_view(k) is .Some(rec) {
+                match rec.status {
+                    .Temporary { .. } => temp_count += 1
+                    .Unreadable => unread_count += 1
+                    .Read => ()
+                }
+            }
+        }
+    }
+    let unavail_reason: Option<str> = if rt.unavailable is .Some(u) {
+        .Some(u.describe())
+    } else if !indexed {
+        .Some(NOT_INDEXED_YET)
+    } else {
+        .None
+    }
+    SharedFolderStatus {
+        id: f.id.clone()
+        name: f.name.clone()
+        path: f.path.clone()
+        removable: f.volume.removable
+        available: rt.volume_ok && indexed
+        unavailable_reason: unavail_reason
+        unavailable: rt.unavailable.clone()
+        indexed
+        scanning: !(rt.activity is .Idle)
+        activity: rt.activity
+        outdated: if rt.volume_ok { rt.outdated } else { 0 }
+        outdated_total: if rt.volume_ok { rt.outdated_total } else { 0 }
+        scan_errors: rt.scan_errors.clone()
+        failed_scans: rt.failures
+        files: file_count
+        temporary_failures: temp_count
+        unreadable: unread_count
+    }
+}

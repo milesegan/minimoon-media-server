@@ -1,0 +1,126 @@
+namespace minimoon.cli
+
+// Unit tests for CLI argument parsing, console formatting, progress bar rendering, and folder monitor.
+
+test "CLI argument parsing supports all flags and validates folders" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mmp-cli-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+
+        let opts = parse_args([
+            "--data-dir", "/tmp/data",
+            "--port", "8080",
+            "--bind", "127.0.0.1",
+            "--name", "Living Room",
+            "--pairing",
+            "--no-bonjour",
+            "--reindex",
+            "-v",
+            dir.path(),
+        ])?
+        assert opts.data_dir == .Some("/tmp/data")
+        assert opts.port == .Some(8080)
+        assert opts.bind == .Some(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 })
+        assert opts.name == .Some("Living Room")
+        assert opts.auth == .Some(.Pairing)
+        assert opts.no_bonjour
+        assert opts.reindex
+        assert opts.verbose
+        assert opts.folders.len() == 1
+
+        let open_opts = parse_args(["--open"])?
+        assert open_opts.auth == .Some(.None)
+
+        let help_opts = parse_args(["--help"])?
+        assert help_opts.help
+
+        assert (try parse_args(["--bogus"])).is_err()
+        assert (try parse_args(["--port", "notanumber"])).is_err()
+        assert (try parse_args(["--port"])).is_err()
+        assert (try parse_args(["/nonexistent/folder/path"])).is_err()
+    }
+}
+
+test "console formatting helpers: counts, durations, truncation, and table" {
+    assert format_count(0) == "0"
+    assert format_count(999) == "999"
+    assert format_count(1000) == "1,000"
+    assert format_count(1234567) == "1,234,567"
+
+    assert format_duration(0) == "0s"
+    assert format_duration(42) == "42s"
+    assert format_duration(187) == "3:07"
+    assert format_duration(3723) == "1:02:03"
+
+    assert truncate("hello", 10) == "hello"
+    assert truncate("hello world", 6) == "hello…"
+
+    let t = table([("Name", "Studio"), ("Address", "http://10.0.0.5:41325")], false)
+    assert t.contains("Name")
+    assert t.contains("Studio")
+    assert t.contains("http://10.0.0.5:41325")
+}
+
+test "progress line renders spinner, wide bar with ETA, and narrows gracefully" {
+    let line = ProgressLine.new()
+    let t0: u64 = 10_000_000_000
+
+    let spin = line.render(ProgressTask { label: "Listing Music", progress: .None }, t0, 80, false)
+    assert spin.contains("Listing Music")
+
+    let task = ProgressTask { label: "Indexing Music", progress: .Some((50, 100)) }
+    let first = line.render(task, t0, 100, false)
+    assert first.contains("50%")
+    assert first.contains("50 / 100 files")
+    assert !first.contains("left")
+
+    // After 4 seconds and 25 more files (75/100), ETA should appear
+    let task2 = ProgressTask { label: "Indexing Music", progress: .Some((75, 100)) }
+    let with_eta = line.render(task2.clone(), t0 + 4_000_000_000, 100, false)
+    assert with_eta.contains("75%")
+    assert with_eta.contains("left")
+
+    // Narrow width drops counts/bar rather than overflowing
+    let narrow = line.render(task2, t0 + 5_000_000_000, 28, false)
+    assert narrow.contains("75%")
+    assert char_count(narrow) <= 27
+}
+
+test "monitor reports folder transitions, summary, and active task" {
+    let f = minimoon.SharedFolderStatus {
+        id: "f1"
+        name: "Music"
+        path: "/Volumes/Media/Music"
+        removable: false
+        available: false
+        unavailable_reason: .Some(minimoon.NOT_INDEXED_YET)
+        unavailable: .None
+        indexed: false
+        scanning: true
+        activity: .Reading { done: 10, total: 40 }
+        outdated: 0
+        outdated_total: 0
+        scan_errors: []
+        failed_scans: 0
+        files: 0
+        temporary_failures: 0
+        unreadable: 0
+    }
+    let mon = Monitor.new([f.clone()])
+    let (m1, t1) = mon.update([f.clone()], false)
+    assert m1.is_empty()
+    assert t1 is .Some(ProgressTask { label: "Indexing Music", progress: .Some((10, 40)) })
+
+    // Folder finishes indexing and becomes available
+    f.available = true
+    f.unavailable_reason = .None
+    f.indexed = true
+    f.scanning = false
+    f.activity = .Idle
+    f.files = 40
+    let (m2, t2) = mon.update([f], true)
+    assert t2.is_none()
+    assert m2.len() == 2
+    assert m2[0] == "Music is now shared."
+    assert m2[1] == "Indexed 40 files."
+}

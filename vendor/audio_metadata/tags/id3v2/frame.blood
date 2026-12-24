@@ -1,0 +1,344 @@
+namespace audio_metadata.id3v2
+
+/// ID3v2 frame flags (normalized to ID3v2.4 semantics).
+@derive(Copy, Eq, Hash, Show)
+pub struct FrameFlags {
+    pub tag_alter_preservation: bool = false
+    pub file_alter_preservation: bool = false
+    pub read_only: bool = false
+    pub grouping_identity: Option<u8> = .None
+    pub compression: bool = false
+    pub encryption: Option<u8> = .None
+    pub unsynchronisation: bool = false
+    pub data_length_indicator: Option<u32> = .None
+}
+
+pub fn FrameFlags.parse_id3v24(flags: u16) -> FrameFlags {
+    FrameFlags {
+        tag_alter_preservation: (flags & 0x4000) == 0x4000,
+        file_alter_preservation: (flags & 0x2000) == 0x2000,
+        read_only: (flags & 0x1000) == 0x1000,
+        grouping_identity: if (flags & 0x0040) == 0x0040 { .Some(0) } else { .None },
+        compression: (flags & 0x0008) == 0x0008,
+        encryption: if (flags & 0x0004) == 0x0004 { .Some(0) } else { .None },
+        unsynchronisation: (flags & 0x0002) == 0x0002,
+        data_length_indicator: if (flags & 0x0001) == 0x0001 { .Some(0) } else { .None }
+    }
+}
+
+pub fn FrameFlags.parse_id3v23(flags: u16) -> FrameFlags {
+    FrameFlags {
+        tag_alter_preservation: (flags & 0x8000) == 0x8000,
+        file_alter_preservation: (flags & 0x4000) == 0x4000,
+        read_only: (flags & 0x2000) == 0x2000,
+        grouping_identity: if (flags & 0x0020) == 0x0020 { .Some(0) } else { .None },
+        compression: (flags & 0x0080) == 0x0080,
+        encryption: if (flags & 0x0040) == 0x0040 { .Some(0) } else { .None },
+        unsynchronisation: false,
+        data_length_indicator: .None
+    }
+}
+
+/// An ID3v2 frame identifier.
+@derive(Eq, Hash, Show)
+pub enum FrameId {
+    /// A valid 4-character ID3v2.3/2.4 frame ID.
+    Valid { id: str }
+    /// A 3-character ID3v2.2 frame ID that could not be upgraded.
+    Outdated { id: str }
+}
+
+pub fn FrameId.as_str(fid: FrameId) -> str {
+    match fid {
+        .Valid { id } => id.clone()
+        .Outdated { id } => id.clone()
+    }
+}
+
+pub fn FrameId.parse(id_str: str) -> FrameId fails { audio_metadata.Error } {
+    for i in 0..id_str.len() {
+        let b = id_str.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok {
+            fail audio_metadata.Error.id3v2(.BadFrameId { raw: std.bytes.of_str(id_str) })
+        }
+    }
+    if id_str.len() == 4 {
+        return .Valid { id: id_str.clone() }
+    }
+    if id_str.len() == 3 {
+        return .Outdated { id: id_str.clone() }
+    }
+    fail audio_metadata.Error.id3v2(.BadFrameId { raw: std.bytes.of_str(id_str) })
+}
+
+/// Upgrade an ID3v2.2 3-character frame ID to an ID3v2.4 4-character frame ID.
+pub fn upgrade_id3v22_id(key: str) -> Option<str> {
+    if key == "BUF" { return .Some("RBUF") }
+    if key == "CNT" { return .Some("PCNT") }
+    if key == "COM" { return .Some("COMM") }
+    if key == "CRA" { return .Some("AENC") }
+    if key == "ETC" { return .Some("ETCO") }
+    if key == "GEO" { return .Some("GEOB") }
+    if key == "IPL" { return .Some("TIPL") }
+    if key == "MCI" { return .Some("MCDI") }
+    if key == "MLL" { return .Some("MLLT") }
+    if key == "PIC" { return .Some("APIC") }
+    if key == "POP" { return .Some("POPM") }
+    if key == "REV" { return .Some("RVRB") }
+    if key == "SLT" { return .Some("SYLT") }
+    if key == "STC" { return .Some("SYTC") }
+    if key == "TAL" { return .Some("TALB") }
+    if key == "TBP" { return .Some("TBPM") }
+    if key == "TCM" { return .Some("TCOM") }
+    if key == "TCO" { return .Some("TCON") }
+    if key == "TCP" { return .Some("TCMP") }
+    if key == "TCR" { return .Some("TCOP") }
+    if key == "TDY" { return .Some("TDLY") }
+    if key == "TEN" { return .Some("TENC") }
+    if key == "TFT" { return .Some("TFLT") }
+    if key == "TKE" { return .Some("TKEY") }
+    if key == "TLA" { return .Some("TLAN") }
+    if key == "TLE" { return .Some("TLEN") }
+    if key == "TMT" { return .Some("TMED") }
+    if key == "TOA" { return .Some("TOPE") }
+    if key == "TOF" { return .Some("TOFN") }
+    if key == "TOL" { return .Some("TOLY") }
+    if key == "TOR" { return .Some("TDOR") }
+    if key == "TOT" { return .Some("TOAL") }
+    if key == "TP1" { return .Some("TPE1") }
+    if key == "TP2" { return .Some("TPE2") }
+    if key == "TP3" { return .Some("TPE3") }
+    if key == "TP4" { return .Some("TPE4") }
+    if key == "TPA" { return .Some("TPOS") }
+    if key == "TPB" { return .Some("TPUB") }
+    if key == "TRC" { return .Some("TSRC") }
+    if key == "TRD" { return .Some("TDRC") }
+    if key == "TRK" { return .Some("TRCK") }
+    if key == "TS2" { return .Some("TSO2") }
+    if key == "TSA" { return .Some("TSOA") }
+    if key == "TSC" { return .Some("TSOC") }
+    if key == "TSP" { return .Some("TSOP") }
+    if key == "TSS" { return .Some("TSSE") }
+    if key == "TST" { return .Some("TSOT") }
+    if key == "TT1" { return .Some("TIT1") }
+    if key == "TT2" { return .Some("TIT2") }
+    if key == "TT3" { return .Some("TIT3") }
+    if key == "TXT" { return .Some("TEXT") }
+    if key == "TXX" { return .Some("TXXX") }
+    if key == "TYE" { return .Some("TDRC") }
+    if key == "UFI" { return .Some("UFID") }
+    if key == "ULT" { return .Some("USLT") }
+    if key == "WAF" { return .Some("WOAF") }
+    if key == "WAR" { return .Some("WOAR") }
+    if key == "WAS" { return .Some("WOAS") }
+    if key == "WCM" { return .Some("WCOM") }
+    if key == "WCP" { return .Some("WCOP") }
+    if key == "WPB" { return .Some("WPUB") }
+    if key == "WXX" { return .Some("WXXX") }
+    // iTunes non-standard ID3v2.2 frames
+    if key == "PCS" { return .Some("PCST") }
+    if key == "TCT" { return .Some("TCAT") }
+    if key == "TDS" { return .Some("TDES") }
+    if key == "TID" { return .Some("TGID") }
+    if key == "WFD" { return .Some("WFED") }
+    if key == "MVI" { return .Some("MVIN") }
+    if key == "MVN" { return .Some("MVNM") }
+    if key == "GP1" { return .Some("GRP1") }
+    if key == "TDR" { return .Some("TDRL") }
+    .None
+}
+
+/// Upgrade an ID3v2.3 frame ID to an ID3v2.4 frame ID.
+pub fn upgrade_id3v23_id(key: str) -> Option<str> {
+    if key == "TORY" { return .Some("TDOR") }
+    if key == "TYER" { return .Some("TDRC") }
+    if key == "IPLS" { return .Some("TIPL") }
+    .None
+}
+
+/// A parsed ID3v2 frame.
+@derive(Eq, Show)
+pub enum Frame {
+    Text { id: FrameId, flags: FrameFlags, encoding: audio_metadata.TextEncoding, value: str }
+    UserText { flags: FrameFlags, encoding: audio_metadata.TextEncoding, description: str, content: str }
+    Url { id: FrameId, flags: FrameFlags, content: str }
+    UserUrl { flags: FrameFlags, encoding: audio_metadata.TextEncoding, description: str, content: str }
+    Comment { flags: FrameFlags, encoding: audio_metadata.TextEncoding, language: [u8; 3], description: str, content: str }
+    UnsynchronizedText { flags: FrameFlags, encoding: audio_metadata.TextEncoding, language: [u8; 3], description: str, content: str }
+    Picture { flags: FrameFlags, encoding: audio_metadata.TextEncoding, picture: audio_metadata.Picture }
+    Popularimeter { flags: FrameFlags, email: str, rating: u8, counter: u64 }
+    KeyValue { id: FrameId, flags: FrameFlags, encoding: audio_metadata.TextEncoding, pairs: Vec<(str, str)> }
+    UniqueFileIdentifier { flags: FrameFlags, owner: str, identifier: Vec<u8> }
+    Private { flags: FrameFlags, owner: str, data: Vec<u8> }
+    Timestamp { id: FrameId, flags: FrameFlags, encoding: audio_metadata.TextEncoding, timestamp: audio_metadata.Timestamp }
+    Binary { id: FrameId, flags: FrameFlags, data: Vec<u8> }
+}
+
+pub fn Frame.id_str(f: Frame) -> str {
+    match f {
+        .Text { id, .. } => id.as_str()
+        .UserText { .. } => "TXXX"
+        .Url { id, .. } => id.as_str()
+        .UserUrl { .. } => "WXXX"
+        .Comment { .. } => "COMM"
+        .UnsynchronizedText { .. } => "USLT"
+        .Picture { .. } => "APIC"
+        .Popularimeter { .. } => "POPM"
+        .KeyValue { id, .. } => id.as_str()
+        .UniqueFileIdentifier { .. } => "UFID"
+        .Private { .. } => "PRIV"
+        .Timestamp { id, .. } => id.as_str()
+        .Binary { id, .. } => id.as_str()
+    }
+}
+
+pub fn Frame.is_empty_content(f: Frame) -> bool {
+    match f {
+        .Text { value, .. } => value.is_empty()
+        .UserText { content, .. } => content.is_empty()
+        .Url { content, .. } => content.is_empty()
+        .UserUrl { content, .. } => content.is_empty()
+        .Comment { content, .. } => content.is_empty()
+        .UnsynchronizedText { content, .. } => content.is_empty()
+        .Picture { picture, .. } => picture.data.is_empty()
+        .Popularimeter { .. } => false
+        .KeyValue { pairs, .. } => pairs.is_empty()
+        .UniqueFileIdentifier { identifier, .. } => identifier.is_empty()
+        .Private { data, .. } => data.is_empty()
+        .Timestamp { .. } => false
+        .Binary { data, .. } => data.is_empty()
+    }
+}
+
+/// Check if two frames have the same identity key for replacement/deduplication.
+pub fn Frame.same_key(a: Frame, b: Frame) -> bool {
+    let id_a = a.id_str()
+    let id_b = b.id_str()
+    if id_a != id_b {
+        return false
+    }
+    match a {
+        .UserText { description: da, .. } => match b {
+            .UserText { description: db, .. } => da == db
+            _ => false
+        }
+        .UserUrl { description: da, .. } => match b {
+            .UserUrl { description: db, .. } => da == db
+            _ => false
+        }
+        .Comment { language: la, description: da, .. } => match b {
+            .Comment { language: lb, description: db, .. } => la == lb && da == db
+            _ => false
+        }
+        .UnsynchronizedText { language: la, description: da, .. } => match b {
+            .UnsynchronizedText { language: lb, description: db, .. } => la == lb && da == db
+            _ => false
+        }
+        .Picture { picture: pa, .. } => match b {
+            .Picture { picture: pb, .. } => pa.description == pb.description && pa.pic_type == pb.pic_type
+            _ => false
+        }
+        .Popularimeter { email: ea, .. } => match b {
+            .Popularimeter { email: eb, .. } => ea == eb
+            _ => false
+        }
+        .UniqueFileIdentifier { owner: oa, .. } => match b {
+            .UniqueFileIdentifier { owner: ob, .. } => oa == ob
+            _ => false
+        }
+        .Private { owner: oa, data: da, .. } => match b {
+            .Private { owner: ob, data: db, .. } => oa == ob && da == db
+            _ => false
+        }
+        .Url { id: ida, content: ca, .. } => {
+            if ida.as_str() == "WOAR" || ida.as_str() == "WCOM" {
+                match b {
+                    .Url { content: cb, .. } => ca == cb
+                    _ => false
+                }
+            } else {
+                true
+            }
+        }
+        .Binary { data: da, .. } => match b {
+            .Binary { data: db, .. } => da == db
+            _ => false
+        }
+        _ => true
+    }
+}
+
+/// A parsed ID3v2 tag.
+@derive(Eq, Show)
+pub struct Tag {
+    pub original_version: Version = .V4
+    pub flags: Flags = Flags {}
+    pub frames: Vec<Frame> = []
+}
+
+pub fn Tag.new() -> Tag {
+    Tag {}
+}
+
+pub fn Tag.len(t: Tag) -> u64 {
+    t.frames.len()
+}
+
+pub fn Tag.is_empty(t: Tag) -> bool {
+    t.frames.is_empty()
+}
+
+pub fn Tag.get_text(t: Tag, id: str) -> Option<str> {
+    for i in 0..t.frames.len() {
+        if t.frames[i] is .Text { id: fid, value, .. } && fid.as_str() == id {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Tag.insert(mut t: Tag, move frame: Frame) -> Option<Frame> {
+    let found: Option<u64> = .None
+    for i in 0..t.frames.len() {
+        if Frame.same_key(t.frames[i], frame) {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        let old = try std.Vec.replace(mut t.frames, idx, move frame)
+        return old.ok()
+    }
+    t.frames.push(move frame)
+    .None
+}
+
+pub fn Tag.append_frames(mut t: Tag, move other: Tag) {
+    for f in move other.frames {
+        let _ = t.insert(move f)
+    }
+}
+
+pub fn Tag.remove_by_id(mut t: Tag, id: str) -> Option<Frame> {
+    let found: Option<u64> = .None
+    for i in 0..t.frames.len() {
+        if t.frames[i].id_str() == id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return .None }
+    let old_frames = std.mem.replace(mut t.frames, Vec.with_capacity(t.frames.len() - 1))
+    let removed: Option<Frame> = .None
+    let cur: u64 = 0
+    for f in move old_frames {
+        if cur == idx {
+            removed = .Some(move f)
+        } else {
+            t.frames.push(move f)
+        }
+        cur += 1
+    }
+    removed
+}

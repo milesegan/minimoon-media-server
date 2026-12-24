@@ -1,0 +1,426 @@
+namespace minimoon
+
+/// The version of the audio metadata reader (bump whenever output changes, MMP v1 §8).
+pub const AUDIO_READER_VERSION: u32 = 2
+
+priv const RATING_POINTS_PER_STAR: u32 = 51
+priv const MAX_AUDIO_FILE_BYTES: u64 = 512 * 1024 * 1024 // 512 MiB safety cap
+
+/// Reads an audio file's properties and tags via `milesegan/blood-audio-metadata`.
+pub fn read_audio(path: str) -> AudioRead needs { std.sys.Fs } fails { ReadError } {
+    let data = read_audio_file_bytes(path)?
+    let with_art = audio_metadata.ParseOptions {
+        read_properties: true
+        read_tags: true
+        parsing_mode: .Relaxed
+        read_cover_art: true
+        max_allocation_size: 32 * 1024 * 1024
+    }
+    let res = try { read_audio_parts(path, data, with_art)? }
+    match move res {
+        .Ok(parts) => parts_into_read(parts)
+        .Err(.Unreadable(_)) => {
+            let no_art = audio_metadata.ParseOptions {
+                read_properties: true
+                read_tags: true
+                parsing_mode: .Relaxed
+                read_cover_art: false
+                max_allocation_size: 32 * 1024 * 1024
+            }
+            let parts = read_audio_parts(path, data, no_art)?
+            parts_into_read(parts)
+        }
+        .Err(err) => fail err
+    }
+}
+
+/// Reads the first embedded picture of an audio file, or `.None`.
+pub fn read_audio_art(path: str) -> Option<Picture> needs { std.sys.Fs } fails { ReadError } {
+    let data = read_audio_file_bytes(path)?
+    let opts = audio_metadata.ParseOptions {
+        read_properties: false
+        read_tags: true
+        parsing_mode: .Relaxed
+        read_cover_art: true
+        max_allocation_size: 32 * 1024 * 1024
+    }
+    let parts = read_audio_parts(path, data, opts)?
+    if parts.tag.pictures.is_empty() {
+        return .None
+    }
+    let pic = parts.tag.pictures[0]
+    let tagged_mime: Option<str> = if pic.mime_type is .Some(mt) { .Some(mime_type_to_str(mt)) } else { .None }
+    let mime = picture_mime(pic.data, tagged_mime)
+    .Some(Picture { data: pic.data.clone(), mime })
+}
+
+/// Reads embedded lyrics from an audio file, or `.None`.
+pub fn read_audio_lyrics(path: str) -> Option<str> needs { std.sys.Fs } fails { ReadError } {
+    let data = read_audio_file_bytes(path)?
+    let opts = audio_metadata.ParseOptions {
+        read_properties: false
+        read_tags: true
+        parsing_mode: .Relaxed
+        read_cover_art: false
+        max_allocation_size: 32 * 1024 * 1024
+    }
+    let parts = read_audio_parts(path, data, opts)?
+    audio_tag_lyrics(parts.tag)
+}
+
+priv fn read_audio_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ReadError } {
+    let st = std.sys.Fs.stat(path) catch { e => fail ReadError.from_io(e) }
+    if st.kind != .File {
+        fail .Unreadable("not a regular file")
+    }
+    if st.len > MAX_AUDIO_FILE_BYTES {
+        fail .Unreadable("file exceeds audio reader size limit")
+    }
+    std.sys.Fs.read(path) catch { e => fail ReadError.from_io(e) }
+}
+
+priv struct AudioParts {
+    tag: audio_metadata.Tag
+    properties: audio_metadata.FileProperties
+    rating: Option<u32>
+    native_text: Vec<(str, str)>
+}
+
+priv fn detect_audio_file_type(path: str, data: [u8], max_junk: u64) -> audio_metadata.FileType fails { ReadError } {
+    if audio_metadata.guess_file_type_from_bytes(data, max_junk) is .Some(ft) {
+        return ft
+    }
+    if audio_metadata.FileType.from_path(path) is .Some(ft) {
+        return ft
+    }
+    fail .Unreadable("unknown audio file format")
+}
+
+priv fn read_audio_parts(path: str, data: [u8], options: audio_metadata.ParseOptions) -> AudioParts fails { ReadError } {
+    let ft = detect_audio_file_type(path, data, options.max_junk_bytes)?
+    match ft {
+        .Mp4 => {
+            let f = audio_metadata.mp4.read(data, options) catch { e => fail .Unreadable("$e") }
+            let props = f.properties.to_file_properties()
+            let rating: Option<u32> = if f.ilst_tag is .Some(ilst) { mp4_ilst_rating(ilst) } else { .None }
+            let tag = if f.ilst_tag is .Some(ilst) { ilst.to_tag() } else { audio_metadata.Tag.new(.Mp4Ilst) }
+            AudioParts { tag, properties: props, rating, native_text: [] }
+        }
+        .Flac => {
+            let f = audio_metadata.flac.read(data, options) catch { e => fail .Unreadable("$e") }
+            let native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, .None)
+        }
+        .Vorbis => {
+            let f = audio_metadata.ogg.read_vorbis(data, options) catch { e => fail .Unreadable("$e") }
+            let native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, .None)
+        }
+        .Opus => {
+            let f = audio_metadata.ogg.read_opus(data, options) catch { e => fail .Unreadable("$e") }
+            let native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, .None)
+        }
+        .Speex => {
+            let f = audio_metadata.ogg.read_speex(data, options) catch { e => fail .Unreadable("$e") }
+            let native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, .None)
+        }
+        .Ape => {
+            let f = audio_metadata.ape.read(data, options) catch { e => fail .Unreadable("$e") }
+            let native = if f.ape_tag is .Some(ape) { ape_text_values(ape) } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, .None)
+        }
+        .WavPack => {
+            let f = audio_metadata.wavpack.read(data, options) catch { e => fail .Unreadable("$e") }
+            let native = if f.ape_tag is .Some(ape) { ape_text_values(ape) } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, .None)
+        }
+        .Mpc => {
+            let f = audio_metadata.mpc.read(data, options) catch { e => fail .Unreadable("$e") }
+            let native = if f.ape_tag is .Some(ape) { ape_text_values(ape) } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, .None)
+        }
+        .Mpeg => {
+            let f = audio_metadata.mpeg.read(data, options) catch { e => fail .Unreadable("$e") }
+            let rating: Option<u32> = if f.id3v2_tag is .Some(id3) { id3_popm_rating(id3) } else { .None }
+            let id3_utext = if f.id3v2_tag is .Some(id3) { id3_user_text_values(id3) } else { [] }
+            let ape_text = if f.ape_tag is .Some(ape) { ape_text_values(ape) } else { [] }
+            let tf = f.to_tagged_file()
+            let eff = effective_tag_type(tf)
+            let native = if eff == .Id3v2 { move id3_utext } else if eff == .Ape { move ape_text } else { [] }
+            parts_from_tagged(tf, move native, rating)
+        }
+        .Wav => {
+            let f = audio_metadata.wav.read(data, options) catch { e => fail .Unreadable("$e") }
+            let rating: Option<u32> = if f.id3v2_tag is .Some(id3) { id3_popm_rating(id3) } else { .None }
+            let native = if f.id3v2_tag is .Some(id3) { id3_user_text_values(id3) } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, rating)
+        }
+        .Aiff => {
+            let f = audio_metadata.aiff.read(data, options) catch { e => fail .Unreadable("$e") }
+            let rating: Option<u32> = if f.id3v2_tag is .Some(id3) { id3_popm_rating(id3) } else { .None }
+            let native = if f.id3v2_tag is .Some(id3) { id3_user_text_values(id3) } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, rating)
+        }
+        .Aac => {
+            let f = audio_metadata.aac.read(data, options) catch { e => fail .Unreadable("$e") }
+            let rating: Option<u32> = if f.id3v2_tag is .Some(id3) { id3_popm_rating(id3) } else { .None }
+            let native = if f.id3v2_tag is .Some(id3) { id3_user_text_values(id3) } else { [] }
+            let tf = f.to_tagged_file()
+            parts_from_tagged(tf, move native, rating)
+        }
+    }
+}
+
+priv fn effective_tag_type(tf: audio_metadata.TaggedFile) -> audio_metadata.TagType {
+    let primary = tf.file_type.primary_tag_type()
+    if tf.contains_tag_type(primary) {
+        return primary
+    }
+    if !tf.tags.is_empty() {
+        return tf.tags[0].tag_type
+    }
+    primary
+}
+
+priv fn parts_from_tagged(tf: audio_metadata.TaggedFile, move native_text: Vec<(str, str)>, id3_rating: Option<u32>) -> AudioParts {
+    let eff = effective_tag_type(tf)
+    let chosen: audio_metadata.Tag = audio_metadata.Tag.new(tf.file_type.primary_tag_type())
+    for i in 0..tf.tags.len() {
+        if tf.tags[i].tag_type == eff {
+            chosen = tf.tags[i].clone()
+            break
+        }
+    }
+    let rating = if chosen.tag_type == .Id3v2 {
+        id3_rating
+    } else {
+        tag_u32(chosen, .Popularimeter)
+    }
+    AudioParts {
+        tag: chosen
+        properties: tf.properties
+        rating
+        native_text
+    }
+}
+
+priv fn mp4_ilst_rating(ilst: audio_metadata.mp4.Ilst) -> Option<u32> {
+    for atom in ilst.atoms {
+        if atom.ident is .Fourcc { bytes } {
+            if bytes[0] == 'r' && bytes[1] == 'a' && bytes[2] == 't' && bytes[3] == 'e' {
+                for val in atom.values {
+                    match val {
+                        .Utf8 { value } | .Utf16 { value } => {
+                            let parsed: Option<u64> = try std.num.parse_u64(value.trim())
+                            if parsed is .Some(n) {
+                                return .Some(n.to_u32())
+                            }
+                        }
+                        .UnsignedInteger { value } => return .Some(value)
+                        .SignedInteger { value } => {
+                            if value >= 0 { return .Some(value.to_u32()) }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Rounds non-zero ID3v2 POPM byte up to the next multiple of 51 (MMP v1 §5).
+pub fn popm_byte_to_rating(byte: u8) -> Option<u32> {
+    if byte == 0 { return .None }
+    let b = byte.to_u32()
+    let stars = (b + RATING_POINTS_PER_STAR - 1) / RATING_POINTS_PER_STAR
+    .Some(stars * RATING_POINTS_PER_STAR)
+}
+
+priv fn id3_popm_rating(id3: audio_metadata.id3v2.Tag) -> Option<u32> {
+    for frame in id3.frames {
+        if frame is .Popularimeter { rating, .. } {
+            if popm_byte_to_rating(rating) is .Some(r) {
+                return .Some(r)
+            }
+        }
+    }
+    .None
+}
+
+priv fn id3_user_text_values(id3: audio_metadata.id3v2.Tag) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for frame in id3.frames {
+        if frame is .UserText { description, content, .. } {
+            out.push((description.clone(), content.clone()))
+        }
+    }
+    out
+}
+
+priv fn ape_text_values(ape: audio_metadata.ape.Tag) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for item in ape.items {
+        if item.value is .Text { value } {
+            out.push((item.key.clone(), value.clone()))
+        }
+    }
+    out
+}
+
+priv fn nonblank_str(s: str) -> Option<str> {
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn tag_str(tag: audio_metadata.Tag, key: audio_metadata.ItemKey) -> Option<str> {
+    let v = tag.get_string(key)?
+    nonblank_str(v)
+}
+
+priv fn tag_u32(tag: audio_metadata.Tag, key: audio_metadata.ItemKey) -> Option<u32> {
+    let s = tag_str(tag, key)?
+    let n = std.num.parse_u64(s) catch { _ => return .None }
+    .Some(n.to_u32())
+}
+
+priv fn tag_flag(tag: audio_metadata.Tag, key: audio_metadata.ItemKey) -> bool {
+    if tag_u32(tag, key) is .Some(v) { v != 0 } else { false }
+}
+
+priv fn audio_tag_lyrics(tag: audio_metadata.Tag) -> Option<str> {
+    if tag_str(tag, .Lyrics) is .Some(l) {
+        return .Some(l)
+    }
+    tag_str(tag, .UnsyncLyrics)
+}
+
+priv fn read_sort_field(tag: audio_metadata.Tag, native: [(str, str)], key: audio_metadata.ItemKey, alias1: str, alias2: str) -> Option<str> {
+    let vals = tag.get_strings(key)
+    for v in vals {
+        if nonblank_str(v) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    for alias in [alias1.clone(), alias2.clone()] {
+        for pair in native {
+            if eq_ascii_ci(pair.0, alias) {
+                if nonblank_str(pair.1) is .Some(s) {
+                    return .Some(s)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn positive_u64(v: u64) -> Option<u64> {
+    if v == 0 { .None } else { .Some(v) }
+}
+
+priv fn positive_u32(v: Option<u32>) -> Option<u32> {
+    let n = v?
+    if n == 0 { .None } else { .Some(n) }
+}
+
+priv fn positive_u8_as_u32(v: Option<u8>) -> Option<u32> {
+    let n = v?
+    if n == 0 { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn parts_into_read(parts: AudioParts) -> AudioRead {
+    let tag = parts.tag
+    let props = parts.properties
+    let genre: Option<str> = if tag.genre() is .Some(g) { nonblank_str(g) } else { .None }
+    let date_year: Option<u32> = if tag.date() is .Some(d) { .Some(d.year.to_u32()) } else { .None }
+    AudioRead {
+        audio: AudioInfo {
+            duration_ms: positive_u64(props.duration_ms())
+            sample_rate: positive_u32(props.sample_rate)
+            bit_depth: positive_u8_as_u32(props.bit_depth)
+            bitrate: positive_u32(props.audio_bitrate)
+            channels: positive_u8_as_u32(props.channels)
+        }
+        tags: AudioTags {
+            title: tag_str(tag, .TrackTitle)
+            artist: tag_str(tag, .TrackArtist)
+            album_artist: tag_str(tag, .AlbumArtist)
+            album: tag_str(tag, .AlbumTitle)
+            genre
+            work: tag_str(tag, .Work)
+            sort_artist: read_sort_field(tag, parts.native_text, .TrackArtistSortOrder, "ARTISTSORT", "SORTARTIST")
+            sort_album_artist: read_sort_field(tag, parts.native_text, .AlbumArtistSortOrder, "ALBUMARTISTSORT", "SORTALBUMARTIST")
+            sort_album: read_sort_field(tag, parts.native_text, .AlbumTitleSortOrder, "ALBUMSORT", "SORTALBUM")
+            replaygain_track_gain: tag_str(tag, .ReplayGainTrackGain)
+            replaygain_album_gain: tag_str(tag, .ReplayGainAlbumGain)
+            track_number: tag.track()
+            track_number_total: tag.track_total()
+            disk_number: tag.disk()
+            disk_number_total: tag.disk_total()
+            year: tag_u32(tag, .Year)
+            date_year
+            rating: parts.rating
+            compilation: tag_flag(tag, .FlagCompilation)
+            has_lyrics: audio_tag_lyrics(tag).is_some()
+            has_embedded_art: !tag.pictures.is_empty()
+        }
+    }
+}
+
+pub fn mime_type_to_str(mt: audio_metadata.MimeType) -> str {
+    match mt {
+        .Png => "image/png"
+        .Jpeg => "image/jpeg"
+        .Tiff => "image/tiff"
+        .Bmp => "image/bmp"
+        .Gif => "image/gif"
+        .Unknown { mime } => mime.clone()
+    }
+}
+
+/// Sniffs image MIME type from leading magic bytes.
+pub fn sniff_image_mime(data: [u8]) -> Option<str> {
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return .Some("image/jpeg")
+    }
+    if data.len() >= 8 && std.bytes.eq(data[0..8], [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return .Some("image/png")
+    }
+    if data.len() >= 6 && (std.bytes.eq(data[0..6], b"GIF87a") || std.bytes.eq(data[0..6], b"GIF89a")) {
+        return .Some("image/gif")
+    }
+    if data.len() >= 12 && std.bytes.eq(data[0..4], b"RIFF") && std.bytes.eq(data[8..12], b"WEBP") {
+        return .Some("image/webp")
+    }
+    if data.len() >= 2 && data[0] == 'B' && data[1] == 'M' {
+        return .Some("image/bmp")
+    }
+    if data.len() >= 4 && ((data[0] == 'I' && data[1] == 'I' && data[2] == 42 && data[3] == 0) || (data[0] == 'M' && data[1] == 'M' && data[2] == 0 && data[3] == 42)) {
+        return .Some("image/tiff")
+    }
+    .None
+}
+
+pub fn picture_mime(data: [u8], tagged: Option<str>) -> str {
+    if sniff_image_mime(data) is .Some(m) {
+        return m
+    }
+    if tagged is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "application/octet-stream"
+}

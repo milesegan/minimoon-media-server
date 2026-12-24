@@ -1,0 +1,348 @@
+namespace minimoon.cli
+
+// Terminal rendering for the CLI: ANSI styling, boxed summary table,
+// animated progress bar with ETA, and line output above the progress bar.
+
+pub const ANSI_RESET: str = "[0m"
+pub const ANSI_BOLD: str = "[1m"
+pub const ANSI_CYAN: str = "[36m"
+pub const ANSI_DIM: str = "[2m"
+pub const ANSI_GREEN: str = "[32m"
+
+priv const MAX_BAR_WIDTH: u64 = 30
+priv const MIN_BAR_WIDTH: u64 = 10
+priv const ETA_AFTER_NS: u64 = 3_000_000_000u64
+
+priv fn clear_line_seq() -> str {
+    let b = std.bytes.Bytes.with_capacity(6)
+    b.push_byte(13)
+    b.push_byte(27)
+    b.push_str("[2K")
+    b.to_str() catch { _ => "" }
+}
+
+pub fn paint(text: str, code: str, use_color: bool) -> str {
+    if !use_color {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + code.len() + 8)
+    out.push_byte(27)
+    out.push_str(code)
+    out.push_str(text)
+    out.push_byte(27)
+    out.push_str(ANSI_RESET)
+    out.to_str() catch { _ => text.clone() }
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+pub fn repeat_str(s: str, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0..count {
+        b.push_str(s)
+    }
+    b.to_str() catch { _ => "" }
+}
+
+pub fn format_count(count: u64) -> str {
+    let digits = "$count"
+    let len = digits.len()
+    if len <= 3 {
+        return digits
+    }
+    let b = std.bytes.Bytes.with_capacity(len + len / 3)
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            b.push_byte(',')
+        }
+        b.push_byte(digits.byte(i))
+    }
+    b.to_str() catch { _ => digits }
+}
+
+/// Formats seconds as `42s`, `3:07`, or `1:02:03`.
+pub fn format_duration(seconds: u64) -> str {
+    let hours = seconds / 3600
+    let minutes = (seconds / 60) % 60
+    let secs = seconds % 60
+    let s2 = if secs < 10 { "0$secs" } else { "$secs" }
+    if hours > 0 {
+        let m2 = if minutes < 10 { "0$minutes" } else { "$minutes" }
+        "$hours:$m2:$s2"
+    } else if minutes > 0 {
+        "$minutes:$s2"
+    } else {
+        "${secs}s"
+    }
+}
+
+pub fn truncate(text: str, max_chars: u64) -> str {
+    if char_count(text) <= max_chars {
+        return text.clone()
+    }
+    if max_chars == 0 {
+        return ""
+    }
+    let keep = max_chars - 1
+    let pos: u64 = 0
+    let taken: u64 = 0
+    while pos < text.len() && taken < keep {
+        let dec = std.text.decode_char(text, pos)
+        pos += dec.len
+        taken += 1
+    }
+    let prefix = text[0..pos].trim_end()
+    "$prefix…"
+}
+
+pub fn table(rows: [(str, str)], use_color: bool) -> str {
+    let label_w: u64 = 0
+    let value_w: u64 = 0
+    for (label, value) in rows {
+        let lw = char_count(label)
+        let vw = char_count(value)
+        if lw > label_w { label_w = lw }
+        if vw > value_w { value_w = vw }
+    }
+    let border_line = repeat_str("─", label_w + value_w + 3)
+    let border = paint(border_line, ANSI_DIM, use_color)
+    let lines: Vec<str> = [border.clone()]
+    for (label, value) in rows {
+        let pad_l = repeat_str(" ", label_w - char_count(label))
+        let rendered_label = paint(label, ANSI_DIM, use_color)
+        lines.push(" $rendered_label$pad_l  $value")
+    }
+    lines.push(border)
+    std.text.join(lines, "\n")
+}
+
+/// What the bottom progress line displays.
+@derive(Eq, Show)
+pub struct ProgressTask {
+    pub label: str
+    pub progress: Option<(u64, u64)>
+}
+
+priv struct RateStart {
+    label: str
+    total: u64
+    started_ns: u64
+    start_done: u64
+}
+
+priv struct Segment {
+    plain: str
+    painted: str
+}
+
+priv fn Segment.new(text: str, code: str, color: bool) -> Segment {
+    Segment {
+        painted: paint(text, code, color)
+        plain: text.clone()
+    }
+}
+
+priv fn Segment.char_len(s: Segment) -> u64 {
+    char_count(s.plain)
+}
+
+/// Renders one animated progress line (spinner, label, bar, percent, counts, ETA).
+pub struct ProgressLine {
+    priv frame: u64 = 0
+    priv rate_start: Option<RateStart> = .None
+}
+
+pub fn ProgressLine.new() -> ProgressLine {
+    ProgressLine {}
+}
+
+priv fn spinner_frame(idx: u64) -> str {
+    match idx % 10 {
+        0 => "⠋"
+        1 => "⠙"
+        2 => "⠹"
+        3 => "⠸"
+        4 => "⠼"
+        5 => "⠴"
+        6 => "⠦"
+        7 => "⠧"
+        8 => "⠇"
+        _ => "⠏"
+    }
+}
+
+priv fn paint_head(spinner: str, rest: str, color: bool) -> str {
+    let sp = paint(spinner, ANSI_CYAN, color)
+    let lb = paint(rest, ANSI_BOLD, color)
+    "$sp$lb"
+}
+
+priv fn render_bar(done: u64, total: u64, width: u64, color: bool) -> str {
+    let filled = if total == 0 { width } else { (done * width) / total }
+    let filled_c = if filled > width { width } else { filled }
+    let empty = width - filled_c
+    if color {
+        let f = paint(repeat_str("━", filled_c), ANSI_GREEN, true)
+        let e = paint(repeat_str("━", empty), ANSI_DIM, true)
+        "$f$e"
+    } else {
+        let f = repeat_str("█", filled_c)
+        let e = repeat_str("░", empty)
+        "$f$e"
+    }
+}
+
+priv fn pad_percent(pct: u64) -> str {
+    if pct < 10 {
+        "  $pct%"
+    } else if pct < 100 {
+        " $pct%"
+    } else {
+        "$pct%"
+    }
+}
+
+pub fn ProgressLine.render(mut p: ProgressLine, task: ProgressTask, now_ns: u64, width_in: u64, color: bool) -> str {
+    let sp = spinner_frame(p.frame)
+    p.frame += 1
+    let width = if width_in > 0 { width_in - 1 } else { 0 }
+    let head_rest = " ${task.label}"
+    let head_plain = "$sp$head_rest"
+
+    let .Some((done_raw, total)) = task.progress else {
+        p.rate_start = .None
+        let trunc = truncate(head_plain, width)
+        if trunc.is_empty() { return "" }
+        let dec = std.text.decode_char(trunc, 0)
+        return paint_head(trunc[0..dec.len].clone(), trunc[dec.len..].clone(), color)
+    }
+
+    let done = if done_raw > total { total } else { done_raw }
+    let eta_opt = p.compute_eta(task.label, done, total, now_ns)
+    let pct = if total == 0 { 100 } else { (done * 100) / total }
+
+    let seg_pct = Segment.new(pad_percent(pct), ANSI_BOLD, color)
+    let seg_counts = Segment.new("${format_count(done)} / ${format_count(total)} files", ANSI_DIM, color)
+    let seg_eta: Option<Segment> = match move eta_opt {
+        .Some(e) => .Some(Segment.new(e, ANSI_DIM, color))
+        .None => .None
+    }
+
+    let head_len = char_count(head_plain)
+    // Try layouts from richest to leanest: (counts+eta), (counts), (percent only)
+    for layout in 0..3u64 {
+        let with_counts = layout < 2
+        let with_eta = layout == 0
+        if with_eta && seg_eta.is_none() {
+            continue
+        }
+        let tail_len: u64 = seg_pct.char_len() + 2
+        if with_counts {
+            tail_len += seg_counts.char_len() + 2
+        }
+        if with_eta {
+            if seg_eta is .Some(se) {
+                tail_len += se.char_len() + 2
+            }
+        }
+        let needed = head_len + 2 + tail_len
+        if width <= needed {
+            continue
+        }
+        let room = width - needed
+        if room < MIN_BAR_WIDTH {
+            continue
+        }
+        let bar_w = if room > MAX_BAR_WIDTH { MAX_BAR_WIDTH } else { room }
+        let bar_s = render_bar(done, total, bar_w, color)
+        let head_painted = paint_head(sp, head_rest, color)
+        let tail_parts: Vec<str> = [seg_pct.painted.clone()]
+        if with_counts {
+            tail_parts.push(seg_counts.painted.clone())
+        }
+        if with_eta {
+            if seg_eta is .Some(se) {
+                tail_parts.push(se.painted.clone())
+            }
+        }
+        let tail_joined = std.text.join(tail_parts, "  ")
+        return "$head_painted  $bar_s  $tail_joined"
+    }
+
+    let avail = if width > seg_pct.char_len() + 2 { width - seg_pct.char_len() - 2 } else { 0 }
+    let trunc = truncate(head_plain, avail)
+    let head_painted = if trunc.is_empty() {
+        ""
+    } else {
+        let dec = std.text.decode_char(trunc, 0)
+        paint_head(trunc[0..dec.len].clone(), trunc[dec.len..].clone(), color)
+    }
+    "$head_painted  ${seg_pct.painted}"
+}
+
+priv fn ProgressLine.compute_eta(mut p: ProgressLine, label: str, done: u64, total: u64, now_ns: u64) -> Option<str> {
+    let restart = match p.rate_start {
+        .Some(rs) => rs.label != label || rs.total != total || done < rs.start_done
+        .None => true
+    }
+    if restart {
+        p.rate_start = .Some(RateStart { label: label.clone(), total, started_ns: now_ns, start_done: done })
+        return .None
+    }
+    let .Some(rs) = p.rate_start else { return .None }
+    if now_ns < rs.started_ns {
+        return .None
+    }
+    let elapsed_ns = now_ns - rs.started_ns
+    let progressed = done - rs.start_done
+    if elapsed_ns < ETA_AFTER_NS || progressed == 0 {
+        return .None
+    }
+    let elapsed_secs = elapsed_ns.to_f64() / 1_000_000_000.0
+    let remaining_items = (total - done).to_f64()
+    let left_secs = (elapsed_secs * remaining_items / progressed.to_f64() + 0.5).to_u64()
+    .Some("${format_duration(left_secs)} left")
+}
+
+/// Manages writing regular lines above an optional single-line terminal progress indicator.
+pub struct Console {
+    enabled: bool
+    current: Option<str> = .None
+}
+
+pub fn Console.new(enabled: bool) -> Console {
+    Console { enabled }
+}
+
+pub fn Console.println(c: Console, text: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32)
+    if c.current.is_some() {
+        out.push_str(clear_line_seq())
+    }
+    out.push_str(text)
+    out.push_byte('\n')
+    if c.current is .Some(line) {
+        out.push_str(line)
+    }
+    let _ = try std.sys.Stdio.write_out(out.view_of())
+}
+
+pub fn Console.set_progress(mut c: Console, move text: Option<str>) needs { std.sys.Stdio } {
+    if !c.enabled { return }
+    if c.current == text { return }
+    let out = std.bytes.Bytes.with_capacity(128)
+    if c.current.is_some() {
+        out.push_str(clear_line_seq())
+    }
+    if text is .Some(t) {
+        out.push_str(t)
+    }
+    let _ = try std.sys.Stdio.write_out(out.view_of())
+    c.current = move text
+}

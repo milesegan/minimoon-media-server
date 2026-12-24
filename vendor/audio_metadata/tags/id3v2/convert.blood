@@ -1,0 +1,304 @@
+namespace audio_metadata.id3v2
+
+pub const MUSICBRAINZ_UFID_OWNER: str = "http://musicbrainz.org"
+
+priv fn construct_tdrc_from_v3(mut tag: Tag) {
+    let .Some(year_frame) = tag.remove_by_id("TDRC") else {
+        return
+    }
+    let .Timestamp { flags, encoding, timestamp: year_ts, .. } = year_frame else {
+        let _ = tag.insert(move year_frame)
+        return
+    }
+    if year_ts.month.is_some() {
+        let _ = tag.insert(.Timestamp { id: .Valid { id: "TDRC" }, flags, encoding, timestamp: year_ts })
+        return
+    }
+
+    let tdrc = audio_metadata.Timestamp { year: year_ts.year }
+    let date_used = false
+    let time_used = false
+
+    if tag.get_text("TDAT") is .Some(date) {
+        if date.len() == 4 && std.bytes.is_ascii(date) {
+            let day_s: view str = date[0..2]
+            let mon_s: view str = date[2..4]
+            let day_opt = audio_metadata.internal.parse_u32_opt(day_s.to_owned())
+            let mon_opt = audio_metadata.internal.parse_u32_opt(mon_s.to_owned())
+            if day_opt is .Some(d) && mon_opt is .Some(m) {
+                if std.time.Day.check(d.to_u8()) is .Some(day) && std.time.Month.check(m.to_u8()) is .Some(month) {
+                    let day_raw: u8 = day
+                    let month_raw: u8 = month
+                    tdrc.day = .Some(day_raw)
+                    tdrc.month = .Some(month_raw)
+                    date_used = true
+
+                    if tag.get_text("TIME") is .Some(time_str) {
+                        if time_str.len() == 4 && std.bytes.is_ascii(time_str) {
+                            let hr_s: view str = time_str[0..2]
+                            let mn_s: view str = time_str[2..4]
+                            let hr_opt = audio_metadata.internal.parse_u32_opt(hr_s.to_owned())
+                            let mn_opt = audio_metadata.internal.parse_u32_opt(mn_s.to_owned())
+                            if hr_opt is .Some(h) && mn_opt is .Some(min) {
+                                if std.time.Hour.check(h.to_u8()) is .Some(hour) && std.time.Minute.check(min.to_u8()) is .Some(minute) {
+                                    let hour_raw: u8 = hour
+                                    let min_raw: u8 = minute
+                                    tdrc.hour = .Some(hour_raw)
+                                    tdrc.minute = .Some(min_raw)
+                                    time_used = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = tag.insert(.Timestamp {
+        id: .Valid { id: "TDRC" },
+        flags,
+        encoding,
+        timestamp: tdrc
+    })
+    if date_used {
+        let _ = tag.remove_by_id("TDAT")
+    }
+    if time_used {
+        let _ = tag.remove_by_id("TIME")
+    }
+}
+
+/// Convert an ID3v2 Tag into a format-agnostic Tag.
+pub fn Tag.to_tag(t: Tag) -> audio_metadata.Tag {
+    let tag = audio_metadata.Tag.new(.Id3v2)
+
+    for i in 0..t.frames.len() {
+        let frame = t.frames[i]
+        match frame {
+            .Text { id, value, .. } => {
+                let id_s = id.as_str()
+                if id_s == "TRCK" {
+                    if split_number_pair(value, mut tag, .TrackNumber, .TrackTotal) {
+                        continue
+                    }
+                } else if id_s == "TPOS" {
+                    if split_number_pair(value, mut tag, .DiscNumber, .DiscTotal) {
+                        continue
+                    }
+                } else if id_s == "MVIN" {
+                    if split_number_pair(value, mut tag, .MovementNumber, .MovementTotal) {
+                        continue
+                    }
+                } else if id_s == "TCON" {
+                    let genres = parse_genres(value)
+                    for g in genres {
+                        tag.push_text(.Genre, g)
+                    }
+                    continue
+                }
+                if audio_metadata.ItemKey.from_key(.Id3v2, id_s) is .Some(item_key) {
+                    let parts = value.split("\0")
+                    for p in parts {
+                        tag.push_text(item_key, p)
+                    }
+                }
+            }
+            .UserText { description, content, .. } => {
+                if !description.is_empty() {
+                    if audio_metadata.ItemKey.from_key(.Id3v2, description) is .Some(item_key) {
+                        let parts = content.split("\0")
+                        for p in parts {
+                            tag.push_text(item_key, p)
+                        }
+                    }
+                }
+            }
+            .Url { id, content, .. } => {
+                if audio_metadata.ItemKey.from_key(.Id3v2, id.as_str()) is .Some(item_key) {
+                    tag.push_item(audio_metadata.TagItem.locator(item_key, content))
+                }
+            }
+            .UserUrl { description, content, .. } => {
+                if !description.is_empty() && description.len() != 4 {
+                    if audio_metadata.ItemKey.from_key(.Id3v2, description) is .Some(item_key) {
+                        let parts = content.split("\0")
+                        for p in parts {
+                            tag.push_item(audio_metadata.TagItem.locator(item_key, p))
+                        }
+                    }
+                }
+            }
+            .Comment { language, description, content, .. } => {
+                let parts = content.split("\0")
+                for p in parts {
+                    let item = audio_metadata.TagItem {
+                        lang: language,
+                        description: description.clone(),
+                        item_key: .Comment,
+                        item_value: .Text { value: p.clone() }
+                    }
+                    tag.push_item(move item)
+                }
+            }
+            .UnsynchronizedText { language, description, content, .. } => {
+                let parts = content.split("\0")
+                for p in parts {
+                    let item = audio_metadata.TagItem {
+                        lang: language,
+                        description: description.clone(),
+                        item_key: .Lyrics,
+                        item_value: .Text { value: p.clone() }
+                    }
+                    tag.push_item(move item)
+                }
+            }
+            .Picture { picture, .. } => {
+                tag.push_picture(picture.clone())
+            }
+            .Timestamp { id, timestamp, .. } => {
+                if audio_metadata.ItemKey.from_key(.Id3v2, id.as_str()) is .Some(item_key) {
+                    let verified = try timestamp.verify()
+                    if verified.is_ok() {
+                        tag.push_text(item_key, timestamp.to_str())
+                    }
+                }
+            }
+            .Popularimeter { email, rating, counter, .. } => {
+                let email_opt: Option<str> = if email.is_empty() { .None } else { .Some(email.clone()) }
+                let popm = audio_metadata.Popularimeter.from_raw(email_opt, .Id3v2, rating, counter)
+                tag.push_text(.Popularimeter, popm.to_str())
+            }
+            .KeyValue { id, pairs, .. } => {
+                if id.as_str() == "TIPL" {
+                    for j in 0..pairs.len() {
+                        let k = pairs[j].0
+                        let v = pairs[j].1
+                        if tipl_key_to_item_key(k) is .Some(ik) {
+                            tag.push_text(ik, v)
+                        }
+                    }
+                }
+            }
+            .UniqueFileIdentifier { owner, identifier, .. } => {
+                if owner == MUSICBRAINZ_UFID_OWNER {
+                    let rec_id = audio_metadata.internal.latin1_decode(identifier.view_of())
+                    tag.push_text(.MusicBrainzRecordingId, rec_id)
+                }
+            }
+            .Private { .. } | .Binary { .. } => {}
+        }
+    }
+
+    tag
+}
+
+priv fn tipl_key_to_item_key(key: str) -> Option<audio_metadata.ItemKey> {
+    if key == "producer" { return .Some(.Producer) }
+    if key == "arranger" { return .Some(.Arranger) }
+    if key == "engineer" { return .Some(.Engineer) }
+    if key == "DJ-mix" { return .Some(.MixDj) }
+    if key == "mix" { return .Some(.MixEngineer) }
+    .None
+}
+
+priv fn split_number_pair(
+    content: str,
+    mut tag: audio_metadata.Tag,
+    number_key: audio_metadata.ItemKey,
+    total_key: audio_metadata.ItemKey
+) -> bool {
+    let sep_idx: Option<u64> = .None
+    for i in 0..content.len() {
+        let b = content.byte(i)
+        if b == '/' || b == 0 {
+            sep_idx = .Some(i)
+            break
+        }
+    }
+    match sep_idx {
+        .Some(idx) => {
+            let left_v: view str = content[..idx]
+            let right_v: view str = content[idx + 1..]
+            let left = left_v.trim()
+            let right = right_v.trim()
+            if audio_metadata.internal.parse_u32_opt(left).is_none() {
+                return false
+            }
+            if !right.is_empty() && audio_metadata.internal.parse_u32_opt(right).is_none() {
+                return false
+            }
+            tag.push_text(number_key, left)
+            if !right.is_empty() {
+                tag.push_text(total_key, right)
+            }
+            true
+        }
+        .None => {
+            let trimmed = content.trim()
+            if audio_metadata.internal.parse_u32_opt(trimmed).is_none() {
+                return false
+            }
+            tag.push_text(number_key, trimmed)
+            true
+        }
+    }
+}
+
+/// Parse an ID3v2 TCON genre string into a list of resolved genre names.
+pub fn parse_genres(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let segments = value.split("\0")
+    for seg in segments {
+        parse_genre_segment(seg, mut out)
+    }
+    out
+}
+
+priv fn parse_genre_segment(seg: str, mut out: Vec<str>) {
+    let pos: u64 = 0
+    while pos < seg.len() {
+        let rem: view str = seg[pos..]
+        if rem.starts_with("(") {
+            let close_res = try rem.find(")")
+            if close_res is .Ok(cidx) {
+                let start = pos + 1
+                let end = pos + cidx
+                pos = end + 1
+                if rem.starts_with("((") {
+                    end += 1
+                }
+                let inner: view str = seg[start..end]
+                let resolved = resolve_single_genre(inner.to_owned())
+                if !resolved.is_empty() {
+                    out.push(resolved)
+                }
+                continue
+            }
+        }
+        pos = seg.len()
+        let resolved = resolve_single_genre(rem.to_owned())
+        if !resolved.is_empty() {
+            out.push(resolved)
+        }
+    }
+}
+
+priv fn resolve_single_genre(genre: str) -> str {
+    if genre.len() > 3 {
+        return genre.clone()
+    }
+    if audio_metadata.internal.parse_u32_opt(genre) is .Some(id) && id <= 255 {
+        if audio_metadata.id3v1.GenreIndex.check(id.to_u8()) is .Some(idx) {
+            return audio_metadata.id3v1.genre_name(idx)
+        }
+        return genre.clone()
+    }
+    if genre == "RX" {
+        return "Remix"
+    }
+    if genre == "CR" {
+        return "Cover"
+    }
+    genre.clone()
+}

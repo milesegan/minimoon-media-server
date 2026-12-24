@@ -1,0 +1,289 @@
+namespace audio_metadata.ogg
+
+/// A parsed Vorbis Comments block (used by Ogg Vorbis, Opus, Speex, and FLAC).
+@derive(Eq, Show)
+pub struct VorbisComments {
+    pub vendor: str = ""
+    pub items: Vec<(str, str)> = []
+    pub pictures: Vec<(audio_metadata.Picture, audio_metadata.PictureInformation)> = []
+}
+
+pub fn VorbisComments.new() -> VorbisComments {
+    VorbisComments {}
+}
+
+pub fn VorbisComments.len(vc: VorbisComments) -> u64 {
+    vc.items.len() + vc.pictures.len()
+}
+
+pub fn VorbisComments.is_empty(vc: VorbisComments) -> bool {
+    vc.items.is_empty() && vc.pictures.is_empty()
+}
+
+pub fn VorbisComments.get(vc: VorbisComments, key: str) -> Option<str> {
+    for i in 0..vc.items.len() {
+        if audio_metadata.internal.eq_ignore_ascii_case(vc.items[i].0, key) {
+            return .Some(vc.items[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn VorbisComments.push_picture(
+    mut vc: VorbisComments,
+    move pic: audio_metadata.Picture,
+    info: audio_metadata.PictureInformation
+) {
+    vc.pictures.push((move pic, info))
+}
+
+priv fn set_vc_single(mut vc: VorbisComments, key: str, value: str) {
+    for i in 0..vc.items.len() {
+        if audio_metadata.internal.eq_ignore_ascii_case(vc.items[i].0, key) {
+            let _ = std.mem.replace(mut vc.items[i], (key.clone(), value.clone()))
+            return
+        }
+    }
+    vc.items.push((key.clone(), value.clone()))
+}
+
+/// Vorbis Comment key characters must be printable ASCII 0x20..=0x7D excluding '=' (0x3D).
+pub fn valid_vorbis_comments_key(key: [u8]) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for i in 0..key.len() {
+        let b = key[i]
+        if b < 0x20 || b > 0x7D || b == '=' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse a Vorbis Comments structure from a byte slice (starting at the 4-byte vendor length).
+pub fn read_vorbis_comments(
+    data: [u8],
+    options: audio_metadata.ParseOptions
+) -> VorbisComments fails { audio_metadata.Error } {
+    let parse_mode = options.parsing_mode
+    let c = audio_metadata.internal.Cursor.new(data)
+
+    let vendor_len = c.read_u32_le(data)?.to_u64()
+    if vendor_len > c.remaining() {
+        fail audio_metadata.Error.size_mismatch()
+    }
+    audio_metadata.internal.check_alloc(vendor_len, options.max_allocation_size)?
+    let vendor_slice = c.read_slice(data, vendor_len)?
+
+    let vendor: str = match try audio_metadata.internal.utf8_decode(vendor_slice) {
+        .Ok(v) => v
+        .Err(err) => {
+            if parse_mode is .Strict {
+                fail err
+            }
+            // Attempt Latin-1 recovery for corrupt mixed-encoding vendor strings
+            audio_metadata.internal.latin1_decode(vendor_slice)
+        }
+    }
+
+    let num_items = c.read_u32_le(data)?.to_u64()
+    if num_items > (c.remaining() >> 2) {
+        fail audio_metadata.Error.size_mismatch()
+    }
+
+    let init_cap: u64 = if num_items > 256 { 256 } else { num_items }
+    let tag = VorbisComments {
+        vendor,
+        items: Vec.with_capacity(init_cap),
+        pictures: []
+    }
+
+    for _ in 0..num_items {
+        if c.remaining() < 4 {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.size_mismatch()
+            }
+            break
+        }
+        let comment_len = c.read_u32_le(data)?.to_u64()
+        if comment_len > c.remaining() {
+            fail audio_metadata.Error.size_mismatch()
+        }
+        audio_metadata.internal.check_alloc(comment_len, options.max_allocation_size)?
+        let comment_bytes = c.read_slice(data, comment_len)?
+
+        let eq_pos = std.bytes.find_byte(comment_bytes, 0, comment_bytes.len(), '=')
+        if eq_pos >= comment_bytes.len() {
+            if parse_mode is .Strict {
+                fail audio_metadata.Error.decoding("OGG: Vorbis comment missing '=' separator")
+            }
+            continue
+        }
+        let key_bytes = comment_bytes[0..eq_pos]
+        let val_bytes = comment_bytes[eq_pos + 1..]
+
+        if std.bytes.eq_ignore_ascii_case(key_bytes, 0, key_bytes.len(), "METADATA_BLOCK_PICTURE") {
+            if !options.read_cover_art {
+                continue
+            }
+            match try audio_metadata.Picture.from_flac_bytes(val_bytes, true, parse_mode) {
+                .Ok(pair) => tag.pictures.push(pair)
+                .Err(err) => {
+                    if parse_mode is .Strict {
+                        fail err
+                    }
+                }
+            }
+            continue
+        }
+
+        if std.bytes.eq_ignore_ascii_case(key_bytes, 0, key_bytes.len(), "COVERART") {
+            if !options.read_cover_art {
+                continue
+            }
+            let decoded_res = try std.enc.base64_decode_vec_with(val_bytes, .Standard, .Lenient)
+            match decoded_res {
+                .Ok(pic_data) => {
+                    let mime = audio_metadata.Picture.mimetype_from_bin(pic_data.view_of()) ?? .Unknown { mime: "image/" }
+                    let pic = audio_metadata.Picture {
+                        pic_type: .Other,
+                        mime_type: .Some(mime),
+                        description: .None,
+                        data: pic_data
+                    }
+                    tag.pictures.push((move pic, audio_metadata.PictureInformation {}))
+                }
+                .Err(_) => {
+                    if parse_mode is .Strict {
+                        fail audio_metadata.Error.not_a_picture()
+                    }
+                }
+            }
+            continue
+        }
+
+        let is_track = std.bytes.eq_ignore_ascii_case(key_bytes, 0, key_bytes.len(), "TRACKNUMBER")
+        let is_disc = std.bytes.eq_ignore_ascii_case(key_bytes, 0, key_bytes.len(), "DISCNUMBER")
+        if is_track || is_disc {
+            let val_res = try audio_metadata.internal.utf8_decode(val_bytes)
+            let .Ok(val_str) = val_res else {
+                if parse_mode is .Strict {
+                    fail audio_metadata.Error.text_decode("Expected a UTF-8 string")
+                }
+                continue
+            }
+            let norm_key = if is_track { "TRACKNUMBER" } else { "DISCNUMBER" }
+            if !options.implicit_conversions {
+                tag.items.push((norm_key, val_str))
+                continue
+            }
+            let slash_res = try val_str.find("/")
+            match slash_res {
+                .Ok(sidx) => {
+                    let left_v: view str = val_str[..sidx]
+                    let right_v: view str = val_str[sidx + 1..]
+                    let cur = audio_metadata.internal.parse_u32_opt(left_v.to_owned())
+                    let tot = audio_metadata.internal.parse_u32_opt(right_v.to_owned())
+                    let tot_key = if is_track { "TRACKTOTAL" } else { "DISCTOTAL" }
+                    if tot is .Some(t_num) {
+                        set_vc_single(mut tag, tot_key, "$t_num")
+                    }
+                    if cur is .Some(c_num) {
+                        set_vc_single(mut tag, norm_key, "$c_num")
+                    } else {
+                        tag.items.push((norm_key, val_str))
+                    }
+                }
+                .Err(_) => {
+                    if audio_metadata.internal.parse_u32_opt(val_str) is .Some(c_num) {
+                        set_vc_single(mut tag, norm_key, "$c_num")
+                    } else {
+                        tag.items.push((norm_key, val_str))
+                    }
+                }
+            }
+            continue
+        }
+
+        if valid_vorbis_comments_key(key_bytes) {
+            let key_str = audio_metadata.internal.utf8_decode(key_bytes)?
+            let val_res = try audio_metadata.internal.utf8_decode(val_bytes)
+            match val_res {
+                .Ok(val_str) => {
+                    if options.implicit_conversions {
+                        if audio_metadata.internal.eq_ignore_ascii_case(key_str, "TRACKTOTAL")
+                            || audio_metadata.internal.eq_ignore_ascii_case(key_str, "TOTALTRACKS") {
+                            set_vc_single(mut tag, "TRACKTOTAL", val_str)
+                            continue
+                        }
+                        if audio_metadata.internal.eq_ignore_ascii_case(key_str, "DISCTOTAL")
+                            || audio_metadata.internal.eq_ignore_ascii_case(key_str, "TOTALDISCS") {
+                            set_vc_single(mut tag, "DISCTOTAL", val_str)
+                            continue
+                        }
+                    }
+                    tag.items.push((key_str, val_str))
+                }
+                .Err(err) => {
+                    if parse_mode is .Strict {
+                        fail err
+                    }
+                }
+            }
+        } else if parse_mode is .Strict {
+            fail audio_metadata.Error.decoding("OGG: Vorbis comments contain an invalid key")
+        }
+    }
+
+    tag
+}
+
+/// Convert VorbisComments into a generic Tag.
+pub fn VorbisComments.to_tag(vc: VorbisComments) -> audio_metadata.Tag {
+    let tag = audio_metadata.Tag.new(.VorbisComments)
+    let has_encoder_software = false
+
+    for i in 0..vc.items.len() {
+        let k = vc.items[i].0
+        let v = vc.items[i].1
+
+        // Handle RATING:<email> popularimeter fields
+        let up = audio_metadata.internal.ascii_to_upper(k)
+        if up.starts_with("RATING:") {
+            let email_v: view str = k[7..]
+            if audio_metadata.internal.parse_u32_opt(v) is .Some(raw_val) && raw_val <= 255 {
+                let email_s = email_v.to_owned()
+                let email_opt: Option<str> = if email_s.is_empty() { .None } else { .Some(email_s) }
+                let popm = audio_metadata.Popularimeter.from_raw(email_opt, .VorbisComments, raw_val.to_u8(), 0)
+                tag.push_text(.Popularimeter, popm.to_str())
+            }
+            continue
+        }
+
+        let .Some(item_key) = audio_metadata.ItemKey.from_key(.VorbisComments, k) else {
+            continue
+        }
+        if item_key is .Popularimeter {
+            if audio_metadata.internal.parse_u32_opt(v) is .Some(raw_val) && raw_val <= 255 {
+                let popm = audio_metadata.Popularimeter.from_raw(.None, .VorbisComments, raw_val.to_u8(), 0)
+                tag.push_text(.Popularimeter, popm.to_str())
+            }
+            continue
+        }
+        if item_key is .EncoderSoftware {
+            has_encoder_software = true
+        }
+        tag.push_text(item_key, v)
+    }
+
+    if !has_encoder_software && !vc.vendor.is_empty() {
+        tag.push_text(.EncoderSoftware, vc.vendor)
+    }
+
+    for i in 0..vc.pictures.len() {
+        tag.push_picture(vc.pictures[i].0.clone())
+    }
+
+    tag
+}

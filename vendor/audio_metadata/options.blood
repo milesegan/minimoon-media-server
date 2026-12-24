@@ -1,0 +1,62 @@
+namespace audio_metadata
+
+/// The parsing strictness mode.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ParsingMode {
+    /// Eagerly error on non-spec-compliant input.
+    Strict
+    /// Default mode: attempt to recover from minor issues.
+    BestAttempt
+    /// Least eager to error: discard invalid fields and ignore non-fatal errors.
+    Relaxed
+}
+
+/// Default number of junk bytes to scan when searching for sync frames.
+pub const DEFAULT_MAX_JUNK_BYTES: u64 = 1024
+
+/// Default maximum allocation size in bytes (16 MiB).
+pub const DEFAULT_MAX_ALLOCATION_SIZE: u64 = 16_777_216
+
+/// Options controlling how audio-metadata parses a file.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    pub read_properties: bool = true
+    pub read_tags: bool = true
+    pub parsing_mode: ParsingMode = .BestAttempt
+    pub max_junk_bytes: u64 = DEFAULT_MAX_JUNK_BYTES
+    pub read_cover_art: bool = true
+    pub implicit_conversions: bool = true
+    pub max_allocation_size: u64 = DEFAULT_MAX_ALLOCATION_SIZE
+}
+
+pub fn ParseOptions.new() -> ParseOptions {
+    ParseOptions {}
+}
+
+pub fn ParseOptions.with_read_properties(options: ParseOptions, enabled: bool) -> ParseOptions {
+    ParseOptions { read_properties: enabled, ..options }
+}
+
+pub fn ParseOptions.with_read_tags(options: ParseOptions, enabled: bool) -> ParseOptions {
+    ParseOptions { read_tags: enabled, ..options }
+}
+
+pub fn ParseOptions.with_parsing_mode(options: ParseOptions, mode: ParsingMode) -> ParseOptions {
+    ParseOptions { parsing_mode: mode, ..options }
+}
+
+pub fn ParseOptions.with_max_junk_bytes(options: ParseOptions, bytes: u64) -> ParseOptions {
+    ParseOptions { max_junk_bytes: bytes, ..options }
+}
+
+pub fn ParseOptions.with_read_cover_art(options: ParseOptions, enabled: bool) -> ParseOptions {
+    ParseOptions { read_cover_art: enabled, ..options }
+}
+
+pub fn ParseOptions.with_implicit_conversions(options: ParseOptions, enabled: bool) -> ParseOptions {
+    ParseOptions { implicit_conversions: enabled, ..options }
+}
+
+pub fn ParseOptions.with_max_allocation_size(options: ParseOptions, max_size: u64) -> ParseOptions {
+    ParseOptions { max_allocation_size: max_size, ..options }
+}

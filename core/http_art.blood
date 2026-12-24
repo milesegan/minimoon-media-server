@@ -1,0 +1,122 @@
+namespace minimoon
+
+// Artwork resizing and on-disk caching (MMP v1 §6, `art-resize` feature).
+
+pub const ART_RESIZER_VERSION: u32 = 1
+pub const ART_MAX_SIZE: u32 = 4096
+priv const ART_CACHE_LIMIT: u64 = 1024 * 1024 * 1024 // 1 GiB
+
+/// Parses `maxSize=N` from a raw query string (1..=4096).
+pub fn parse_max_size(query: str) -> Result<Option<u32>, str> {
+    if query.is_empty() { return .Ok(.None) }
+    let pairs = query.split("&")
+    for pair in pairs {
+        if pair.starts_with("maxSize=") {
+            let val = pair[8..].clone()
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            let .Some(n) = parsed else {
+                return .Err("maxSize must be a whole number of pixels from 1 to 4096")
+            }
+            if n >= 1 && n <= ART_MAX_SIZE.to_u64() {
+                return .Ok(.Some(n.to_u32()))
+            }
+            return .Err("maxSize must be a whole number of pixels from 1 to 4096")
+        }
+    }
+    .Ok(.None)
+}
+
+/// Deterministic cache key covering item id, content ETag, maxSize, and resizer version.
+pub fn art_cache_key(id: str, content_etag: str, max_size: u32) -> str {
+    let input = "$id\n$content_etag\n$max_size\n$ART_RESIZER_VERSION"
+    let digest = std.crypto.sha256(input)
+    std.enc.hex_str(digest[0..16])
+}
+
+/// Scales an encoded image to fit within `max_size` pixels (never enlarging) and encodes JPEG Q=85.
+pub fn resize_art_to_jpeg(data: [u8], max_size: u32) -> Option<Vec<u8>> {
+    let img = image.decode(data, image.Caps.default()) catch { _ => return .None }
+    let w = img.w
+    let h = img.h
+    if w == 0 || h == 0 { return .None }
+    let resized = if w > max_size || h > max_size {
+        let (nw, nh) = fit_dimensions(w, h, max_size)
+        image.resize(img, nw, nh) catch { _ => return .None }
+    } else {
+        img
+    }
+    let flat = image.flatten_rgba(resized, 0x00FFFFFFu32) catch { _ => resized }
+    let jpeg = image.jpeg_encode_420(flat, 85) catch { _ => return .None }
+    .Some(jpeg)
+}
+
+pub fn fit_dimensions(w: u32, h: u32, max_size: u32) -> (u32, u32) {
+    if w <= max_size && h <= max_size {
+        return (w, h)
+    }
+    if w >= h {
+        let nh = ((h.to_u64() * max_size.to_u64() + w.to_u64() / 2) / w.to_u64()).to_u32()
+        (max_size, if nh == 0 { 1 } else { nh })
+    } else {
+        let nw = ((w.to_u64() * max_size.to_u64() + h.to_u64() / 2) / h.to_u64()).to_u32()
+        (if nw == 0 { 1 } else { nw }, max_size)
+    }
+}
+
+/// Reads from or writes into the resized-image cache in `cache_dir`.
+pub fn load_or_resize_art(
+    cache_dir: str,
+    item_id_s: str,
+    etag: str,
+    max_size: u32,
+    source_path: str,
+    is_image: bool,
+    reader: Option<ReaderKind>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let key = art_cache_key(item_id_s, etag, max_size)
+    let cached_path = std.path.join(cache_dir, "$key.jpg")
+    if (try std.sys.Fs.read(cached_path)) is .Ok(bytes) {
+        return .Some(bytes)
+    }
+    let raw: Vec<u8> = if is_image {
+        std.sys.Fs.read(source_path) catch { _ => return .None }
+    } else {
+        let pic_opt = read_art(source_path, reader) catch { _ => return .None }
+        let .Some(pic) = pic_opt else { return .None }
+        pic.data
+    }
+    let jpeg = resize_art_to_jpeg(raw, max_size)?
+    let _ = try std.sys.Fs.make_dir_all(cache_dir)
+    if (try std.sys.Fs.write_atomic(cached_path, jpeg)) is .Ok(_) {
+        trim_art_cache(cache_dir)
+    }
+    .Some(jpeg)
+}
+
+priv fn trim_art_cache(cache_dir: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(cache_dir) catch { _ => return }
+    let files: Vec<(i64, u64, str)> = []
+    let total: u64 = 0
+    for e in entries {
+        let p = std.path.join(cache_dir, e.name)
+        if (try std.sys.Fs.stat(p)) is .Ok(st) {
+            if st.kind == .File {
+                total += st.len
+                files.push((st.modified.ns, st.len, p))
+            }
+        }
+    }
+    if total <= ART_CACHE_LIMIT { return }
+    files.sort_by { a, b =>
+        if a.0 < b.0 { std.Ordering.Less }
+        else if a.0 > b.0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let target = ART_CACHE_LIMIT * 9 / 10
+    for f in files {
+        if total <= target { break }
+        if (try std.sys.Fs.remove(f.2)) is .Ok(_) {
+            if total >= f.1 { total -= f.1 } else { total = 0 }
+        }
+    }
+}
