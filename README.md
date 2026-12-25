@@ -65,6 +65,46 @@ change the server name, configure sleep prevention, and pair or revoke devices. 
 check GitHub at launch. **Check for updates** runs the same check on demand. When a newer
 version is available, **View release** opens GitHub to download and install it manually.
 
+### Experimental signed updates
+
+The desktop app can optionally use [self_update](https://github.com/jaemk/self_update).
+An enabled release offers **Install update** when a matching archive exists. Installation
+replaces the app on disk. **Restart now** becomes available when playback is idle. The
+server shuts down before relaunching. Normal builds, debug runs, releases without a
+matching archive, and installs without write access can still use **View release**.
+
+To try the update path locally without publishing anything or changing your installed app,
+run the loopback tests from the repository root.
+
+```sh
+cargo test --locked -p minimoon-media-server-gui --features self-update updates::signed
+```
+
+To opt the release workflow in, generate a dedicated signing key **once**, outside the
+repository. Keep a secure backup. A new key cannot update clients that trust the old one.
+
+```sh
+umask 077
+cargo install --locked zipsign --version 0.3.0
+zipsign gen-key minimoon.key minimoon.pub
+```
+
+Set the GitHub Actions **secret** `MINIMOON_UPDATE_PRIVATE_KEY` to the single-line
+base64 encoding of the raw private key file, then set the **variable**
+`MINIMOON_UPDATE_PUBLIC_KEY` to the single-line base64 encoding of the raw public key.
+Only the public key is embedded in the app. The first enabled release needs a manual
+install. Subsequent tagged releases include signed, versioned archives alongside the DMG
+and Windows installer. The release job verifies both before publication.
+
+macOS replaces the universal, notarized app bundle and verifies its code signature and
+bundle identifier before swapping. Windows replaces the per-user executable and refreshes
+the matching NSIS uninstall record. The updater does not request
+administrator rights. Linux has no automated release job. For a user-owned Linux build,
+set `MINIMOON_UPDATE_PUBLIC_KEY` at compile time and build the GUI with
+`--release --features self-update`. Package the executable at the root of
+`MiniMoon-Media-Server-<version>-<target-triple>.tar.gz` and sign the final filename with
+`zipsign sign tar <archive> minimoon.key`. Use the normal build for distro packages.
+
 ### Building the desktop app
 
 The desktop UI in `gui/` uses [Rune](https://github.com/anomalyco/rune), pinned to a Git

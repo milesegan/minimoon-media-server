@@ -71,3 +71,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Power"] }
 # limit in dev and test builds while leaving MiniMoon itself unoptimized.
 [profile.dev.package.rune-runtime]
 opt-level = 2
+
+[profile.dev.package.rune-host]
+opt-level = 2

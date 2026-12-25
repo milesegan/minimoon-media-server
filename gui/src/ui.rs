@@ -41,7 +41,7 @@ pub struct State {
     pub error: Option<String>,
     pub window: Option<rune::WindowHandle>,
     height_limit: f32,
-    pub update: Option<semver::Version>,
+    pub update: Option<crate::updates::Offer>,
     pub checking: bool,
     pub message: Option<String>,
     pending: Option<Command>,
@@ -1032,6 +1032,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     themed_view(s, cx, cx.system_dark())
 }
 fn footer(s: &State, t: Theme, l: crate::i18n::Locale) -> El {
+    let busy = s.update.as_ref().is_some_and(|offer| offer.busy());
     let mut footer = line();
     if s.server.is_some() {
         footer = footer
@@ -1069,22 +1070,25 @@ fn footer(s: &State, t: Theme, l: crate::i18n::Locale) -> El {
             .center_y()
             .gap(14.)
             .child(spacer())
-            .child(button(
-                "updates",
-                if s.checking {
-                    "…"
-                } else {
-                    l.check_for_updates()
-                },
-                t.text,
-                |s, _| {
-                    if !s.checking && s.commands.send(Command::Check).is_ok() {
-                        s.checking = true;
-                        s.error = None;
-                        s.message = None;
-                    }
-                },
-            ))
+            .child(
+                button(
+                    "updates",
+                    if s.checking {
+                        "…"
+                    } else {
+                        l.check_for_updates()
+                    },
+                    t.text,
+                    move |s, _| {
+                        if !busy && !s.checking && s.commands.send(Command::Check).is_ok() {
+                            s.checking = true;
+                            s.error = None;
+                            s.message = None;
+                        }
+                    },
+                )
+                .disabled(busy || s.checking),
+            )
             .child(
                 text(env!("CARGO_PKG_VERSION"))
                     .key("version")
@@ -1131,14 +1135,60 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                     s.message = None
                 })),
         );
-    } else if let Some(version) = &s.update {
-        page = page.child(
-            line()
-                .px(30.)
-                .py(10.)
-                .key("notice")
-                .child(heading(&format!("{TITLE} {version}"), t))
-                .child(spacer())
+    } else if let Some(offer) = &s.update {
+        let mut notice = line()
+            .px(30.)
+            .py(10.)
+            .key("notice")
+            .child(heading(&format!("{TITLE} {}", offer.version), t))
+            .child(spacer());
+        #[cfg(feature = "self-update")]
+        {
+            use crate::updates::Phase;
+            notice = match offer.phase {
+                Phase::Manual => notice,
+                Phase::Ready => notice.child(
+                    button("install", l.install_update(), accent, |s, _| {
+                        if let Some(offer) = &mut s.update {
+                            if !s.checking
+                                && offer.phase == Phase::Ready
+                                && s.commands
+                                    .send(Command::Install(offer.version.clone()))
+                                    .is_ok()
+                            {
+                                offer.phase = Phase::Installing;
+                            }
+                        }
+                    })
+                    .disabled(s.checking),
+                ),
+                Phase::Installing => notice.child(
+                    text(l.installing())
+                        .color(t.text_secondary)
+                        .font(type_::BODY),
+                ),
+                Phase::Installed => {
+                    let playing = s.server.as_ref().is_some_and(|v| v.streams > 0);
+                    notice.child(
+                        button(
+                            "restart",
+                            if playing {
+                                l.wait_for_idle()
+                            } else {
+                                l.restart()
+                            },
+                            accent,
+                            |s, _| {
+                                let _ = s.commands.send(Command::Restart);
+                            },
+                        )
+                        .disabled(playing),
+                    )
+                }
+            };
+        }
+        if !offer.busy() {
+            notice = notice
                 .child(button("release", l.releases(), accent, |s, tx| {
                     if let Err(e) = tx.open_url(crate::updates::RELEASES) {
                         s.error = Some(e.to_string())
@@ -1146,8 +1196,9 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
                 }))
                 .child(button("dismiss-update", l.dismiss(), t.text, |s, _| {
                     s.update = None
-                })),
-        );
+                }));
+        }
+        page = page.child(notice);
     }
 
     if let Some(v) = &s.server {
@@ -1627,6 +1678,42 @@ mod tests {
         }
         click("confirm");
         assert_eq!(commands.try_recv().unwrap(), Command::Remove(Uuid::nil()));
+    }
+
+    #[cfg(feature = "self-update")]
+    #[test]
+    fn installing_blocks_duplicate_checks_and_playback_blocks_restart() {
+        use crate::updates::{Offer, Phase};
+        let (mut state, mut commands) = sample();
+        state.checking = false;
+        let version = semver::Version::new(99, 0, 0);
+        state.update = Some(Offer {
+            version: version.clone(),
+            phase: Phase::Ready,
+        });
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (740., 740.),
+            Env {
+                system_dark: false,
+                scale: 1.,
+            },
+        );
+        press(&mut rt, "install");
+        assert_eq!(commands.try_recv().unwrap(), Command::Install(version));
+        assert!(rt.find("dismiss-update").is_none());
+        press(&mut rt, "updates");
+        assert!(commands.try_recv().is_err());
+        rt.update(|s, _| {
+            s.update.as_mut().unwrap().phase = Phase::Installed;
+            s.server.as_mut().unwrap().streams = 1;
+        });
+        press(&mut rt, "restart");
+        assert!(commands.try_recv().is_err());
+        rt.update(|s, _| s.server.as_mut().unwrap().streams = 0);
+        press(&mut rt, "restart");
+        assert_eq!(commands.try_recv().unwrap(), Command::Restart);
     }
 
     #[test]

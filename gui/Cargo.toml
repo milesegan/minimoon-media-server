@@ -7,7 +7,12 @@ license = "MIT"
 repository = "https://github.com/milesegan/minimoon-media-server"
 publish = false
 
+[features]
+self-update = ["dep:self_update", "dep:base64", "dep:winreg"]
+
 [dependencies]
+base64 = { version = "0.23", optional = true }
+self_update = { version = "1.4", optional = true, default-features = false, features = ["github", "reqwest", "native-tls", "compression-tar-gz", "signatures"] }
 anyhow = "1"
 minimoon-media-server = { path = ".." }
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
@@ -21,5 +26,11 @@ time = "0.3"
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+winreg = { version = "0.56", optional = true }
+
 [dev-dependencies]
 tempfile = "3"
+flate2 = "1"
+tar = "0.4"
+zipsign-api = { version = "0.3", default-features = false, features = ["sign-tar"] }

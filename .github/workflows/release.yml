@@ -8,6 +8,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  MINIMOON_UPDATE_PUBLIC_KEY: ${{ vars.MINIMOON_UPDATE_PUBLIC_KEY }}
+
 jobs:
   build:
     strategy:
@@ -28,13 +31,15 @@ jobs:
           cargo metadata --locked --no-deps --format-version 1 |
             jq -e --arg version "$version" '.packages | all(.version == $version)'
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          cargo test --workspace --locked --all-targets
+          cargo test --workspace --locked --all-targets --all-features
 
       - name: Build universal macOS app
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          cargo build --locked -p minimoon-media-server-gui --release \
+          extra=()
+          if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then extra=(--features self-update); fi
+          cargo build --locked -p minimoon-media-server-gui --release "${extra[@]}" \
             --target aarch64-apple-darwin --target x86_64-apple-darwin
           app="target/dmg/MiniMoon Media Server.app"
           mkdir -p "$app/Contents/"{MacOS,Resources}
@@ -73,13 +78,23 @@ jobs:
           hdiutil create -volname "MiniMoon Media Server" -srcfolder target/dmg -format UDZO "$dmg"
           codesign --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
           notarize "$dmg" "$dmg"
+          if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then
+            COPYFILE_DISABLE=1 tar -czf "target/MiniMoon-Media-Server-$VERSION-universal-apple-darwin.tar.gz" \
+              -C target/dmg "MiniMoon Media Server.app"
+          fi
 
       - name: Build Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build --locked -p minimoon-media-server-gui --release
+          $extra = @()
+          if ($env:MINIMOON_UPDATE_PUBLIC_KEY) { $extra = @("--features", "self-update") }
+          cargo build --locked -p minimoon-media-server-gui --release @extra
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:MINIMOON_UPDATE_PUBLIC_KEY) {
+            tar -czf "target/MiniMoon-Media-Server-$env:VERSION-x86_64-pc-windows-msvc.tar.gz" -C target/release minimoon-media-server-gui.exe
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
             choco install nsis -y
           }
@@ -100,6 +115,29 @@ jobs:
         with:
           path: assets
           merge-multiple: true
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.MINIMOON_UPDATE_PUBLIC_KEY != ''
+      - name: Install archive signer
+        if: env.MINIMOON_UPDATE_PUBLIC_KEY != ''
+        run: cargo install --locked zipsign --version 0.3.0
+      - name: Sign and verify update archives
+        if: env.MINIMOON_UPDATE_PUBLIC_KEY != ''
+        env:
+          SIGNING_KEY: ${{ secrets.MINIMOON_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf %s "$SIGNING_KEY" | base64 --decode > "$keys/private"
+          unset SIGNING_KEY
+          printf %s "$MINIMOON_UPDATE_PUBLIC_KEY" | base64 --decode > "$keys/public"
+          test "$(wc -c < "$keys/public")" -eq 32
+          for platform in universal-apple-darwin x86_64-pc-windows-msvc; do
+            archive="assets/MiniMoon-Media-Server-${GITHUB_REF_NAME#v}-$platform.tar.gz"
+            zipsign sign tar "$archive" "$keys/private"
+            zipsign verify tar "$archive" "$keys/public"
+          done
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -112,5 +150,10 @@ jobs:
             gh release create "$tag" --verify-tag --draft --title "MiniMoon Media Server $tag" \
               --notes "On macOS, open the DMG and drag MiniMoon Media Server to Applications. On Windows, run the setup executable."
           fi
-          gh release upload "$tag" assets/MiniMoon-Media-Server.dmg assets/MiniMoon-Media-Server-setup.exe --clobber
+          files=(assets/MiniMoon-Media-Server.dmg assets/MiniMoon-Media-Server-setup.exe)
+          if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then
+            files+=("assets/MiniMoon-Media-Server-${tag#v}-universal-apple-darwin.tar.gz"
+                    "assets/MiniMoon-Media-Server-${tag#v}-x86_64-pc-windows-msvc.tar.gz")
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
           gh release edit "$tag" --draft=false

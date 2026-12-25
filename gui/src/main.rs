@@ -86,6 +86,10 @@ enum Command {
     Revoke(String),
     Open(PathBuf),
     Check,
+    #[cfg(feature = "self-update")]
+    Install(semver::Version),
+    #[cfg(feature = "self-update")]
+    Restart,
     Quit,
 }
 
@@ -116,10 +120,18 @@ impl Command {
             Self::Rescan(id) => library.rescan(id),
             Self::Reindex => library.reindex_everything()?,
             Self::Revoke(id) => server.revoke_device(&id)?,
+            #[cfg(feature = "self-update")]
+            Self::Install(_) | Self::Restart => unreachable!(),
             Self::Start | Self::Open(_) | Self::Check | Self::Quit => unreachable!(),
         }
         Ok(())
     }
+}
+
+enum Exit {
+    Quit,
+    #[cfg(feature = "self-update")]
+    Restart,
 }
 
 // Block on library locks here, away from both Rune and Tokio's I/O workers.
@@ -128,18 +140,18 @@ async fn serve(
     options: ServerOptions,
     ui: AppHandle<State>,
     mut commands: mpsc::UnboundedReceiver<Command>,
-) {
+) -> Exit {
     if !cfg!(debug_assertions) {
         updates::check(ui.clone(), false);
     }
     let mut server = None;
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
+    let exit = loop {
         let command = tokio::select! {
             _ = poll.tick(), if server.is_some() => None,
             command = commands.recv() => match command {
-                None | Some(Command::Quit) => break,
+                None | Some(Command::Quit) => break Exit::Quit,
                 other => other,
             }
         };
@@ -157,6 +169,22 @@ async fn serve(
                     }
                     Err(error) => Some(Err(error)),
                 }
+            }
+            #[cfg(feature = "self-update")]
+            Some(Command::Install(version)) => {
+                updates::signed::start(ui.clone(), version);
+                continue;
+            }
+            #[cfg(feature = "self-update")]
+            Some(Command::Restart) => {
+                if server
+                    .as_ref()
+                    .is_some_and(|server| server.active_downloads() > 0)
+                {
+                    continue;
+                }
+                ui.update(|_, tx| tx.quit());
+                break Exit::Restart;
             }
             Some(Command::Check) => {
                 updates::check(ui.clone(), true);
@@ -191,10 +219,11 @@ async fn serve(
                 }
             }
         });
-    }
+    };
     if let Some(server) = server {
         server.shutdown().await
     }
+    exit
 }
 
 fn forward_requests(server: &MediaServer, ui: AppHandle<State>) {
@@ -337,10 +366,15 @@ fn main() -> Result<()> {
     let worker = std::thread::spawn(move || runtime.block_on(serve(options, handle, rx)));
     let result = app.try_run();
     let _ = commands.send(Command::Quit);
-    worker
+    let exit = worker
         .join()
         .map_err(|_| anyhow::anyhow!("server thread panicked"))?;
-    result.map_err(|e| anyhow::anyhow!("{e}"))
+    result.map_err(|e| anyhow::anyhow!("{e}"))?;
+    match exit {
+        Exit::Quit => Ok(()),
+        #[cfg(feature = "self-update")]
+        Exit::Restart => match self_update::restart::restart()? {},
+    }
 }
 
 #[cfg(test)]

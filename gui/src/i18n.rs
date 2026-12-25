@@ -892,6 +892,56 @@ impl Locale {
     }
 }
 
+#[cfg(feature = "self-update")]
+impl Locale {
+    pub fn install_update(self) -> &'static str {
+        match self {
+            Self::En => "Install update",
+            Self::De => "Update installieren",
+            Self::Es => "Instalar actualización",
+            Self::Fr => "Installer la mise à jour",
+            Self::Ja => "アップデートをインストール",
+        }
+    }
+    pub fn installing(self) -> &'static str {
+        match self {
+            Self::En => "Installing…",
+            Self::De => "Installation läuft…",
+            Self::Es => "Instalando…",
+            Self::Fr => "Installation…",
+            Self::Ja => "インストール中…",
+        }
+    }
+    pub fn restart(self) -> &'static str {
+        match self {
+            Self::En => "Restart now",
+            Self::De => "Jetzt neu starten",
+            Self::Es => "Reiniciar ahora",
+            Self::Fr => "Redémarrer maintenant",
+            Self::Ja => "今すぐ再起動",
+        }
+    }
+    pub fn wait_for_idle(self) -> &'static str {
+        match self {
+            Self::En => "Waiting for playback to finish",
+            Self::De => "Warten auf Wiedergabeende",
+            Self::Es => "Esperando el fin de la reproducción",
+            Self::Fr => "En attente de la fin de la lecture",
+            Self::Ja => "再生の終了を待っています",
+        }
+    }
+    pub fn install_failed(self, error: &dyn std::fmt::Display) -> String {
+        let message = match self {
+            Self::En => "Couldn’t install the update.",
+            Self::De => "Update konnte nicht installiert werden.",
+            Self::Es => "No se pudo instalar la actualización.",
+            Self::Fr => "Impossible d’installer la mise à jour.",
+            Self::Ja => "アップデートをインストールできませんでした。",
+        };
+        format!("{message}\n{error}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
