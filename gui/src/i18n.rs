@@ -15,7 +15,10 @@ static CURRENT: OnceLock<Locale> = OnceLock::new();
 
 /// The app's active locale, resolved once from the OS preferred languages.
 pub fn current() -> Locale {
-    *CURRENT.get_or_init(|| resolve_locale(&preferred_languages()))
+    let system = *CURRENT.get_or_init(|| resolve_locale(&preferred_languages()));
+    #[cfg(test)]
+    let system = tests::LOCALE.get().unwrap_or(system);
+    system
 }
 
 /// Picks the first supported language from a list of BCP 47 or POSIX locale tags.
@@ -137,36 +140,6 @@ impl Locale {
         }
     }
 
-    pub fn stop_sharing_message(self, name: &str) -> String {
-        match self {
-            Self::En => format!(
-                "Devices will no longer see “{name}”. Your files won't be deleted or changed."
-            ),
-            Self::De => format!(
-                "Geräte sehen „{name}“ dann nicht mehr. Ihre Dateien werden weder gelöscht noch verändert."
-            ),
-            Self::Es => format!(
-                "Los dispositivos dejarán de ver «{name}». Tus archivos no se eliminarán ni se modificarán."
-            ),
-            Self::Fr => format!(
-                "Les appareils ne verront plus «\u{00a0}{name}\u{00a0}». Vos fichiers ne seront ni supprimés ni modifiés."
-            ),
-            Self::Ja => format!(
-                "デバイスから「{name}」が見えなくなります。ファイルが削除されたり変更されたりすることはありません。"
-            ),
-        }
-    }
-
-    pub fn stop_sharing_ok(self) -> &'static str {
-        match self {
-            Self::En => "Stop Sharing",
-            Self::De => "Freigabe beenden",
-            Self::Es => "Dejar de compartir",
-            Self::Fr => "Arrêter le partage",
-            Self::Ja => "共有を停止",
-        }
-    }
-
     pub fn cancel(self) -> &'static str {
         match self {
             Self::En => "Cancel",
@@ -197,34 +170,6 @@ impl Locale {
         }
     }
 
-    pub fn revoke_device_message(self, name: &str) -> String {
-        match self {
-            Self::En => format!("“{name}” will need a new pairing code to connect again."),
-            Self::De => {
-                format!("„{name}“ benötigt einen neuen Kopplungscode, um sich erneut zu verbinden.")
-            }
-            Self::Es => {
-                format!("«{name}» necesitará un nuevo código de enlace para volver a conectarse.")
-            }
-            Self::Fr => format!(
-                "«\u{00a0}{name}\u{00a0}» aura besoin d’un nouveau code de jumelage pour se reconnecter."
-            ),
-            Self::Ja => {
-                format!("「{name}」を再接続するには新しいペアリングコードが必要になります。")
-            }
-        }
-    }
-
-    pub fn revoke_ok(self) -> &'static str {
-        match self {
-            Self::En => "Revoke",
-            Self::De => "Widerrufen",
-            Self::Es => "Revocar",
-            Self::Fr => "Révoquer",
-            Self::Ja => "取り消す",
-        }
-    }
-
     pub fn starting(self) -> &'static str {
         match self {
             Self::En => "Starting…",
@@ -243,27 +188,9 @@ impl Locale {
             Self::Ja => "停止中",
         }
     }
-    pub fn paused(self) -> &'static str {
-        match self {
-            Self::En => "Paused",
-            Self::De => "Pausiert",
-            Self::Es => "En pausa",
-            Self::Fr => "En pause",
-            Self::Ja => "一時停止中",
-        }
-    }
-    pub fn sharing(self) -> &'static str {
-        match self {
-            Self::En => "Sharing on this network",
-            Self::De => "In diesem Netzwerk freigegeben",
-            Self::Es => "Compartiendo en esta red",
-            Self::Fr => "Partage actif sur ce réseau",
-            Self::Ja => "このネットワークで共有中",
-        }
-    }
     pub fn pause_sharing(self) -> &'static str {
         match self {
-            Self::En => "Pause Sharing",
+            Self::En => "Pause sharing",
             Self::De => "Freigabe pausieren",
             Self::Es => "Pausar uso compartido",
             Self::Fr => "Suspendre le partage",
@@ -272,93 +199,12 @@ impl Locale {
     }
     pub fn resume_sharing(self) -> &'static str {
         match self {
-            Self::En => "Resume Sharing",
+            Self::En => "Resume sharing",
             Self::De => "Freigabe fortsetzen",
             Self::Es => "Reanudar uso compartido",
             Self::Fr => "Reprendre le partage",
             Self::Ja => "共有を再開",
         }
-    }
-    pub fn address(self) -> &'static str {
-        match self {
-            Self::En => "Address",
-            Self::De => "Adresse",
-            Self::Es => "Dirección",
-            Self::Fr => "Adresse",
-            Self::Ja => "アドレス",
-        }
-    }
-    pub fn playing_now(self) -> &'static str {
-        match self {
-            Self::En => "Playing now",
-            Self::De => "Aktuelle Wiedergabe",
-            Self::Es => "Reproduciendo ahora",
-            Self::Fr => "Lecture en cours",
-            Self::Ja => "再生中",
-        }
-    }
-    pub fn library(self) -> &'static str {
-        match self {
-            Self::En => "Library",
-            Self::De => "Mediathek",
-            Self::Es => "Biblioteca",
-            Self::Fr => "Bibliothèque",
-            Self::Ja => "ライブラリ",
-        }
-    }
-    pub fn nothing(self) -> &'static str {
-        match self {
-            Self::En => "Nothing",
-            Self::De => "Nichts",
-            Self::Es => "Nada",
-            Self::Fr => "Aucune",
-            Self::Ja => "なし",
-        }
-    }
-    pub fn nothing_shared(self) -> &'static str {
-        match self {
-            Self::En => "Nothing shared",
-            Self::De => "Nichts freigegeben",
-            Self::Es => "Nada compartido",
-            Self::Fr => "Aucun partage",
-            Self::Ja => "共有なし",
-        }
-    }
-    pub fn off_while_paused(self) -> &'static str {
-        match self {
-            Self::En => "Off while paused",
-            Self::De => "Bei Pause aus",
-            Self::Es => "Desactivada en pausa",
-            Self::Fr => "Désactivée en pause",
-            Self::Ja => "一時停止中はオフ",
-        }
-    }
-    pub fn not_available(self) -> &'static str {
-        match self {
-            Self::En => "Not available",
-            Self::De => "Nicht verfügbar",
-            Self::Es => "No disponible",
-            Self::Fr => "Indisponible",
-            Self::Ja => "利用不可",
-        }
-    }
-    pub fn copy_address_title(self) -> &'static str {
-        match self {
-            Self::En => "Copy server address",
-            Self::De => "Serveradresse kopieren",
-            Self::Es => "Copiar la dirección del servidor",
-            Self::Fr => "Copier l’adresse du serveur",
-            Self::Ja => "サーバアドレスをコピー",
-        }
-    }
-    pub fn paused_detail(self) -> &'static str {
-        match self {
-Self::En=>"Devices can't browse or play your media until you resume sharing.",
-Self::De=>"Geräte können Ihre Medien erst wieder durchsuchen oder wiedergeben, wenn Sie die Freigabe fortsetzen.",
-Self::Es=>"Los dispositivos no pueden explorar ni reproducir tu contenido hasta que reanudes el uso compartido.",
-Self::Fr=>"Les appareils ne peuvent ni parcourir ni lire vos médias tant que vous ne reprenez pas le partage.",
-Self::Ja=>"共有を再開するまで、デバイスからはメディアの閲覧も再生もできません。",
-}
     }
     pub fn dismiss(self) -> &'static str {
         match self {
@@ -367,15 +213,6 @@ Self::Ja=>"共有を再開するまで、デバイスからはメディアの閲
             Self::Es => "Descartar",
             Self::Fr => "Fermer",
             Self::Ja => "閉じる",
-        }
-    }
-    pub fn folders(self) -> &'static str {
-        match self {
-            Self::En => "Shared folders",
-            Self::De => "Freigegebene Ordner",
-            Self::Es => "Carpetas compartidas",
-            Self::Fr => "Dossiers partagés",
-            Self::Ja => "共有フォルダ",
         }
     }
     pub fn devices(self) -> &'static str {
@@ -387,51 +224,6 @@ Self::Ja=>"共有を再開するまで、デバイスからはメディアの閲
             Self::Ja => "デバイス",
         }
     }
-    pub fn server(self) -> &'static str {
-        match self {
-            Self::En => "This server",
-            Self::De => "Dieser Server",
-            Self::Es => "Este servidor",
-            Self::Fr => "Ce serveur",
-            Self::Ja => "このサーバ",
-        }
-    }
-    pub fn add_folder(self) -> &'static str {
-        match self {
-            Self::En => "Add Folder…",
-            Self::De => "Ordner hinzufügen …",
-            Self::Es => "Añadir carpeta…",
-            Self::Fr => "Ajouter un dossier…",
-            Self::Ja => "フォルダを追加…",
-        }
-    }
-    pub fn empty_title(self) -> &'static str {
-        match self {
-            Self::En => "No shared folders yet",
-            Self::De => "Noch keine freigegebenen Ordner",
-            Self::Es => "Aún no hay carpetas compartidas",
-            Self::Fr => "Aucun dossier partagé",
-            Self::Ja => "共有フォルダがありません",
-        }
-    }
-    pub fn folder_hint(self) -> &'static str {
-        match self {
-Self::En=>"Add a folder of music or video to share it with devices on this network.",
-Self::De=>"Fügen Sie einen Ordner mit Musik oder Videos hinzu, um ihn für Geräte in diesem Netzwerk freizugeben.",
-Self::Es=>"Añade una carpeta de música o vídeo para compartirla con los dispositivos de esta red.",
-Self::Fr=>"Ajoutez un dossier de musique ou de vidéos pour le partager avec les appareils sur ce réseau.",
-Self::Ja=>"音楽やビデオのフォルダを追加すると、このネットワーク上のデバイスと共有できます。",
-}
-    }
-    pub fn device_hint(self) -> &'static str {
-        match self {
-Self::En=>"No devices paired yet. When a device asks to connect, its code appears at the top of this window.",
-Self::De=>"Noch keine Geräte gekoppelt. Wenn ein Gerät eine Verbindung anfordert, erscheint dessen Code oben in diesem Fenster.",
-Self::Es=>"Aún no hay dispositivos enlazados. Cuando un dispositivo solicite conectarse, su código aparecerá en la parte superior de esta ventana.",
-Self::Fr=>"Aucun appareil jumelé pour l’instant. Lorsqu’un appareil demande à se connecter, son code s’affiche en haut de cette fenêtre.",
-Self::Ja=>"ペアリング済みのデバイスはまだありません。デバイスが接続を要求すると、このウインドウの上部にコードが表示されます。",
-}
-    }
     pub fn folder_name_label(self) -> &'static str {
         match self {
             Self::En => "Folder name",
@@ -441,15 +233,6 @@ Self::Ja=>"ペアリング済みのデバイスはまだありません。デバ
             Self::Ja => "フォルダ名",
         }
     }
-    pub fn removable_drive(self) -> &'static str {
-        match self {
-            Self::En => "Removable drive",
-            Self::De => "Wechsellaufwerk",
-            Self::Es => "Unidad extraíble",
-            Self::Fr => "Disque amovible",
-            Self::Ja => "リムーバブルドライブ",
-        }
-    }
     pub fn rename(self) -> &'static str {
         match self {
             Self::En => "Rename",
@@ -457,201 +240,6 @@ Self::Ja=>"ペアリング済みのデバイスはまだありません。デバ
             Self::Es => "Renombrar",
             Self::Fr => "Renommer",
             Self::Ja => "名前を変更",
-        }
-    }
-    pub fn rescan(self) -> &'static str {
-        match self {
-            Self::En => "Rescan",
-            Self::De => "Erneut scannen",
-            Self::Es => "Volver a escanear",
-            Self::Fr => "Réanalyser",
-            Self::Ja => "再スキャン",
-        }
-    }
-    pub fn open_folder(self) -> &'static str {
-        match self {
-            Self::En => "Open Folder",
-            Self::De => "Ordner öffnen",
-            Self::Es => "Abrir carpeta",
-            Self::Fr => "Ouvrir le dossier",
-            Self::Ja => "フォルダを開く",
-        }
-    }
-    pub fn stop_sharing(self) -> &'static str {
-        match self {
-            Self::En => "Stop Sharing…",
-            Self::De => "Freigabe beenden …",
-            Self::Es => "Dejar de compartir…",
-            Self::Fr => "Arrêter le partage…",
-            Self::Ja => "共有を停止…",
-        }
-    }
-    pub fn offline(self) -> &'static str {
-        match self {
-            Self::En => "Offline",
-            Self::De => "Offline",
-            Self::Es => "Sin conexión",
-            Self::Fr => "Hors ligne",
-            Self::Ja => "オフライン",
-        }
-    }
-    pub fn not_shared(self) -> &'static str {
-        match self {
-            Self::En => "Not shared",
-            Self::De => "Nicht freigegeben",
-            Self::Es => "No compartida",
-            Self::Fr => "Non partagé",
-            Self::Ja => "未共有",
-        }
-    }
-    pub fn not_shared_until_indexed(self) -> &'static str {
-        match self {
-            Self::En => "Not shared until indexed",
-            Self::De => "Erst nach Indizierung freigegeben",
-            Self::Es => "No se comparte hasta indexarse",
-            Self::Fr => "Non partagé avant indexation",
-            Self::Ja => "インデックス作成後に共有されます",
-        }
-    }
-    pub fn missing(self) -> &'static str {
-        match self {
-            Self::En => "Folder not found",
-            Self::De => "Ordner nicht gefunden",
-            Self::Es => "No se encontró la carpeta",
-            Self::Fr => "Dossier introuvable",
-            Self::Ja => "フォルダが見つかりません",
-        }
-    }
-    pub fn reading_new_files(self) -> &'static str {
-        match self {
-            Self::En => "Reading new files",
-            Self::De => "Neue Dateien werden gelesen",
-            Self::Es => "Leyendo archivos nuevos",
-            Self::Fr => "Lecture des nouveaux fichiers",
-            Self::Ja => "新しいファイルを読み込み中",
-        }
-    }
-    pub fn indexing(self) -> &'static str {
-        match self {
-            Self::En => "Indexing",
-            Self::De => "Indizierung",
-            Self::Es => "Indexando",
-            Self::Fr => "Indexation",
-            Self::Ja => "インデックス作成中",
-        }
-    }
-    pub fn checking_for_changes(self) -> &'static str {
-        match self {
-            Self::En => "Checking for changes",
-            Self::De => "Auf Änderungen prüfen",
-            Self::Es => "Buscando cambios",
-            Self::Fr => "Recherche de modifications",
-            Self::Ja => "変更を確認中",
-        }
-    }
-    pub fn listing_files(self) -> &'static str {
-        match self {
-            Self::En => "Listing files",
-            Self::De => "Dateien werden aufgelistet",
-            Self::Es => "Listando archivos",
-            Self::Fr => "Recensement des fichiers",
-            Self::Ja => "ファイル一覧を取得中",
-        }
-    }
-    pub fn updating_metadata(self) -> &'static str {
-        match self {
-            Self::En => "Updating metadata",
-            Self::De => "Metadaten werden aktualisiert",
-            Self::Es => "Actualizando metadatos",
-            Self::Fr => "Mise à jour des métadonnées",
-            Self::Ja => "メタデータを更新中",
-        }
-    }
-    pub fn require_pairing_title(self) -> &'static str {
-        match self {
-            Self::En => "Require a pairing code",
-            Self::De => "Kopplungscode anfordern",
-            Self::Es => "Solicitar un código de enlace",
-            Self::Fr => "Demander un code de jumelage",
-            Self::Ja => "ペアリングコードを要求",
-        }
-    }
-    pub fn require_pairing_hint(self) -> &'static str {
-        match self {
-            Self::En => "New devices must enter a code shown in this window.",
-            Self::De => {
-                "Neue Geräte müssen einen Code eingeben, der in diesem Fenster angezeigt wird."
-            }
-            Self::Es => {
-                "Los dispositivos nuevos deben introducir un código que aparece en esta ventana."
-            }
-            Self::Fr => "Les nouveaux appareils doivent saisir un code affiché dans cette fenêtre.",
-            Self::Ja => {
-                "新しいデバイスは、このウインドウに表示されるコードを入力する必要があります。"
-            }
-        }
-    }
-    pub fn revoke(self) -> &'static str {
-        match self {
-            Self::En => "Revoke…",
-            Self::De => "Widerrufen …",
-            Self::Es => "Revocar…",
-            Self::Fr => "Révoquer…",
-            Self::Ja => "取り消す…",
-        }
-    }
-    pub fn name_label(self) -> &'static str {
-        match self {
-            Self::En => "Name shown to devices",
-            Self::De => "Name für Geräte",
-            Self::Es => "Nombre visible para los dispositivos",
-            Self::Fr => "Nom affiché aux appareils",
-            Self::Ja => "デバイスに表示される名前",
-        }
-    }
-    pub fn name_hint(self) -> &'static str {
-        match self {
-            Self::En => "Leave blank to use this computer's name.",
-            Self::De => "Leer lassen, um den Namen dieses Computers zu verwenden.",
-            Self::Es => "Déjalo vacío para usar el nombre de este ordenador.",
-            Self::Fr => "Laissez vide pour utiliser le nom de cet ordinateur.",
-            Self::Ja => "空欄にすると、このコンピュータの名前が使われます。",
-        }
-    }
-    pub fn keep_awake_title(self) -> &'static str {
-        match self {
-            Self::En => "Keep this computer awake",
-            Self::De => "Diesen Computer aktiv halten",
-            Self::Es => "Mantener este ordenador activo",
-            Self::Fr => "Maintenir cet ordinateur actif",
-            Self::Ja => "このコンピュータをスリープさせない",
-        }
-    }
-    pub fn keep_awake_hint(self) -> &'static str {
-        match self {
-            Self::En => "Prevent sleep even when nothing is playing.",
-            Self::De => "Ruhezustand auch verhindern, wenn nichts wiedergegeben wird.",
-            Self::Es => "Evita el reposo incluso cuando no se esté reproduciendo nada.",
-            Self::Fr => "Empêche la mise en veille même lorsqu’aucune lecture n’est en cours.",
-            Self::Ja => "何も再生していないときも有効にします。",
-        }
-    }
-    pub fn rescan_all(self) -> &'static str {
-        match self {
-            Self::En => "Rescan all folders",
-            Self::De => "Alle Ordner erneut scannen",
-            Self::Es => "Volver a escanear todas las carpetas",
-            Self::Fr => "Réanalyser tous les dossiers",
-            Self::Ja => "すべてのフォルダを再スキャン",
-        }
-    }
-    pub fn reindex_everything(self) -> &'static str {
-        match self {
-            Self::En => "Reindex everything",
-            Self::De => "Alles neu indizieren",
-            Self::Es => "Reindexar todo",
-            Self::Fr => "Tout réindexer",
-            Self::Ja => "すべて再インデックス",
         }
     }
     pub fn show_data_folder(self) -> &'static str {
@@ -684,7 +272,7 @@ impl Locale {
         }
     }
 
-    fn number(self, n: usize) -> String {
+    pub fn number(self, n: usize) -> String {
         let separator = match self {
             Self::Fr => ' ',
             Self::De | Self::Es => '.',
@@ -696,21 +284,6 @@ impl Locale {
         }
         digits
     }
-    pub fn paired(self, ms: u64) -> String {
-        let Ok(date) = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-        else {
-            return String::new();
-        };
-        let (y, m, d) = date.to_calendar_date();
-        let m = m as u8;
-        match self {
-            Self::En => format!("Paired {y}-{m:02}-{d:02}"),
-            Self::De => format!("Gekoppelt am {d:02}.{m:02}.{y}"),
-            Self::Es => format!("Vinculado el {d:02}/{m:02}/{y}"),
-            Self::Fr => format!("Jumelé le {d:02}/{m:02}/{y}"),
-            Self::Ja => format!("{y}年{m}月{d}日にペアリング"),
-        }
-    }
     pub fn files(self, n: usize) -> String {
         let (one, many) = match self {
             Self::En => ("file", "files"),
@@ -720,54 +293,6 @@ impl Locale {
             Self::Ja => return format!("{}件のファイル", self.number(n)),
         };
         format!("{} {}", self.number(n), if n == 1 { one } else { many })
-    }
-    pub fn streams(self, n: usize) -> String {
-        let (one, many) = match self {
-            Self::En => ("stream", "streams"),
-            Self::De => ("Stream", "Streams"),
-            Self::Es => ("reproducción", "reproducciones"),
-            Self::Fr => ("flux", "flux"),
-            Self::Ja => return format!("{n}件のストリーム"),
-        };
-        format!("{} {}", self.number(n), if n == 1 { one } else { many })
-    }
-    pub fn unreadable(self, n: usize) -> String {
-        match self {
-            Self::En => format!("{n} with unreadable metadata"),
-            Self::De => format!("{n} mit unlesbaren Metadaten"),
-            Self::Es => format!("{n} con metadatos ilegibles"),
-            Self::Fr => format!("{n} avec des métadonnées illisibles"),
-            Self::Ja => format!("{n}件のメタデータが読み取れません"),
-        }
-    }
-    pub fn more(self) -> &'static str {
-        match self {
-            Self::En => "More",
-            Self::De => "Mehr",
-            Self::Es => "Más",
-            Self::Fr => "Plus",
-            Self::Ja => "その他",
-        }
-    }
-
-    pub fn pairing_title(self, name: &str) -> String {
-        match self {
-            Self::En => format!("{name} wants to pair"),
-            Self::De => format!("{name} möchte sich koppeln"),
-            Self::Es => format!("{name} quiere enlazarse"),
-            Self::Fr => format!("{name} souhaite se jumeler"),
-            Self::Ja => format!("{name} がペアリングを要求しています"),
-        }
-    }
-
-    pub fn instruction(self, app: &str, platform: &str) -> String {
-        match self {
-            Self::En => format!("Enter this code in {app} on {platform}."),
-            Self::De => format!("Geben Sie diesen Code in {app} auf {platform} ein."),
-            Self::Es => format!("Introduce este código en {app} en {platform}."),
-            Self::Fr => format!("Saisissez ce code dans {app} sur {platform}."),
-            Self::Ja => format!("{platform} の {app} にこのコードを入力してください。"),
-        }
     }
 }
 
@@ -892,6 +417,247 @@ impl Locale {
     }
 }
 
+/// Fixed strings, in the order English, German, Spanish, French, Japanese.
+macro_rules! words {
+    ($($name:ident: $en:expr, $de:expr, $es:expr, $fr:expr, $ja:expr;)*) => {
+        impl Locale {
+            $(pub fn $name(self) -> &'static str {
+                match self {
+                    Self::En => $en,
+                    Self::De => $de,
+                    Self::Es => $es,
+                    Self::Fr => $fr,
+                    Self::Ja => $ja,
+                }
+            })*
+        }
+    };
+}
+
+/// Strings built around names and numbers, in the same order. Each names its arguments.
+macro_rules! phrases {
+    ($($name:ident($($arg:ident),+): $en:literal, $de:literal, $es:literal, $fr:literal, $ja:literal;)*) => {
+        impl Locale {
+            $(pub fn $name(self, $($arg: impl std::fmt::Display),+) -> String {
+                match self {
+                    Self::En => format!($en),
+                    Self::De => format!($de),
+                    Self::Es => format!($es),
+                    Self::Fr => format!($fr),
+                    Self::Ja => format!($ja),
+                }
+            })*
+        }
+    };
+}
+
+words! {
+    folders: "Folders", "Ordner", "Carpetas", "Dossiers", "フォルダ";
+    add_folder: "Add folder", "Hinzufügen", "Añadir", "Ajouter", "追加";
+    drop_here: "Drop a folder here", "Ordner hierher ziehen", "Suelta una carpeta", "Déposez un dossier", "フォルダをドロップ";
+    or_choose: "or choose one", "oder auswählen", "o elige una", "ou choisissez-en un", "または選択";
+    scan_changes: "Scan for changes", "Nach Änderungen suchen", "Buscar cambios", "Rechercher les changements", "変更を確認";
+    stop_sharing: "Stop sharing", "Freigabe beenden", "Dejar de compartir", "Arrêter le partage", "共有を停止";
+    folder_missing: "Folder not found", "Nicht gefunden", "No se encuentra", "Dossier introuvable", "見つかりません";
+    folder_unreadable: "Can’t be opened", "Nicht zugänglich", "No se puede abrir", "Inaccessible", "開けません";
+    unplugged: "Drive unplugged", "Laufwerk getrennt", "Sin conectar", "Disque débranché", "ドライブ未接続";
+    looking: "Looking for files…", "Suche Dateien …", "Buscando archivos…", "Recherche…", "ファイルを検索中…";
+    empty_folder: "No music or videos", "Keine Musik oder Videos", "Sin música ni vídeos", "Ni musique ni vidéos", "音楽・ビデオなし";
+    files_stay: "Your files stay where they are.", "Ihre Dateien bleiben, wo sie sind.", "Tus archivos se quedan donde están.", "Vos fichiers restent où ils sont.", "ファイルは元の場所に残ります。";
+    can_drop: "You can also drop a folder in this window.", "Sie können Ordner auch in dieses Fenster ziehen.", "También puedes soltar una carpeta en esta ventana.", "Vous pouvez aussi déposer un dossier ici.", "このウインドウにフォルダをドロップすることもできます。";
+    undo: "Undo", "Rückgängig", "Deshacer", "Annuler", "元に戻す";
+    done: "Done", "Fertig", "Listo", "Terminé", "完了";
+    settings: "Settings", "Einstellungen", "Ajustes", "Réglages", "設定";
+    connect_device: "Connect a device", "Gerät verbinden", "Conectar dispositivo", "Connecter un appareil", "デバイスを接続";
+    paused: "Paused", "Pausiert", "En pausa", "En pause", "一時停止中";
+    needs_new_code: "It needs a new code to come back.", "Es braucht dann einen neuen Code.", "Necesitará un código nuevo para volver.", "Il lui faudra un nouveau code pour revenir.", "再接続には新しいコードが必要です。";
+    connects_without_code: "It can still connect without a code.", "Es kann sich weiter ohne Code verbinden.", "Aún podrá conectarse sin código.", "Il pourra toujours se connecter sans code.", "コードなしで引き続き接続できます。";
+    connect_button: "Connect a device", "Verbinden", "Conectar", "Connecter", "接続";
+    disconnect_ok: "Disconnect", "Trennen", "Desconectar", "Déconnecter", "接続を解除";
+    disconnect: "Disconnect…", "Trennen …", "Desconectar…", "Déconnecter…", "接続を解除…";
+    ask_code: "Ask new devices for a code", "Code von neuen Geräten verlangen", "Pedir un código a los nuevos", "Demander un code aux nouveaux", "新しいデバイスにコードを要求";
+    code_shown_here: "You’ll see it in this window.", "Er erscheint in diesem Fenster.", "Aparecerá en esta ventana.", "Il s’affiche dans cette fenêtre.", "このウインドウに表示されます。";
+    anyone_connects: "Anyone here can connect.", "Jeder hier kann sich verbinden.", "Cualquiera aquí puede conectarse.", "Tout le monde ici peut se connecter.", "誰でも接続できます。";
+    step_open: "Open MiniMoon or Matinee", "MiniMoon oder Matinee öffnen", "Abre MiniMoon o Matinee", "Ouvrez MiniMoon ou Matinee", "MiniMoonかMatineeを開く";
+    step_open_hint: "On a device on this network.", "Auf einem Gerät in diesem Netzwerk.", "En un dispositivo de esta red.", "Sur un appareil de ce réseau.", "このネットワーク上のデバイスで。";
+    step_choose_hint: "It’s in the app’s list of servers.", "In der Serverliste der App.", "Está en la lista de servidores.", "Dans la liste des serveurs.", "アプリのサーバ一覧にあります。";
+    step_code: "Enter the code", "Code eingeben", "Introduce el código", "Saisissez le code", "コードを入力";
+    step_code_hint: "It appears in this window.", "Er erscheint in diesem Fenster.", "Aparece en esta ventana.", "Il s’affiche dans cette fenêtre.", "このウインドウに表示されます。";
+    step_play: "Start playing", "Wiedergabe starten", "Empieza a reproducir", "Lancez la lecture", "再生を開始";
+    step_play_hint: "You don’t need a code.", "Sie brauchen keinen Code.", "No necesitas un código.", "Aucun code nécessaire.", "コードは不要です。";
+    type_this: "Not in the list? Type this in:", "Nicht in der Liste? Geben Sie ein:", "¿No está en la lista? Escribe:", "Absent de la liste ? Saisissez :", "一覧にない場合は入力：";
+    copy: "Copy", "Kopieren", "Copiar", "Copier", "コピー";
+    copied: "Copied", "Kopiert", "Copiado", "Copié", "コピー済み";
+    not_yours: "Not one of yours?", "Nicht Ihr Gerät?", "¿No es tuyo?", "Pas le vôtre ?", "心当たりがない場合";
+    dismiss_code: "Dismiss code", "Code verwerfen", "Descartar código", "Ignorer le code", "コードを閉じる";
+    unreadable_file: "Shared, but its title and cover couldn’t be read.", "Freigegeben, aber Titel und Cover sind nicht lesbar.", "Se comparte, pero no se pudieron leer su título ni su carátula.", "Partagé, mais son titre et sa pochette sont illisibles.", "共有中ですが、タイトルとカバーを読み取れませんでした。";
+    choose_what: "Choose what to share", "Was möchten Sie freigeben?", "Elige qué compartir", "Choisissez quoi partager", "共有するものを選択";
+    music: "Music", "Musik", "Música", "Musique", "ミュージック";
+    share: "Share", "Freigeben", "Compartir", "Partager", "共有";
+    another_folder: "Another folder", "Anderer Ordner", "Otra carpeta", "Un autre dossier", "別のフォルダ";
+    another_folder_hint: "Choose it, or drop it in this window.", "Auswählen oder in dieses Fenster ziehen.", "Elígela o suéltala en esta ventana.", "Choisissez-le ou déposez-le ici.", "選択するか、ここにドロップします。";
+    choose: "Choose…", "Auswählen …", "Elegir…", "Choisir…", "選択…";
+    files_stay_here: "Your files stay on this computer.", "Ihre Dateien bleiben auf diesem Computer.", "Tus archivos se quedan en este ordenador.", "Vos fichiers restent sur cet ordinateur.", "ファイルはこのコンピュータに残ります。";
+    who_connects: "Who can connect?", "Wer darf sich verbinden?", "¿Quién puede conectarse?", "Qui peut se connecter ?", "接続できるデバイス";
+    anyone: "Anyone on this network", "Jeder in diesem Netzwerk", "Cualquiera en esta red", "Tout le monde sur ce réseau", "このネットワークの全員";
+    anyone_hint: "Devices connect without a code.", "Geräte verbinden sich ohne Code.", "Los dispositivos se conectan sin código.", "Les appareils se connectent sans code.", "コードなしで接続できます。";
+    approved: "Only devices I approve", "Nur zugelassene Geräte", "Solo los que apruebe", "Seulement ceux que j’approuve", "許可したデバイスのみ";
+    approved_hint: "Each enters a code once.", "Jedes gibt einmal einen Code ein.", "Cada uno introduce un código una vez.", "Chacun saisit un code une fois.", "最初に一度だけコードを入力します。";
+    change_any_time: "You can change this at any time.", "Sie können dies jederzeit ändern.", "Puedes cambiarlo cuando quieras.", "Modifiable à tout moment.", "いつでも変更できます。";
+    name: "Name", "Name", "Nombre", "Nom", "名前";
+    name_hint: "Devices see this name.", "Geräte sehen diesen Namen.", "Los dispositivos ven este nombre.", "Les appareils voient ce nom.", "デバイスに表示される名前です。";
+    at_login: "Start when I log in", "Bei der Anmeldung starten", "Abrir al iniciar sesión", "Lancer à l’ouverture de session", "ログイン時に起動";
+    at_login_hint: "Sharing starts by itself.", "Die Freigabe beginnt von selbst.", "Se empieza a compartir automáticamente.", "Le partage démarre tout seul.", "自動的に共有を開始します。";
+    approve_login: "Allow MiniMoon Media Server to open at login in your computer’s settings.", "Erlauben Sie MiniMoon Media Server in den Systemeinstellungen den Start bei der Anmeldung.", "Permite en los ajustes del sistema que MiniMoon Media Server se abra al iniciar sesión.", "Autorisez MiniMoon Media Server à s’ouvrir au démarrage dans les réglages système.", "システム設定で、MiniMoon Media Serverのログイン時の起動を許可してください。";
+    never_sleep: "Never sleep", "Nie in den Ruhezustand", "No entrar en reposo", "Ne jamais mettre en veille", "スリープしない";
+    never_sleep_hint: "It always stays awake while something plays.", "Bei der Wiedergabe bleibt der Computer immer wach.", "Siempre sigue activo mientras se reproduce algo.", "Il reste toujours actif pendant une lecture.", "再生中は常にスリープしません。";
+    troubleshooting: "Troubleshooting", "Fehlerbehebung", "Solución de problemas", "Dépannage", "トラブルシューティング";
+    cant_find: "A device can’t find it", "Ein Gerät findet ihn nicht", "Un dispositivo no lo encuentra", "Un appareil ne le trouve pas", "デバイスから見つからない";
+    type_address: "Type this address into the app.", "Geben Sie diese Adresse in der App ein.", "Escribe esta dirección en la app.", "Saisissez cette adresse dans l’app.", "アプリにこのアドレスを入力します。";
+    something_wrong: "Something’s missing or wrong", "Etwas fehlt oder stimmt nicht", "Falta algo o está mal", "Il manque quelque chose", "不足や間違いがある";
+    something_wrong_hint: "Look for new files, or read every file again to fix titles and covers.", "Nach neuen Dateien suchen oder alle neu einlesen, um Titel und Cover zu korrigieren.", "Busca archivos nuevos o vuelve a leerlos todos para corregir títulos y carátulas.", "Cherchez les nouveaux fichiers ou relisez tout pour corriger titres et pochettes.", "新しいファイルを探すか、すべて読み直してタイトルとカバーを修正します。";
+    look_for_new: "Look for new", "Neue suchen", "Buscar nuevos", "Nouveaux", "新規を検索";
+    read_all: "Read all again", "Alle neu einlesen", "Leer todos", "Tout relire", "すべて再読込";
+    not_running: "Not running", "Läuft nicht", "No está en marcha", "Arrêté", "停止しています";
+    nothing_shared: "Nothing shared yet", "Noch nichts freigegeben", "Aún no compartes nada", "Rien n’est partagé", "まだ何も共有していません";
+    paused_status: "Paused. Devices can’t play until you resume.", "Pausiert. Geräte können erst wieder abspielen, wenn Sie fortsetzen.", "En pausa. Los dispositivos no pueden reproducir hasta que reanudes.", "En pause. Reprenez pour que les appareils puissent lire.", "一時停止中。再開するまで再生できません。";
+    sharing_status: "Sharing on this network", "Freigabe in diesem Netzwerk", "Compartiendo en esta red", "Partage sur ce réseau", "このネットワークで共有中";
+    pause: "Pause", "Pausieren", "Pausar", "Pause", "一時停止";
+    resume: "Resume", "Fortsetzen", "Reanudar", "Reprendre", "再開";
+    open_window: "Open window", "Fenster öffnen", "Abrir ventana", "Ouvrir la fenêtre", "ウインドウを開く";
+    quit: "Quit", "Beenden", "Salir", "Quitter", "終了";
+    nothing_playing: "Nothing is playing.", "Zurzeit wird nichts abgespielt.", "No se está reproduciendo nada.", "Aucune lecture en cours.", "再生中のものはありません。";
+    saved_note: "Your folders and paired devices are saved.", "Ihre Ordner und Geräte bleiben gespeichert.", "Tus carpetas y dispositivos están guardados.", "Vos dossiers et appareils sont enregistrés.", "フォルダとデバイスの設定は保存されています。";
+    port: "Port", "Port", "Puerto", "Port", "ポート";
+    error: "Error", "Fehler", "Error", "Erreur", "エラー";
+    version: "Version", "Version", "Versión", "Version", "バージョン";
+    then_retry: "Then choose Try again.", "Wählen Sie danach „Erneut versuchen“.", "Después, elige Volver a intentarlo.", "Puis choisissez Réessayer.", "その後「再試行」を選びます。";
+    another_port: "Or use another port", "Oder einen anderen Port verwenden", "O usa otro puerto", "Ou utilisez un autre port", "または別のポートを使用";
+    another_port_hint: "Devices will find it again by name.", "Geräte finden ihn über den Namen wieder.", "Los dispositivos lo encontrarán por su nombre.", "Les appareils le retrouveront par son nom.", "デバイスは名前で再び見つけます。";
+    other_copy_hint: "If MiniMoon Media Server is already running, quit it.", "Falls MiniMoon Media Server schon läuft, beenden Sie es.", "Si MiniMoon Media Server ya está abierto, ciérralo.", "Si MiniMoon Media Server est déjà ouvert, quittez-le.", "すでに起動している場合は終了してください。";
+    already_running: "MiniMoon Media Server is already running", "MiniMoon Media Server läuft bereits", "MiniMoon Media Server ya está abierto", "MiniMoon Media Server est déjà ouvert", "MiniMoon Media Serverはすでに起動しています";
+    already_running_hint: "That copy is sharing your folders.", "Diese Kopie gibt Ihre Ordner frei.", "Esa copia ya comparte tus carpetas.", "Cette copie partage vos dossiers.", "そちらがフォルダを共有しています。";
+    use_this_copy: "To use this window instead, quit that copy", "Um dieses Fenster zu nutzen, beenden Sie die andere Kopie", "Para usar esta ventana, cierra esa copia", "Pour utiliser cette fenêtre, quittez l’autre copie", "このウインドウを使うには、そちらを終了してください";
+}
+
+// Where the desktop shows small icons, and what it calls its file manager and video folder.
+#[cfg(target_os = "macos")]
+words! {
+    look_for_copy: "Look for another copy in the menu bar", "In der Menüleiste nach einer anderen Kopie suchen", "Busca otra copia en la barra de menús", "Cherchez une autre copie dans la barre des menus", "メニューバーで別のコピーを探す";
+    show_in_files: "Show in Finder", "Im Finder zeigen", "Mostrar en el Finder", "Afficher dans le Finder", "Finderに表示";
+    videos_folder: "Movies", "Filme", "Películas", "Vidéos", "ムービー";
+}
+#[cfg(windows)]
+words! {
+    look_for_copy: "Look for another copy near the clock", "Neben der Uhr nach einer anderen Kopie suchen", "Busca otra copia junto al reloj", "Cherchez une autre copie près de l’horloge", "時計の近くで別のコピーを探す";
+    show_in_files: "Show in Explorer", "Im Explorer anzeigen", "Mostrar en el Explorador", "Afficher dans l’Explorateur", "エクスプローラーで表示";
+    videos_folder: "Videos", "Videos", "Vídeos", "Vidéos", "ビデオ";
+}
+#[cfg(not(any(target_os = "macos", windows)))]
+words! {
+    look_for_copy: "Look for another copy", "Nach einer anderen Kopie suchen", "Busca otra copia", "Cherchez une autre copie", "別のコピーを探す";
+    show_in_files: "Show in Files", "In Dateien anzeigen", "Mostrar en Archivos", "Afficher dans Fichiers", "ファイルで表示";
+    videos_folder: "Videos", "Videos", "Vídeos", "Vidéos", "ビデオ";
+}
+
+phrases! {
+    plug_in(drive): "Plug in “{drive}”", "„{drive}“ anschließen", "Conecta «{drive}»", "Branchez « {drive} »", "「{drive}」を接続";
+    drive_unplugged(name): "The drive with {name} is unplugged", "Das Laufwerk mit {name} ist getrennt", "La unidad con {name} está desconectada", "Le disque contenant {name} est débranché", "{name}のドライブが未接続です";
+    folder_unavailable(name): "{name} isn’t available", "{name} ist nicht verfügbar", "{name} no está disponible", "{name} n’est pas disponible", "{name}は利用できません";
+    read_of(done, total): "{done} of {total} read", "{done} von {total} gelesen", "{done} de {total} leídos", "{done} sur {total} lus", "{total}件中{done}件";
+    stopped_sharing(name): "Stopped sharing {name}.", "{name} wird nicht mehr freigegeben.", "{name} ya no se comparte.", "{name} n’est plus partagé.", "{name}の共有を停止しました。";
+    playing(title): "Playing {title}", "Spielt {title}", "Reproduce {title}", "Lit {title}", "{title}を再生中";
+    count_of(done, total): "{done} of {total}", "{done} von {total}", "{done} de {total}", "{done} sur {total}", "{total}件中{done}件";
+    unreadable_count(n): "{n} unreadable", "{n} unlesbar", "{n} ilegibles", "{n} illisibles", "{n}件読み取り不可";
+    playing_on(device): "Playing on {device}", "Wiedergabe auf {device}", "Se reproduce en {device}", "Lecture sur {device}", "{device}で再生中";
+    app_on(app, platform): "{app} on {platform}", "{app} auf {platform}", "{app} en {platform}", "{app} sur {platform}", "{platform}の{app}";
+    device_at(address): "Device at {address}", "Gerät {address}", "Dispositivo {address}", "Appareil {address}", "デバイス {address}";
+    disconnect_title(name): "Disconnect {name}?", "{name} trennen?", "¿Desconectar {name}?", "Déconnecter {name} ?", "{name}の接続を解除しますか？";
+    choose_server(name): "Choose {name}", "{name} auswählen", "Elige {name}", "Choisissez {name}", "{name}を選ぶ";
+    wants_to_connect(name): "{name} wants to connect", "{name} möchte sich verbinden", "{name} quiere conectarse", "{name} veut se connecter", "{name}が接続を求めています";
+    enter_code_in(app): "Enter this code in {app}.", "Geben Sie diesen Code in {app} ein.", "Introduce este código en {app}.", "Saisissez ce code dans {app}.", "{app}にこのコードを入力してください。";
+    code_label(code): "Code {code}", "Code {code}", "Código {code}", "Code {code}", "コード {code}";
+    time_left(time): "{time} left", "Noch {time}", "Quedan {time}", "Encore {time}", "残り{time}";
+    rest_is_shared(name): "Everything else in {name} is shared.", "Alles andere in {name} ist freigegeben.", "Todo lo demás de {name} se comparte.", "Tout le reste de {name} est partagé.", "{name}のその他はすべて共有されています。";
+    rename_title(name): "Rename {name}", "{name} umbenennen", "Renombrar {name}", "Renommer {name}", "{name}の名前を変更";
+    options_for(name): "Options for {name}", "Optionen für {name}", "Opciones de {name}", "Options de {name}", "{name}のオプション";
+    quit_port_app(port): "Quit any other app using port {port}", "Andere App beenden, die Port {port} verwendet", "Cierra cualquier otra app que use el puerto {port}", "Quittez toute autre app utilisant le port {port}", "ポート{port}を使用中のアプリを終了";
+    use_port(port): "Use {port}", "{port} verwenden", "Usar {port}", "Utiliser {port}", "{port}を使用";
+    this_version(version): "Version {version}", "Version {version}", "Versión {version}", "Version {version}", "バージョン {version}";
+    update_ready(version): "Version {version} is available.", "Version {version} ist verfügbar.", "La versión {version} está disponible.", "La version {version} est disponible.", "バージョン{version}を利用できます。";
+}
+
+impl Locale {
+    fn count(self, n: usize, [one, many]: [&str; 2]) -> String {
+        match self {
+            Self::Ja => format!("{}{many}", self.number(n)),
+            _ => format!("{} {}", self.number(n), if n == 1 { one } else { many }),
+        }
+    }
+    pub fn songs(self, n: usize) -> String {
+        self.count(
+            n,
+            match self {
+                Self::En => ["song", "songs"],
+                Self::De => ["Titel", "Titel"],
+                Self::Es => ["canción", "canciones"],
+                Self::Fr => ["morceau", "morceaux"],
+                Self::Ja => ["", "曲"],
+            },
+        )
+    }
+    pub fn videos(self, n: usize) -> String {
+        self.count(
+            n,
+            match self {
+                Self::En => ["video", "videos"],
+                Self::De => ["Video", "Videos"],
+                Self::Es => ["vídeo", "vídeos"],
+                Self::Fr => ["vidéo", "vidéos"],
+                Self::Ja => ["", "本のビデオ"],
+            },
+        )
+    }
+    pub fn unreadable_files(self, n: usize) -> String {
+        self.count(
+            n,
+            match self {
+                Self::En => ["unreadable file", "unreadable files"],
+                Self::De => ["unlesbare Datei", "unlesbare Dateien"],
+                Self::Es => ["archivo ilegible", "archivos ilegibles"],
+                Self::Fr => ["fichier illisible", "fichiers illisibles"],
+                Self::Ja => ["", "件が読み取り不可"],
+            },
+        )
+    }
+    pub fn couldnt_read(self, n: usize) -> String {
+        let files = self.files(n);
+        match self {
+            Self::En => format!("{files} couldn’t be read"),
+            Self::De if n == 1 => format!("{files} konnte nicht gelesen werden"),
+            Self::De => format!("{files} konnten nicht gelesen werden"),
+            Self::Es if n == 1 => format!("No se pudo leer {files}"),
+            Self::Es => format!("No se pudieron leer {files}"),
+            Self::Fr if n == 1 => format!("{files} n’a pas pu être lu"),
+            Self::Fr => format!("{files} n’ont pas pu être lus"),
+            Self::Ja => format!("{files}を読み取れませんでした"),
+        }
+    }
+    pub fn devices_playing(self, n: usize) -> String {
+        match self {
+            Self::En if n == 1 => "Sharing, 1 device playing".into(),
+            Self::En => format!("Sharing, {n} devices playing"),
+            Self::De if n == 1 => "Freigabe aktiv, 1 Gerät spielt ab".into(),
+            Self::De => format!("Freigabe aktiv, {n} Geräte spielen ab"),
+            Self::Es if n == 1 => "Compartiendo, 1 dispositivo reproduce".into(),
+            Self::Es => format!("Compartiendo, {n} dispositivos reproducen"),
+            Self::Fr if n == 1 => "Partage actif, 1 appareil en lecture".into(),
+            Self::Fr => format!("Partage actif, {n} appareils en lecture"),
+            Self::Ja => format!("共有中、{n}台で再生中"),
+        }
+    }
+}
+
 #[cfg(feature = "self-update")]
 impl Locale {
     pub fn install_update(self) -> &'static str {
@@ -943,8 +709,14 @@ impl Locale {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    thread_local! {
+        /// Tests read English unless they choose another language.
+        pub static LOCALE: std::cell::Cell<Option<Locale>> =
+            const { std::cell::Cell::new(Some(Locale::En)) };
+    }
 
     #[test]
     fn groups_large_file_counts() {

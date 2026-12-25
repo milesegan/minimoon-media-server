@@ -16,14 +16,15 @@
 
 use crate::index::{Change, FileEntry, FileRecord, IndexStore, Metadata, ReadStatus, Snapshot};
 use crate::model::ReadError;
+use crate::preview::{self, FolderPreview, Thumbnail};
 use crate::published::{self, FolderView, Published};
-use crate::reader::{self, file_type, reader_version, Reader};
+use crate::reader::{self, file_type, reader_version, ItemKind, Reader};
 use crate::scan::{self, ScanError, ScanResult};
 use crate::settings::{Settings, SharedFolderSettings};
 use crate::volume::{self, VolumeIdentity, VolumeMonitor};
 use crate::watch::{Batch, WatchEvent, Watcher};
 use anyhow::{bail, Context, Result};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -149,9 +150,30 @@ pub struct SharedFolderStatus {
     /// Consecutive scans that found the folder unavailable partway through.
     pub failed_scans: u32,
     pub files: usize,
+    /// How many of the files are audio.
+    pub songs: usize,
+    /// How many of the files are video.
+    pub videos: usize,
+    /// Goes up whenever the published files or their metadata change, so a caller can tell when
+    /// a [`FolderPreview`] is stale.
+    pub changes: u64,
     /// Files whose metadata read failed temporarily and will be retried.
     pub temporary_failures: usize,
     pub unreadable: usize,
+}
+
+/// A folder that just stopped being shared, with what sharing it again needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemovedFolder {
+    folder: SharedFolderSettings,
+    position: usize,
+    revs: Option<BTreeMap<String, u64>>,
+}
+
+impl RemovedFolder {
+    pub fn name(&self) -> &str {
+        &self.folder.name
+    }
 }
 
 /// What a shared folder's scan is doing, for progress displays.
@@ -309,6 +331,9 @@ struct FolderState {
     snapshot: Option<Arc<Snapshot>>,
     temporary: usize,
     unreadable: usize,
+    songs: usize,
+    videos: usize,
+    changes: u64,
     /// Earliest retry, or i64::MAX until a scan or reindex invalidates it.
     background_due_ms: i64,
     volume_ok: bool,
@@ -332,8 +357,18 @@ struct FolderState {
 
 impl FolderState {
     fn new(snapshot: Option<Snapshot>) -> Self {
+        let count = |kind| {
+            snapshot
+                .iter()
+                .flat_map(|s| s.keys())
+                .filter(|path| kind_of(path) == kind)
+                .count()
+        };
         Self {
             canonical_root: None,
+            songs: count(ItemKind::Audio),
+            videos: count(ItemKind::Video),
+            changes: 0,
             temporary: snapshot.as_ref().map_or(0, |s| {
                 s.values()
                     .filter(|e| matches!(e.status, ReadStatus::Temporary { .. }))
@@ -366,6 +401,10 @@ impl FolderState {
     fn idle(&self) -> bool {
         matches!(self.phase, Phase::Idle)
     }
+}
+
+fn kind_of(path: &str) -> ItemKind {
+    file_type(scan::split_name(path)).kind
 }
 
 fn now_ms() -> i64 {
@@ -1254,6 +1293,9 @@ impl Core {
             scan_errors: state.map(|s| s.scan_errors.clone()).unwrap_or_default(),
             failed_scans: state.map_or(0, |s| s.failures),
             files: snapshot.map_or(0, |s| s.len()),
+            songs: state.map_or(0, |s| s.songs),
+            videos: state.map_or(0, |s| s.videos),
+            changes: state.map_or(0, |s| s.changes),
             temporary_failures: state.map_or(0, |s| s.temporary),
             unreadable: state.map_or(0, |s| s.unreadable),
         }
@@ -1272,8 +1314,12 @@ impl FolderState {
         let snapshot = Arc::make_mut(self.snapshot.get_or_insert_with(Arc::default));
         if !changes.is_empty() {
             self.background_due_ms = 0;
+            self.changes += 1;
         }
         for change in changes {
+            let (Change::Delete(path) | Change::Upsert(path, _)) = &change;
+            let kind = kind_of(path);
+            let added = matches!(change, Change::Upsert(..));
             let old = match change {
                 Change::Delete(path) => snapshot.remove(path.as_str()),
                 Change::Upsert(path, record) => {
@@ -1293,6 +1339,14 @@ impl FolderState {
                     )
                 }
             };
+            let of_kind = match kind {
+                ItemKind::Audio => Some(&mut self.songs),
+                ItemKind::Video => Some(&mut self.videos),
+                _ => None,
+            };
+            if let Some(count) = of_kind {
+                *count = *count + usize::from(added) - usize::from(old.is_some());
+            }
             if let Some(old) = old {
                 self.temporary -= usize::from(matches!(old.status, ReadStatus::Temporary { .. }));
                 self.unreadable -= usize::from(old.status == ReadStatus::Unreadable);
@@ -1569,16 +1623,22 @@ impl Library {
         Ok(id)
     }
 
-    /// Stops sharing a folder. Its files leave the index.
-    pub fn remove_shared_folder(&self, id: Uuid) -> Result<()> {
+    /// Stops sharing a folder. Its files leave the index. The answer undoes it, through
+    /// [`restore_shared_folder`](Self::restore_shared_folder).
+    pub fn remove_shared_folder(&self, id: Uuid) -> Result<RemovedFolder> {
         let mut core = self.lock();
-        if core.settings.folder(id).is_none() {
-            bail!("no shared folder {id}");
-        }
         // Settings are authoritative. A stale cache can be cleaned up on startup.
         let mut settings = core.settings.clone();
-        settings.shared_folders.retain(|folder| folder.id != id);
-        settings.revs.files.remove(&id);
+        let position = settings
+            .shared_folders
+            .iter()
+            .position(|folder| folder.id == id)
+            .with_context(|| format!("no shared folder {id}"))?;
+        let removed = RemovedFolder {
+            folder: settings.shared_folders.remove(position),
+            position,
+            revs: settings.revs.files.remove(&id),
+        };
         settings.save(&core.options.data_dir)?;
         core.settings = settings;
         core.folders.remove(&id);
@@ -1591,7 +1651,98 @@ impl Library {
         core.publish_due = Some(Instant::now());
         drop(core);
         self.kick();
+        Ok(removed)
+    }
+
+    /// Shares a folder again exactly as it was, so devices see the same files rather than new
+    /// ones. Its files are read again.
+    pub fn restore_shared_folder(&self, removed: RemovedFolder) -> Result<()> {
+        let RemovedFolder {
+            mut folder,
+            position,
+            revs,
+        } = removed;
+        let mut core = self.lock();
+        if core.settings.folder(folder.id).is_some() {
+            return Ok(());
+        }
+        for other in &core.settings.shared_folders {
+            if other.path.starts_with(&folder.path) || folder.path.starts_with(&other.path) {
+                bail!(
+                    "{} overlaps the shared folder {}",
+                    folder.path.display(),
+                    other.path.display()
+                );
+            }
+        }
+        let id = folder.id;
+        let mut settings = core.settings.clone();
+        folder.name = settings.unique_folder_name(&folder.name);
+        let position = position.min(settings.shared_folders.len());
+        settings.shared_folders.insert(position, folder);
+        if let Some(revs) = revs {
+            settings.revs.files.insert(id, revs);
+        }
+        settings.save(&core.options.data_dir)?;
+        core.settings = settings;
+        core.folders.insert(id, FolderState::new(None));
+        core.publish_due = Some(Instant::now());
+        drop(core);
+        self.kick();
         Ok(())
+    }
+
+    /// What the desktop app shows of a folder: a few covers and the files it couldn't read.
+    /// Reads files, so it blocks; `None` when the folder isn't indexed yet.
+    pub fn preview(&self, id: Uuid) -> Option<FolderPreview> {
+        let (folder, snapshot, revs, data_dir) = {
+            let core = self.lock();
+            let folder = core.settings.folder(id)?.clone();
+            let state = core.folders.get(&id)?;
+            let revs = core.settings.revs.files.get(&id).cloned();
+            (
+                folder,
+                state.snapshot.clone()?,
+                revs.unwrap_or_default(),
+                core.options.data_dir.clone(),
+            )
+        };
+        let covers = preview::covers(&snapshot, |path| {
+            let rev = revs.get(path).copied().unwrap_or(0);
+            preview::thumbnail(&data_dir, &folder, path, rev)
+        });
+        Some(FolderPreview {
+            covers,
+            unreadable: snapshot
+                .iter()
+                .filter(|(_, entry)| entry.status == ReadStatus::Unreadable)
+                .map(|(path, _)| path.to_string())
+                .take(preview::MAX_UNREADABLE)
+                .collect(),
+        })
+    }
+
+    /// An item's title, from its tags or else its file name. Reads the index only.
+    pub fn title(&self, folder: Uuid, path: &str) -> String {
+        let meta = self.lock().store.metadata(folder, path).ok().flatten();
+        preview::title(path, meta.as_deref())
+    }
+
+    /// An item's own art, or else a cover beside it. Reads files, so it blocks.
+    pub fn art(&self, folder: Uuid, path: &str) -> Option<Thumbnail> {
+        let (folder, snapshot, rev, data_dir) = {
+            let core = self.lock();
+            (
+                core.settings.folder(folder)?.clone(),
+                core.folders.get(&folder)?.snapshot.clone()?,
+                core.settings.rev(folder, path),
+                core.options.data_dir.clone(),
+            )
+        };
+        preview::thumbnail(&data_dir, &folder, path, rev).or_else(|| {
+            let beside = preview::cover_beside(&snapshot, path)?;
+            preview::thumbnail(&data_dir, &folder, &beside, 0)
+        })
     }
 
     /// Renames a shared folder's display name; only the label changes.

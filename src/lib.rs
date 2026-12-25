@@ -8,6 +8,7 @@ pub mod index;
 pub mod library;
 pub mod model;
 pub mod network;
+pub mod preview;
 pub mod published;
 pub mod reader;
 pub mod scan;

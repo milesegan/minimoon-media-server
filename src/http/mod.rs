@@ -12,7 +12,7 @@ pub mod pairing;
 use crate::library::{Library, ServerEvent, WriteLog};
 use crate::published::Published;
 use crate::settings::AuthMode;
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{ConnectInfo, Extension, Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -22,6 +22,7 @@ use axum::Router;
 use futures_util::stream::Stream;
 use serde::Serialize;
 use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -74,6 +75,14 @@ pub fn error(status: StatusCode, code: &str, message: &str) -> Response {
         status,
         &serde_json::json!({"error": {"code": code, "message": message}}),
     )
+}
+
+/// The connection a request came over, when the router is served over TCP.
+pub type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// The address behind a request.
+pub fn address(peer: Peer) -> Option<IpAddr> {
+    peer.map(|Extension(ConnectInfo(address))| address.ip())
 }
 
 /// Checks a request's bearer token in pairing mode. Returns the paired device's client id, or
@@ -352,6 +361,7 @@ async fn library_index(
 async fn item_content(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    peer: Peer,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
@@ -364,7 +374,11 @@ async fn item_content(
         return error(StatusCode::NOT_FOUND, "not_found", "no such item");
     };
     drop(published);
-    content::serve(&state, &item, &headers, method == Method::HEAD, client).await
+    let viewer = content::Viewer {
+        client,
+        address: address(peer),
+    };
+    content::serve(&state, &item, &headers, method == Method::HEAD, viewer).await
 }
 
 async fn item_art(

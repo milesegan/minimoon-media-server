@@ -1,5 +1,7 @@
 use anyhow::{anyhow, Context, Result};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::{cmp::Reverse, ffi::CStr, ptr};
@@ -8,6 +10,32 @@ const LISTEN_PORT: u16 = 41325;
 
 pub fn listen_port() -> u16 {
     LISTEN_PORT
+}
+
+/// The next port after `port` that nothing on this computer listens on.
+pub fn free_port_after(port: u16) -> Option<u16> {
+    (port.checked_add(1)?..=port.saturating_add(20))
+        .find(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, *port)).is_ok())
+}
+
+/// Whether the media server with this id already answers on a local port: another copy of the
+/// app or the CLI using the same settings.
+pub fn is_server_on(port: u16, server_id: uuid::Uuid) -> bool {
+    const TIMEOUT: Duration = Duration::from_millis(500);
+    let ask = || -> std::io::Result<String> {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        stream.write_all(
+            b"GET /v1/server HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )?;
+        let mut answer = Vec::new();
+        // Whatever is on the port may never finish its answer; the start is enough.
+        let _ = stream.take(16 * 1024).read_to_end(&mut answer);
+        Ok(String::from_utf8_lossy(&answer).into_owned())
+    };
+    ask().is_ok_and(|answer| answer.contains(&server_id.to_string()))
 }
 
 pub fn preferred_bind_addr() -> Result<SocketAddr> {

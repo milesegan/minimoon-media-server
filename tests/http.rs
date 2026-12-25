@@ -853,3 +853,103 @@ async fn revoking_or_pausing_closes_event_streams() {
     );
     f.server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_what_each_device_is_playing() {
+    let f = start_with(false).await;
+    let song = f.item_id("Album/01 Song.wav").await;
+    let other = f.item_id("small.bin").await;
+    for id in [&song, &other] {
+        let response = f
+            .client
+            .get(f.url(&format!("/v1/items/{id}/content")))
+            .send()
+            .await
+            .unwrap();
+        response.bytes().await.unwrap();
+    }
+
+    // Only media counts, and the song still counts just after its response ends.
+    let playing = f.server.playing();
+    assert_eq!(playing.len(), 1, "{playing:?}");
+    assert_eq!(playing[0].path.as_ref(), "Album/01 Song.wav");
+    assert_eq!(playing[0].viewer.client, None);
+    assert_eq!(playing[0].viewer.address, Some([127, 0, 0, 1].into()));
+    let library = f.server.library();
+    let art = library.art(playing[0].folder, &playing[0].path).unwrap();
+    // The 300 by 200 cover, scaled down to what the app shows.
+    assert_eq!((art.width, art.height), (160, 107));
+
+    f.server.set_paused(true).await.unwrap();
+    assert!(f.server.playing().is_empty());
+    f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn summarises_a_folder_for_the_desktop_app() {
+    let f = start_with(false).await;
+    let library = f.server.library();
+    let folder = &library.shared_folders()[0];
+    assert_eq!((folder.files, folder.songs, folder.videos), (4, 1, 0));
+    assert!(folder.changes > 0);
+    let preview = library.preview(folder.id).unwrap();
+    assert_eq!(preview.covers.len(), 1);
+    assert!(preview.unreadable.is_empty());
+    f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sharing_a_folder_again_keeps_its_items() {
+    let f = start_with(false).await;
+    let library = f.server.library();
+    let before = f.item_id("small.bin").await;
+    let folder = library.shared_folders()[0].id;
+    let removed = library.remove_shared_folder(folder).unwrap();
+    assert_eq!(removed.name(), "Music");
+    f.wait_for_items(0).await;
+
+    library.restore_shared_folder(removed.clone()).unwrap();
+    // A second undo changes nothing.
+    library.restore_shared_folder(removed).unwrap();
+    f.wait_for_items(4).await;
+    assert_eq!(library.shared_folders().len(), 1);
+    assert_eq!(library.shared_folders()[0].songs, 1);
+    assert_eq!(f.item_id("small.bin").await, before);
+    f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moves_to_another_port_and_remembers_it() {
+    use minimoon_media_server::network::{free_port_after, is_server_on};
+    let f = start_with(false).await;
+    let id = f.server.library().settings().server_id;
+    let old = f.server.local_addr().await.unwrap().port();
+    let ask = |port, id| async move {
+        tokio::task::spawn_blocking(move || is_server_on(port, id))
+            .await
+            .unwrap()
+    };
+    assert!(ask(old, id).await);
+    assert!(!ask(old, uuid::Uuid::new_v4()).await);
+
+    let new = free_port_after(old).unwrap();
+    assert_ne!(new, old);
+    f.server.set_port(new).await.unwrap();
+    assert_eq!(f.server.local_addr().await.unwrap().port(), new);
+    assert!(ask(new, id).await && !ask(old, id).await);
+    f.server.set_paused(true).await.unwrap();
+    f.server.set_paused(false).await.unwrap();
+    assert_eq!(f.server.local_addr().await.unwrap().port(), new);
+    let next = ServerOptions::new(LibraryOptions::new(f._data.path()));
+    assert_eq!(next.port, new);
+
+    // A port that's taken leaves the saved choice alone.
+    let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    assert!(f.server.set_port(port).await.is_err());
+    assert!(f.server.is_paused().await);
+    assert_eq!(f.server.library().settings().port, Some(new));
+    f.server.set_paused(false).await.unwrap();
+    assert_eq!(f.server.local_addr().await.unwrap().port(), new);
+    f.server.shutdown().await;
+}

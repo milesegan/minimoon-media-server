@@ -2,15 +2,15 @@
 //! the controls the desktop app and the CLI need (pause, pairing, devices).
 
 use crate::bonjour::{Advertisement, Advertiser};
-use crate::http::content::Downloads;
+use crate::http::content::{Downloads, Playing};
 use crate::http::pairing::{new_signing_key, Pairing, PairingRequest};
 use crate::http::{router, AppState};
 use crate::library::{Library, LibraryOptions};
-use crate::settings::{AuthMode, PairedDevice};
+use crate::settings::{AuthMode, PairedDevice, Settings};
 use crate::sleep::{self, Activity};
 use anyhow::{Context, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub library: LibraryOptions,
-    /// 41325 by default; 0 picks a free port.
+    /// The port saved in the settings, or 41325; 0 picks a free port.
     pub port: u16,
     /// The address to listen on: every IPv4 interface by default.
     pub bind: IpAddr,
@@ -35,8 +35,10 @@ pub struct ServerOptions {
 impl ServerOptions {
     pub fn new(library: LibraryOptions) -> Self {
         Self {
+            port: Settings::peek(&library.data_dir)
+                .and_then(|settings| settings.port)
+                .unwrap_or_else(crate::network::listen_port),
             library,
-            port: crate::network::listen_port(),
             bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             software_version: env!("CARGO_PKG_VERSION").to_string(),
             advertise: true,
@@ -85,8 +87,7 @@ impl std::fmt::Display for BindError {
     }
 }
 
-async fn bind_listener(options: &ServerOptions) -> Result<(tokio::net::TcpListener, SocketAddr)> {
-    let bind = SocketAddr::from((options.bind, options.port));
+async fn bind_listener(bind: SocketAddr) -> Result<(tokio::net::TcpListener, SocketAddr)> {
     let mut attempts = 0;
     let tcp = loop {
         match tokio::net::TcpListener::bind(bind).await {
@@ -113,6 +114,8 @@ pub struct MediaServer {
     library: Arc<Library>,
     state: AppState,
     options: ServerOptions,
+    /// Where to listen when sharing resumes; starts as `options.port`.
+    port: AtomicU16,
     listener: tokio::sync::Mutex<Option<Listener>>,
     advertiser: Mutex<Option<Advertiser>>,
     activity: Arc<Activity>,
@@ -123,7 +126,7 @@ impl MediaServer {
     /// Starts the library, the listener, Bonjour and the sleep thread.
     pub async fn start(options: ServerOptions) -> Result<Self> {
         // Reserve the port before touching a potentially shared index or starting workers.
-        let (tcp, address) = bind_listener(&options).await?;
+        let (tcp, address) = bind_listener((options.bind, options.port).into()).await?;
         let library_options = options.library.clone();
         let library =
             Arc::new(tokio::task::spawn_blocking(move || Library::start(library_options)).await??);
@@ -137,13 +140,14 @@ impl MediaServer {
             write_log: library.write_log(),
             downloads: Arc::new(Downloads::new(activity.clone())),
             pairing: Arc::new(Pairing::default()),
-            art_cache_dir: library.data_dir().join("art-cache"),
+            art_cache_dir: library.data_dir().join(crate::http::art::CACHE_DIR),
             software_version: options.software_version.clone(),
         };
         let listener = Listener::start(tcp, address, state.clone());
         let server = Self {
             library,
             state,
+            port: AtomicU16::new(options.port),
             options,
             listener: tokio::sync::Mutex::new(Some(listener)),
             advertiser: Mutex::new(None),
@@ -159,7 +163,8 @@ impl MediaServer {
         if listener.is_some() {
             return Ok(());
         }
-        let (tcp, address) = bind_listener(&self.options).await?;
+        let port = self.port.load(Ordering::SeqCst);
+        let (tcp, address) = bind_listener((self.options.bind, port).into()).await?;
         *listener = Some(Listener::start(tcp, address, self.state.clone()));
         drop(listener);
         self.readvertise();
@@ -171,7 +176,7 @@ impl MediaServer {
         self.listener.lock().await.as_ref().map(|l| l.address)
     }
 
-    pub fn library(&self) -> &Library {
+    pub fn library(&self) -> &Arc<Library> {
         &self.library
     }
 
@@ -246,6 +251,23 @@ impl MediaServer {
         Ok(())
     }
 
+    /// Listens on `port` from now on, resuming if sharing was paused, and saves the choice for
+    /// next time. On failure nothing changes, except that sharing may have paused.
+    pub async fn set_port(&self, port: u16) -> Result<()> {
+        if self.local_addr().await.map(|address| address.port()) != Some(port) {
+            self.set_paused(true).await?;
+            let previous = self.port.swap(port, Ordering::SeqCst);
+            if let Err(error) = self.listen().await {
+                self.port.store(previous, Ordering::SeqCst);
+                return Err(error);
+            }
+        }
+        self.library.update_settings(|settings| {
+            settings.port = (port != crate::network::listen_port()).then_some(port);
+            Ok(())
+        })
+    }
+
     pub async fn is_paused(&self) -> bool {
         self.listener.lock().await.is_none()
     }
@@ -318,6 +340,11 @@ impl MediaServer {
     /// Content responses streaming now.
     pub fn active_downloads(&self) -> usize {
         self.state.downloads.count()
+    }
+
+    /// What each device is playing now.
+    pub fn playing(&self) -> Vec<Playing> {
+        self.state.downloads.playing()
     }
 
     /// Stops everything.

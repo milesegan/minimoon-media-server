@@ -1,56 +1,61 @@
 //! Small monochrome glyphs for the desktop controls.
 use rune::Icon;
 
-pub static MOON: Icon = Icon {
-    name: "minimoon",
-    view: 48.,
-    body: r#"<path fill="currentColor" d="M28 3 A21 21 0 1 0 45 30 A17 17 0 0 1 28 3 Z M35 5 Q36 12 42 13 Q36 14 35 21 Q34 14 28 13 Q34 12 35 5 Z M43 19 L44 22 L47 23 L44 24 L43 27 L42 24 L39 23 L42 22 Z"/>"#,
-};
-
 macro_rules! glyph {
-    ($name:ident, $path:literal) => {
+    ($name:ident, $view:literal, $width:literal, $path:literal) => {
         pub static $name: Icon = Icon {
-            name: concat!("minimoon-",stringify!($name)),
-            view:24.,
-            body:concat!(r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d=""#,$path,r#""/>"#),
+            name: concat!("minimoon-", stringify!($name)),
+            view: $view,
+            body: concat!(
+                r#"<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width=""#,
+                $width,
+                r#"" d=""#,
+                $path,
+                r#""/>"#
+            ),
         };
     };
 }
 
-glyph!(PLUS, "M12 4 V20 M4 12 H20");
-glyph!(COPY,"M15 6 V5 Q15 3 13 3 H5 Q3 3 3 5 V13 Q3 15 5 15 H6 M11 9 H19 Q21 9 21 11 V19 Q21 21 19 21 H11 Q9 21 9 19 V11 Q9 9 11 9 Z");
-glyph!(CHECK, "M4 12 L10 18 L21 6");
-glyph!(PAUSE, "M8 5 V19 M16 5 V19");
-glyph!(PLAY, "M6 4 L19 12 L6 20 Z");
-glyph!(REFRESH, "M21 4 V10 H15 M20 9 A8.5 8.5 0 1 0 20 16");
+glyph!(PLUS, 14., "1.9", "M7 2.2v9.6M2.2 7h9.6");
+glyph!(SETTINGS, 20., "1.7", "M3 6h7.2M14.8 6H17M3 14h2.2M9.8 14H17M10.2 6a2.3 2.3 0 1 0 4.6 0a2.3 2.3 0 1 0-4.6 0M5.2 14a2.3 2.3 0 1 0 4.6 0a2.3 2.3 0 1 0-4.6 0");
+glyph!(MUSIC, 28., "1.6", "M10 21V7l11-2.5v14M4.4 21a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0-5.6 0M15.4 18.5a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0-5.6 0");
+glyph!(VIDEO, 28., "1.6", "M6.5 7h8a3.5 3.5 0 0 1 3.5 3.5v7a3.5 3.5 0 0 1-3.5 3.5h-8A3.5 3.5 0 0 1 3 17.5v-7A3.5 3.5 0 0 1 6.5 7zM18 12.5l6-3.5v10l-6-3.5z");
+glyph!(FILM, 28., "1.9", "M7 6h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3zM9 6v16M19 6v16M4 11.3h5M4 16.7h5M19 11.3h5M19 16.7h5");
+glyph!(FOLDER, 28., "1.9", "M4 9.5a2.5 2.5 0 0 1 2.5-2.5h4.2l2.6 3h8.2a2.5 2.5 0 0 1 2.5 2.5v7a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 4 19.5z");
+glyph!(ADD_FOLDER, 28., "1.6", "M4 9.5a2.5 2.5 0 0 1 2.5-2.5h4.2l2.6 3h8.2a2.5 2.5 0 0 1 2.5 2.5v7a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 4 19.5zM14 13v6M11 16h6");
 glyph!(
-    WARNING,
-    "M10.3 4 Q12 1 13.7 4 L22 18 Q23.5 21 20 21 H4 Q0.5 21 2 18 Z M12 9 V13 M12 17 V17.2"
+    TV,
+    28.,
+    "1.9",
+    "M6 6h16a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3zM10 24h8"
+);
+glyph!(
+    TABLET,
+    28.,
+    "1.9",
+    "M9 3h10a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3zM13 21.5h2"
 );
 glyph!(
     PHONE,
-    "M8 2H16Q18 2 18 4V20Q18 22 16 22H8Q6 22 6 20V4Q6 2 8 2ZM12 18V18.3"
+    28.,
+    "1.9",
+    "M11 3h6a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3h-6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3zM13 6.5h2"
 );
-glyph!(
-    EDIT,
-    "M3 21L4 16L17 3Q18 2 19 3L21 5Q22 6 21 7L8 20ZM15 5L19 9"
-);
-glyph!(DOWN, "M5 9L12 16L19 9");
-glyph!(CLOSE, "M6 6L18 18M18 6L6 18");
+
 pub static DOTS: Icon = Icon {
-    name: "minimoon-actions",
-    view: 24.,
-    body: r#"<g fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></g>"#,
+    name: "minimoon-options",
+    view: 18.,
+    body: r#"<g fill="currentColor"><circle cx="3.5" cy="9" r="1.6"/><circle cx="9" cy="9" r="1.6"/><circle cx="14.5" cy="9" r="1.6"/></g>"#,
 };
 
-// Rune samples this icon independently, without rebuilding the library on every beat.
+// Rune samples this icon independently, without rebuilding the window on every beat.
 pub static METER: Icon = Icon {
     name: "minimoon-meter",
-    view: 18.,
-    body: r#"<g fill="currentColor" transform="translate(0 17) scale(1 -1)">
-<rect x="0" y="0" width="3" height="6" rx="1.5"><animate attributeName="height" values="6;9;15;7;6" dur="0.8s" repeatCount="indefinite"/></rect>
-<rect x="5" y="0" width="3" height="9" rx="1.5"><animate attributeName="height" values="9;15;7;6;9" dur="0.8s" repeatCount="indefinite"/></rect>
-<rect x="10" y="0" width="3" height="15" rx="1.5"><animate attributeName="height" values="15;7;6;9;15" dur="0.8s" repeatCount="indefinite"/></rect>
-<rect x="15" y="0" width="3" height="7" rx="1.5"><animate attributeName="height" values="7;6;9;15;7" dur="0.8s" repeatCount="indefinite"/></rect>
+    view: 11.,
+    body: r#"<g fill="currentColor" transform="translate(0 11) scale(1 -1)">
+<rect x="0" y="0" width="2.5" height="5" rx="1"><animate attributeName="height" values="5;11;3.5;8;5" dur="1.1s" repeatCount="indefinite"/></rect>
+<rect x="4" y="0" width="2.5" height="11" rx="1"><animate attributeName="height" values="11;4;9;3.5;11" dur="1.1s" repeatCount="indefinite"/></rect>
+<rect x="8" y="0" width="2.5" height="7" rx="1"><animate attributeName="height" values="7;3.5;11;6;7" dur="1.1s" repeatCount="indefinite"/></rect>
 </g>"#,
 };

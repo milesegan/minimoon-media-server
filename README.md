@@ -11,7 +11,7 @@ computer, and the server never writes to them.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/minimoon-dark.png">
-    <img src="docs/minimoon-light.png" width="640" alt="MiniMoon Media Server sharing Music and Films, with one active stream and a pairing request from Kitchen">
+    <img src="docs/minimoon-light.png" width="816" alt="MiniMoon Media Server sharing three folders, each with its song and video counts, with a code for a new device called Kitchen">
   </picture>
 </p>
 
@@ -20,18 +20,29 @@ computer, and the server never writes to them.
 1. **Install and open MiniMoon Media Server.** On macOS, open the DMG and drag the
    app to Applications. The same download works on Apple silicon and Intel Macs.
    On 64-bit Windows, run the setup executable.
-2. **Choose who can connect.** By default, any device on your local network can
-   access shared files without an account. Turn on **Require a pairing code** to
-   approve new devices with a six-digit code.
-3. **Select Add Folder…** and choose a folder. Once the first scan finishes,
-   the server shares files in that folder and its subfolders, including files
-   other than music and video. It skips hidden files and symbolic links.
+2. **Choose what to share.** The app offers your own music and video folders. You
+   can also choose another folder or drop one in the window. Once the first scan
+   finishes, the server shares files in that folder and its subfolders, including
+   files other than music and video. It skips hidden files and symbolic links.
+3. **Choose who can connect.** By default, any device on your local network can
+   access shared files without an account. Select **Only devices I approve** to
+   give each new device a six-digit code. You can change this later with
+   **Ask new devices for a code**.
 4. **Connect from MiniMoon or Matinee** on the same network. Select the server
-   by name. If pairing is on, enter the code shown on your computer.
+   by name. If the server asks for a code, enter the one shown on your computer.
 
-You can pause sharing, rename the server, revoke a device or keep the computer
-awake from the same window. On macOS and Windows, the server already prevents
+The window shows your folders, your devices and what they're playing. You can
+pause sharing, or select **…** to rename, rescan or stop sharing a folder and to
+disconnect a device. **Settings** has the server's name, its address, starting
+at login and never sleeping. On macOS and Windows, the server already prevents
 idle sleep during playback and for ten minutes afterward.
+
+Closing the window keeps the server running, with an icon in the menu bar on macOS
+or the notification area on Windows and Linux. The icon shows what's playing and
+any code that's waiting. Select **Quit** there to stop the server. If your Linux
+desktop has no notification area, closing the window quits the app.
+
+If another app uses the server's port, the app offers a free one and remembers it.
 
 ### Updates
 
@@ -68,7 +79,7 @@ Press Ctrl+C to stop the server.
 | `--name <name>` | Save the name devices see. Defaults to the computer's host name. |
 | `--pairing` | Require a code for new devices. This setting is saved. |
 | `--open` | Allow any device on the network to connect. This setting is saved. |
-| `--port <port>` | Listen on a different port. The default is `41325`. |
+| `--port <port>` | Listen on a different port. The default is the one saved in the desktop app, or `41325`. |
 | `--bind <address>` | Listen on one IP address. Defaults to all IPv4 interfaces. |
 | `--no-bonjour` | Disable Bonjour discovery via `_mmserver._tcp`. |
 | `--data-dir <dir>` | Choose where to store settings, the index and cached artwork. |

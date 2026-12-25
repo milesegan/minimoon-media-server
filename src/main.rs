@@ -496,6 +496,9 @@ mod tests {
             scan_errors: Vec::new(),
             failed_scans: 0,
             files: 0,
+            songs: 0,
+            videos: 0,
+            changes: 0,
             temporary_failures: 0,
             unreadable: 0,
         }

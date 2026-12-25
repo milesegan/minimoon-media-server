@@ -115,6 +115,9 @@ pub struct Settings {
     /// "Keep this computer awake while sharing".
     #[serde(default)]
     pub keep_awake: bool,
+    /// The port to listen on, once the user has moved off the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 impl Settings {
@@ -130,12 +133,19 @@ impl Settings {
             auth: AuthMode::None,
             pairing: PairingSettings::default(),
             keep_awake: false,
+            port: None,
         }
     }
 
     /// The settings file inside a data directory.
     pub fn path_in(data_dir: &Path) -> PathBuf {
         data_dir.join("settings.json")
+    }
+
+    /// The settings in a data directory, if it has readable ones. Never writes, so it's safe
+    /// while another server may be using the directory.
+    pub fn peek(data_dir: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(Self::path_in(data_dir)).ok()?).ok()
     }
 
     /// Loads the settings, creating and saving fresh ones when there are none yet.

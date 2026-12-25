@@ -339,6 +339,7 @@ pub async fn signed_content(
     State(state): State<AppState>,
     Path(id): Path<String>,
     RawQuery(query): RawQuery,
+    peer: super::Peer,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
@@ -347,10 +348,14 @@ pub async fn signed_content(
         return error(StatusCode::NOT_FOUND, "not_found", "no such item");
     };
     let head = method == Method::HEAD;
+    let mut viewer = super::content::Viewer {
+        client: None,
+        address: super::address(peer),
+    };
     if published.auth.mode != crate::settings::AuthMode::Pairing {
         // Pairing is off: the server ignores tokens and signatures.
         drop(published);
-        return super::content::serve(&state, &item, &headers, head, None).await;
+        return super::content::serve(&state, &item, &headers, head, viewer).await;
     }
     let params: HashMap<String, String> = query
         .as_deref()
@@ -412,7 +417,8 @@ pub async fn signed_content(
         return error(StatusCode::UNAUTHORIZED, "url_expired", "the URL expired");
     }
     drop(published);
-    super::content::serve(&state, &item, &headers, head, Some(client.clone())).await
+    viewer.client = Some(client.clone());
+    super::content::serve(&state, &item, &headers, head, viewer).await
 }
 
 #[cfg(test)]

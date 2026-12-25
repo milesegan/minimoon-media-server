@@ -78,16 +78,15 @@ async fn available() -> Result<Option<Offer>> {
 pub fn check(ui: AppHandle<State>, manual: bool) {
     tokio::spawn(async move {
         let result = available().await;
-        ui.update(move |s, tx| {
+        ui.update(move |s, _| {
             s.checking = false;
             s.update = None;
             match result {
                 Ok(Some(version)) => s.update = Some(version),
                 Ok(None) if manual => s.message = Some(current().up_to_date().into()),
                 Err(e) if manual => s.error = Some(current().check_updates_failed(&e)),
-                _ => return,
+                _ => {}
             }
-            tx.scroll_into_view("notice");
         });
     });
 }

@@ -14,14 +14,15 @@ self-update = ["dep:self_update", "dep:base64", "dep:winreg"]
 base64 = { version = "0.23", optional = true }
 self_update = { version = "1.4", optional = true, default-features = false, features = ["github", "reqwest", "native-tls", "compression-tar-gz", "signatures"] }
 anyhow = "1"
+dirs = "7"
 minimoon-media-server = { path = ".." }
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 semver = "1"
-time = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
@@ -30,6 +31,7 @@ core-foundation = "0.10"
 winreg = { version = "0.56", optional = true }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"
 flate2 = "1"
 tar = "0.4"

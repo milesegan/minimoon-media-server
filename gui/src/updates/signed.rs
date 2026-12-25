@@ -145,7 +145,7 @@ pub fn start(ui: AppHandle<State>, version: Version) {
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r);
-        ui.update(move |s, tx| {
+        ui.update(move |s, _| {
             if let Some(offer) = &mut s.update {
                 offer.phase = match result {
                     Ok(()) => Phase::Installed,
@@ -155,7 +155,6 @@ pub fn start(ui: AppHandle<State>, version: Version) {
                     }
                 };
             }
-            tx.scroll_into_view("notice");
         });
     });
 }

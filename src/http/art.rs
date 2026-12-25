@@ -10,7 +10,7 @@ use super::content::content_etag;
 use super::{error, AppState};
 use crate::model::Picture;
 use crate::published::ServedItem;
-use crate::reader::{self, ItemKind};
+use crate::reader::{self, FileType, ItemKind};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// The resized-image cache, inside the server's data directory.
+pub(crate) const CACHE_DIR: &str = "art-cache";
 /// Bumped whenever resizing changes, so cached images are made again.
 const RESIZER_VERSION: u32 = 1;
 /// The largest `maxSize` accepted.
@@ -132,7 +134,7 @@ pub async fn art(
 
     let Some(max_size) = max_size else {
         if is_image {
-            return super::content::serve(state, item, headers, head, None).await;
+            return super::content::serve(state, item, headers, head, Default::default()).await;
         }
         let etag = format!("\"{}-art\"", content.trim_matches('"'));
         if none_match(headers, &etag) {
@@ -165,30 +167,12 @@ pub async fn art(
         return bytes_response(headers, &etag, source.mtime, "", Vec::new(), head);
     }
     let cache_dir = state.art_cache_dir.clone();
-    let key = cache_key(id, &content, max_size);
-    let reader = file_type.reader;
     let path = source.path.clone();
-    let resized = blocking(move || -> Option<Vec<u8>> {
-        let cached = cache_dir.join(format!("{key}.jpg"));
-        if let Ok(bytes) = std::fs::read(&cached) {
-            return Some(bytes);
-        }
-        let picture = if is_image {
-            Picture {
-                data: std::fs::read(&path).ok()?,
-                mime: String::new(),
-            }
-        } else {
-            reader::read_art(&path, reader).ok()??
-        };
-        let jpeg = resize(&picture.data, max_size)?;
-        if crate::settings::write_atomically(&cached, &jpeg).is_ok() && trim_due() {
-            trim_cache(&cache_dir);
-        }
-        Some(jpeg)
-    })
-    .await
-    .flatten();
+    let id = id.to_owned();
+    let resized =
+        blocking(move || cached_or_resized(&cache_dir, &path, file_type, &id, &content, max_size))
+            .await
+            .flatten();
     match resized {
         Some(jpeg) => bytes_response(headers, &etag, source.mtime, "image/jpeg", jpeg, head),
         None => error(
@@ -197,6 +181,55 @@ pub async fn art(
             "this item has no art to resize",
         ),
     }
+}
+
+/// An item's art as a JPEG that fits within `max_size` pixels, from the cache when it's there.
+fn cached_or_resized(
+    cache_dir: &Path,
+    path: &Path,
+    file_type: FileType,
+    id: &str,
+    content_etag: &str,
+    max_size: u32,
+) -> Option<Vec<u8>> {
+    let key = cache_key(id, content_etag, max_size);
+    let cached = cache_dir.join(format!("{key}.jpg"));
+    if let Ok(bytes) = std::fs::read(&cached) {
+        return Some(bytes);
+    }
+    let picture = if file_type.kind == ItemKind::Image {
+        Picture {
+            data: std::fs::read(path).ok()?,
+            mime: String::new(),
+        }
+    } else {
+        reader::read_art(path, file_type.reader).ok()??
+    };
+    let jpeg = resize(&picture.data, max_size)?;
+    if crate::settings::write_atomically(&cached, &jpeg).is_ok() && trim_due() {
+        trim_cache(cache_dir);
+    }
+    Some(jpeg)
+}
+
+/// The same JPEG `/art?maxSize=N` answers with, for the desktop app. Blocks.
+pub(crate) fn thumbnail(
+    cache_dir: &Path,
+    root: &Path,
+    id: &str,
+    relative: &str,
+    rev: u64,
+    max_size: u32,
+) -> Option<Vec<u8>> {
+    let source = stat(crate::scan::resolve(root, relative)?)?;
+    cached_or_resized(
+        cache_dir,
+        &source.path,
+        reader::file_type(crate::scan::split_name(relative)),
+        id,
+        &content_etag(source.size, source.mtime_ns, rev),
+        max_size,
+    )
 }
 
 fn cache_key(id: &str, content_etag: &str, max_size: u32) -> String {

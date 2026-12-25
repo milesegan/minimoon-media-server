@@ -12,6 +12,7 @@ use super::conditional::{if_range_allows, none_match, parse_range, RangeRequest}
 use super::{error, AppState};
 use crate::library::WriteLog;
 use crate::published::{PublishedFolder, ServedItem};
+use crate::reader::{file_type, ItemKind};
 use crate::scan;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -19,20 +20,49 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 /// Bytes read from disk per chunk.
 const CHUNK: usize = 256 * 1024;
+/// Players fetch a file in several requests. A device still counts as playing an item this long
+/// after its last response ended, so what's shown doesn't flicker between them.
+const PLAYING_GRACE: Duration = Duration::from_secs(10);
+
+/// Who asked for a file: the paired device's client id, or only an address in open mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Viewer {
+    pub client: Option<String>,
+    pub address: Option<IpAddr>,
+}
+
+impl Viewer {
+    /// A paired device may use several addresses, such as when it hands a signed URL to a TV.
+    fn is(&self, other: &Self) -> bool {
+        self.client == other.client && (self.client.is_some() || self.address == other.address)
+    }
+}
+
+/// An audio or video item a device is streaming.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Playing {
+    pub viewer: Viewer,
+    pub folder: Uuid,
+    pub path: Arc<str>,
+}
 
 /// Content responses and event streams open now, so revoking a device or pausing the server
 /// closes them (spec §4), and the sleep assertion knows when something is playing (spec §8).
 pub struct Downloads {
     next: AtomicU64,
     active: Mutex<HashMap<u64, Open>>,
+    /// What each device last finished streaming, for [`PLAYING_GRACE`].
+    recent: Mutex<Vec<(Instant, Playing)>>,
     activity: Arc<crate::sleep::Activity>,
 }
 
@@ -41,6 +71,7 @@ struct Open {
     token: CancellationToken,
     /// A content download, which keeps the host awake, rather than an event stream.
     download: bool,
+    playing: Option<Playing>,
 }
 
 impl Downloads {
@@ -48,20 +79,32 @@ impl Downloads {
         Self {
             next: AtomicU64::new(0),
             active: Mutex::new(HashMap::new()),
+            recent: Mutex::new(Vec::new()),
             activity,
         }
     }
 
-    fn start(self: &Arc<Self>, client: Option<String>) -> DownloadGuard {
-        self.register(client, true)
+    fn start(self: &Arc<Self>, viewer: Viewer, item: &ServedItem) -> DownloadGuard {
+        let kind = file_type(scan::split_name(&item.path)).kind;
+        let playing = matches!(kind, ItemKind::Audio | ItemKind::Video).then(|| Playing {
+            viewer: viewer.clone(),
+            folder: item.folder,
+            path: item.path.clone(),
+        });
+        self.register(viewer.client, true, playing)
     }
 
     /// Registers an event stream, closed like a download but not keeping the host awake.
     pub fn start_stream(self: &Arc<Self>, client: Option<String>) -> DownloadGuard {
-        self.register(client, false)
+        self.register(client, false, None)
     }
 
-    fn register(self: &Arc<Self>, client: Option<String>, download: bool) -> DownloadGuard {
+    fn register(
+        self: &Arc<Self>,
+        client: Option<String>,
+        download: bool,
+        playing: Option<Playing>,
+    ) -> DownloadGuard {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
         self.active
@@ -73,6 +116,7 @@ impl Downloads {
                     client,
                     token: token.clone(),
                     download,
+                    playing,
                 },
             );
         if download {
@@ -96,6 +140,11 @@ impl Downloads {
                 count += open.download as usize;
             }
         }
+        drop(active);
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, item)| item.viewer.client.as_deref() != Some(client));
         count
     }
 
@@ -109,6 +158,37 @@ impl Downloads {
         {
             open.token.cancel();
         }
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// What each device is playing, at most one item a device. A player may open the next item
+    /// before the current one ends, so the item opened first wins.
+    pub fn playing(&self) -> Vec<Playing> {
+        let mut open: Vec<(u64, Playing)> = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, open)| !open.token.is_cancelled())
+            .filter_map(|(id, open)| Some((*id, open.playing.clone()?)))
+            .collect();
+        open.sort_by_key(|(id, _)| *id);
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|(ended, _)| ended.elapsed() < PLAYING_GRACE);
+        let mut playing: Vec<Playing> = Vec::new();
+        for item in open
+            .into_iter()
+            .map(|(_, item)| item)
+            .chain(recent.iter().rev().map(|(_, item)| item.clone()))
+        {
+            if !playing.iter().any(|p| p.viewer.is(&item.viewer)) {
+                playing.push(item);
+            }
+        }
+        playing
     }
 
     /// Content downloads open now.
@@ -138,11 +218,27 @@ impl DownloadGuard {
 
 impl Drop for DownloadGuard {
     fn drop(&mut self) {
-        self.downloads
+        // Held across the move, so `playing` never misses the item in between.
+        let mut recent = self
+            .downloads
+            .recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let open = self
+            .downloads
             .active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
+        // A cancelled response belongs to a revoked device or a paused server.
+        if let Some(playing) = open
+            .filter(|open| !open.token.is_cancelled())
+            .and_then(|open| open.playing)
+        {
+            recent.retain(|(_, item)| !item.viewer.is(&playing.viewer));
+            recent.push((Instant::now(), playing));
+        }
+        drop(recent);
         if self.download {
             self.downloads.activity.finished();
         }
@@ -202,7 +298,7 @@ pub async fn serve(
     item: &ServedItem,
     headers: &HeaderMap,
     head: bool,
-    client: Option<String>,
+    viewer: Viewer,
 ) -> Response {
     let published = state.published();
     let folder = published.folder(item.folder);
@@ -272,7 +368,8 @@ pub async fn serve(
         return response;
     }
 
-    let guard = state.downloads.start(client.clone());
+    let client = viewer.client.clone();
+    let guard = state.downloads.start(viewer, item);
     // A revocation between the auth check and registering would have missed this download;
     // check again now that revoking would cancel it.
     if let Err(response) = still_paired(state, client.as_deref()) {
@@ -414,4 +511,20 @@ pub fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paired_device_is_one_device_at_any_address() {
+        let viewer = |client: Option<&str>, last| Viewer {
+            client: client.map(str::to_owned),
+            address: Some([192, 168, 1, last].into()),
+        };
+        assert!(viewer(Some("a"), 2).is(&viewer(Some("a"), 3)));
+        assert!(!viewer(Some("a"), 2).is(&viewer(Some("b"), 2)));
+        assert!(!viewer(None, 2).is(&viewer(None, 3)));
+    }
 }

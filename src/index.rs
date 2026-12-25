@@ -227,6 +227,16 @@ impl IndexStore {
         })
     }
 
+    /// One file's metadata, as the JSON merged into its item.
+    pub(crate) fn metadata(&self, folder: Uuid, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT meta FROM files WHERE folder = ?1 AND path = ?2")?
+            .query_row([folder.to_string().as_str(), path], |row| row.get(0))
+            .optional()?
+            .flatten())
+    }
+
     /// SQLite's binary path order matches the snapshot's. Borrow one row at a time.
     pub(crate) fn visit_metadata(
         &self,
