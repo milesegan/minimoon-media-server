@@ -1780,6 +1780,7 @@ mod tests {
         let (mut state, _) = sample();
         state.height_limit += DRAG_HEIGHT;
         let v = state.server.as_mut().unwrap();
+        v.address = Some("http://192.168.1.20:41325".into());
         v.folders = vec![
             SharedFolderStatus {
                 files: 634,
@@ -1796,7 +1797,11 @@ mod tests {
             },
         ];
         v.streams = 1;
-        v.devices.push(phone("phone"));
+        v.devices
+            .push(minimoon_media_server::settings::PairedDevice {
+                paired_at: 1_775_822_400_000,
+                ..phone("phone")
+            });
         state.pair(request());
         let dark = std::env::var_os("MINIMOON_SNAP_DARK").is_some();
         let name = if dark {

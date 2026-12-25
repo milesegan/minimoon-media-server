@@ -4,6 +4,13 @@ The LAN media server behind the MiniMoon and Matinee apps. It shares folders of 
 video with devices on the same network over the MiniMoon Media Protocol (MMP) v1, specified in
 [docs/minimoon-media-protocol-v1.md](docs/minimoon-media-protocol-v1.md).
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/minimoon-dark.png">
+    <img src="docs/minimoon-light.png" width="640" alt="MiniMoon Media Server sharing Music and Films, with one active stream and a pairing request from Kitchen">
+  </picture>
+</p>
+
 - **One index, one request.** Clients download the whole index of every shared folder, with a
   weak ETag and `304 Not Modified`, and keep a local copy.
 - **Facts, not interpretation.** Tags are read with a copy of the apps' own tag reader, and
