@@ -1,5 +1,0 @@
-dist
-pnpm-lock.yaml
-src-tauri/gen
-src-tauri/target
-src/backend/bindings

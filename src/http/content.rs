@@ -211,6 +211,7 @@ pub async fn serve(
         Err(response) => return response,
     };
     let root = folder.map(|folder| folder.root.clone()).unwrap_or_default();
+    drop(published);
     let relative = item.path.clone();
     let opened = match tokio::task::spawn_blocking(move || open(root, relative, path)).await {
         Ok(Ok(opened)) => opened,
@@ -218,7 +219,9 @@ pub async fn serve(
     };
     let etag = content_etag(opened.size, opened.mtime_ns, item.rev);
     let last_modified = httpdate::fmt_http_date(opened.mtime);
-    let content_type = item.mime.unwrap_or("application/octet-stream");
+    let content_type = crate::reader::file_type(crate::scan::split_name(&item.path))
+        .mime
+        .unwrap_or("application/octet-stream");
 
     let mut response_headers = HeaderMap::new();
     response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));

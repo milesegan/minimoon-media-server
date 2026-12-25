@@ -119,8 +119,7 @@ pub async fn art(
         Ok(size) => size,
         Err(response) => return response,
     };
-    let published = state.published();
-    let path = match super::content::locate(item, published.folder(item.folder)) {
+    let path = match super::content::locate(item, state.published().folder(item.folder)) {
         Ok(path) => path,
         Err(response) => return response,
     };
@@ -128,7 +127,8 @@ pub async fn art(
         return error(StatusCode::NOT_FOUND, "not_found", "no such item");
     };
     let content = content_etag(source.size, source.mtime_ns, item.rev);
-    let is_image = reader::file_type(crate::scan::split_name(&item.path)).kind == ItemKind::Image;
+    let file_type = reader::file_type(crate::scan::split_name(&item.path));
+    let is_image = file_type.kind == ItemKind::Image;
 
     let Some(max_size) = max_size else {
         if is_image {
@@ -138,7 +138,7 @@ pub async fn art(
         if none_match(headers, &etag) {
             return bytes_response(headers, &etag, source.mtime, "", Vec::new(), head);
         }
-        let reader = item.reader;
+        let reader = file_type.reader;
         let path = source.path.clone();
         return match blocking(move || reader::read_art(&path, reader)).await {
             Some(Ok(Some(picture))) => bytes_response(
@@ -166,7 +166,7 @@ pub async fn art(
     }
     let cache_dir = state.art_cache_dir.clone();
     let key = cache_key(id, &content, max_size);
-    let reader = item.reader;
+    let reader = file_type.reader;
     let path = source.path.clone();
     let resized = blocking(move || -> Option<Vec<u8>> {
         let cached = cache_dir.join(format!("{key}.jpg"));
@@ -265,8 +265,7 @@ pub async fn lyrics(
     headers: &HeaderMap,
     head: bool,
 ) -> Response {
-    let published = state.published();
-    let path = match super::content::locate(item, published.folder(item.folder)) {
+    let path = match super::content::locate(item, state.published().folder(item.folder)) {
         Ok(path) => path,
         Err(response) => return response,
     };
@@ -275,7 +274,7 @@ pub async fn lyrics(
     };
     let content = content_etag(source.size, source.mtime_ns, item.rev);
     let etag = format!("\"{}-lyrics\"", content.trim_matches('"'));
-    let reader = item.reader;
+    let reader = crate::reader::file_type(crate::scan::split_name(&item.path)).reader;
     let path = source.path.clone();
     match blocking(move || reader::read_lyrics(&path, reader)).await {
         Some(Ok(Some(text))) => bytes_response(

@@ -32,7 +32,10 @@ pub fn folder_id(folder: Uuid, path: &str) -> String {
 
 /// A weak ETag derived from a hash of a body's contents, never from a counter (spec §5).
 pub fn weak_etag(body: &[u8]) -> String {
-    let digest = Sha256::digest(body);
+    digest_etag(&Sha256::digest(body))
+}
+
+pub(crate) fn digest_etag(digest: &[u8]) -> String {
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("W/\"{hex}\"")
 }
