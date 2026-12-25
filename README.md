@@ -73,6 +73,13 @@ blood build minimoon.app.main
 ./app
 ```
 
+Or build a packaged macOS `.app` bundle (and optional `.dmg`):
+
+```sh
+./scripts/bundle-macos.sh          # -> build/MiniMoon Media Server.app
+./scripts/bundle-macos.sh --dmg    # also creates build/MiniMoon-Media-Server-<version>.dmg
+```
+
 It accepts `--data-dir <dir>` and `--port <port>` and shares the same data directory as the CLI
 by default, so don't run both against the same data directory simultaneously.
 
