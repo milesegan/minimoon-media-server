@@ -396,3 +396,59 @@ test "live HTTP pairing flow, signed content URLs, and device revocation" {
         }
     }
 }
+
+test "server shuts down promptly even with an open idle HTTP/1.1 keep-alive connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-ka-data-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+
+        // Open a keep-alive TCP client and leave it open across shutdown
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            let port = handle.wait_until_listening(5_000_000_000).unwrap_or(0)
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+            let cfd_res = try std.sys.Net.connect(addr, .None)
+            match move cfd_res {
+                .Ok(cfd) => {
+                    let _ = try std.sys.Net.send(cfd, std.bytes.of_str("GET /v1/server HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"))
+                    let tmp = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(cfd, mut tmp, 4096)
+
+                    // Shut down while `cfd` is STILL open and idle
+                    let t0 = std.sys.Clock.now()
+                    handle.shutdown()
+                    let _ = std.tasks.Task.join_ok(move t_srv)
+                    let elapsed_ns = std.sys.Clock.now() - t0
+                    std.sys.Net.close_quiet(move cfd)
+                    assert port > 0
+                    assert elapsed_ns < 2_000_000_000u64
+                }
+                .Err(_) => {
+                    handle.shutdown()
+                    let _ = std.tasks.Task.join_ok(move t_srv)
+                    assert false
+                }
+            }
+        }
+    }
+}

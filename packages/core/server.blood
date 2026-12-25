@@ -444,6 +444,9 @@ priv fn run_http_loop(
                     }
                 }
             }
+            // Release the listening socket immediately so the port is freed before workers finish draining
+            std.sys.Net.close_quiet(move listener)
+            control.with_mutex { mut c => c.listening_port = .None }
             // Cancel open transfers and close the channel so all workers exit cleanly
             ctx.transfers.with_mutex { mut r => r.cancel_all() }
             std.sync.Channel.close(conn_ch)
@@ -454,8 +457,6 @@ priv fn run_http_loop(
             std.sys.Net.close_quiet(move fd_drop)
             HttpContext.release(move ctx_drop)
         }
-        std.sys.Net.close_quiet(move listener)
-        control.with_mutex { mut c => c.listening_port = .None }
     }
 }
 

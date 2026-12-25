@@ -6,6 +6,8 @@ priv const STREAM_CHUNK_BYTES: u64 = 256 * 1024
 priv const MAX_REQ_HEAD_BYTES: u64 = 64 * 1024
 priv const MAX_REQ_BODY_BYTES: u64 = 64 * 1024
 priv const SSE_KEEPALIVE_NS: u64 = 20_000_000_000u64 // 20s
+priv const IDLE_READ_TIMEOUT_NS: u64 = 30_000_000_000u64 // 30s keep-alive idle timeout
+priv const WRITE_TIMEOUT_NS: u64 = 30_000_000_000u64 // 30s write stall timeout
 
 /// Active download / SSE stream entry so device revocation or pausing closes them immediately.
 priv struct OpenTransfer {
@@ -122,23 +124,116 @@ priv struct ParsedHttpReq {
 }
 
 /// Handles one TCP client connection (HTTP/1.1 with optional keep-alive).
+/// Runs in non-blocking mode so idle keep-alive sockets and stalled transfers exit
+/// promptly when the server pauses, shuts down, or revokes a client.
 pub fn handle_http_connection(move fd: std.os.Fd, move ctx: HttpContext) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, PlatformSys } {
     defer {
         std.sys.Net.close_quiet(move fd)
         HttpContext.release(move ctx)
     }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let conn_id = ctx.transfers.with_mutex { mut r => r.register(.None, false) }
+    defer {
+        let now_ns = std.sys.Clock.now()
+        ctx.transfers.with_mutex { mut r => r.unregister(conn_id, now_ns) }
+    }
     let peer_ip = platform_peer_ip(fd)
     let buf = std.bytes.Bytes.with_capacity(4096)
 
     loop {
-        let req_opt = read_http_request(fd, mut buf)
+        if (ctx.transfers.with_mutex { r => r.is_cancelled(conn_id) }) { break }
+        let req_opt = read_http_request(fd, mut buf, ctx, conn_id)
         let .Some(req) = req_opt else { break }
         let keep = dispatch_http_request(fd, peer_ip, req, ctx)
         if !keep { break }
     }
 }
 
-priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<ParsedHttpReq> needs { std.sys.Net } {
+priv fn recv_cancellable(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    ctx: HttpContext,
+    conn_id: u64,
+    timeout_ns: u64,
+) -> Option<u64> needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        if (ctx.transfers.with_mutex { r => r.is_cancelled(conn_id) }) { return .None }
+        match try std.sys.Net.recv_upto(fd, mut buf, max_bytes) {
+            .Ok(n) => return .Some(n)
+            .Err(ioe) => {
+                if ioe.kind == .WouldBlock {
+                    if std.sys.Clock.now() >= deadline { return .None }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+priv fn send_nonblocking(fd: std.os.Fd, data: [u8], timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if data.is_empty() { return true }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while sent < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                sent += n
+                deadline = std.sys.Clock.now() + timeout_ns
+            }
+            .Err(ioe) => {
+                if ioe.kind == .WouldBlock {
+                    if std.sys.Clock.now() >= deadline { return false }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn send_cancellable(
+    fd: std.os.Fd,
+    data: [u8],
+    ctx: HttpContext,
+    transfer_id: u64,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if data.is_empty() { return true }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while sent < tx.len() {
+        if (ctx.transfers.with_mutex { r => r.is_cancelled(transfer_id) }) { return false }
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                sent += n
+                deadline = std.sys.Clock.now() + timeout_ns
+            }
+            .Err(ioe) => {
+                if ioe.kind == .WouldBlock {
+                    if std.sys.Clock.now() >= deadline { return false }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, ctx: HttpContext, conn_id: u64) -> Option<ParsedHttpReq> needs { std.sys.Net, std.sys.Clock } {
     // Wait for `\r\n\r\n`
     let hdr_end: Option<u64> = .None
     while hdr_end.is_none() {
@@ -149,7 +244,7 @@ priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<Par
             break
         }
         if view_b.len() >= MAX_REQ_HEAD_BYTES { return .None }
-        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { _ => return .None }
+        let .Some(n) = recv_cancellable(fd, mut buf, 4096, ctx, conn_id, IDLE_READ_TIMEOUT_NS) else { return .None }
         if n == 0 { return .None }
     }
     let .Some(end_pos) = hdr_end else { return .None }
@@ -195,7 +290,7 @@ priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<Par
     if content_len > MAX_REQ_BODY_BYTES { return .None }
     while buf.len() < content_len {
         let need = content_len - buf.len()
-        let n = std.sys.Net.recv_upto(fd, mut buf, if need > 4096 { 4096 } else { need }) catch { _ => return .None }
+        let .Some(n) = recv_cancellable(fd, mut buf, if need > 4096 { 4096 } else { need }, ctx, conn_id, IDLE_READ_TIMEOUT_NS) else { return .None }
         if n == 0 { return .None }
     }
     let body: Vec<u8> = []
@@ -330,7 +425,7 @@ priv fn still_paired(ctx: HttpContext, client: Option<str>) -> bool {
     false
 }
 
-priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net } {
+priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
     let pub_view = ctx.library.published()
     let paired = check_auth(pub_view, req.headers) is .Allowed(_)
     let out = std.bytes.Bytes.with_capacity(256)
@@ -371,7 +466,7 @@ priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, 
     send_response(fd, 200, [("Content-Type", "application/json"), ("Cache-Control", "no-cache")], body, head, req.keep_alive)
 }
 
-priv fn handle_index(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net } {
+priv fn handle_index(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
     let pub_view = ctx.library.published()
     if check_auth(pub_view, req.headers) is .Denied { code, message } {
         return send_error(fd, 401, code, message, req.keep_alive)
@@ -512,7 +607,7 @@ priv fn serve_content(
 
     // Send response head
     let head_bytes = format_response_head(status, resp_hdrs, length, req.keep_alive)
-    if (try std.sys.Net.send(fd, head_bytes)) is .Err(_) {
+    if !send_cancellable(fd, head_bytes, ctx, transfer_id, WRITE_TIMEOUT_NS) {
         return false
     }
 
@@ -538,7 +633,7 @@ priv fn serve_content(
                 return false
             }
         }
-        if (try std.sys.Net.send(fd, chunk)) is .Err(_) {
+        if !send_cancellable(fd, chunk, ctx, transfer_id, WRITE_TIMEOUT_NS) {
             return false
         }
     }
@@ -598,7 +693,7 @@ priv fn handle_item_art(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpCon
     send_response(fd, 200, [("ETag", resized_etag), ("Last-Modified", last_mod), ("Content-Type", "image/jpeg")], jpeg, head, req.keep_alive)
 }
 
-priv fn handle_item_lyrics(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs } {
+priv fn handle_item_lyrics(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let pub_view = ctx.library.published()
     if check_auth(pub_view, req.headers) is .Denied { code, message } {
         return send_error(fd, 401, code, message, req.keep_alive)
@@ -816,7 +911,7 @@ priv fn handle_events(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext) needs
         return
     }
     let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-    if (try std.sys.Net.send(fd, sse_head)) is .Err(_) { return }
+    if !send_cancellable(fd, std.bytes.of_str(sse_head), ctx, stream_id, WRITE_TIMEOUT_NS) { return }
 
     let cursor = ctx.library.event_cursor()
     let last_ping = std.sys.Clock.now()
@@ -826,17 +921,17 @@ priv fn handle_events(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext) needs
         let (next_cur, lagged, events) = ctx.library.poll_events(cursor)
         cursor = next_cur
         if lagged {
-            if (try std.sys.Net.send(fd, "event: shared-folders-changed\ndata: {}\n\n")) is .Err(_) { break }
+            if !send_cancellable(fd, std.bytes.of_str("event: shared-folders-changed\ndata: {}\n\n"), ctx, stream_id, WRITE_TIMEOUT_NS) { break }
             last_ping = std.sys.Clock.now()
         }
         for ev in events {
             let frame = format_sse_event(ev)
-            if (try std.sys.Net.send(fd, frame)) is .Err(_) { return }
+            if !send_cancellable(fd, std.bytes.of_str(frame), ctx, stream_id, WRITE_TIMEOUT_NS) { return }
             last_ping = std.sys.Clock.now()
         }
         let now_ns = std.sys.Clock.now()
         if now_ns >= last_ping && (now_ns - last_ping) >= SSE_KEEPALIVE_NS {
-            if (try std.sys.Net.send(fd, ": keep-alive\n\n")) is .Err(_) { break }
+            if !send_cancellable(fd, std.bytes.of_str(": keep-alive\n\n"), ctx, stream_id, WRITE_TIMEOUT_NS) { break }
             last_ping = now_ns
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
@@ -890,12 +985,12 @@ priv fn error_json_bytes(code: str, message: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn send_error(fd: std.os.Fd, status: u16, code: str, message: str, keep_alive: bool) -> bool needs { std.sys.Net } {
+priv fn send_error(fd: std.os.Fd, status: u16, code: str, message: str, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
     let body = error_json_bytes(code, message)
     send_response(fd, status, [("Content-Type", "application/json")], body, false, keep_alive)
 }
 
-priv fn send_response(fd: std.os.Fd, status: u16, headers: [(str, str)], body: [u8], head: bool, keep_alive: bool) -> bool needs { std.sys.Net } {
+priv fn send_response(fd: std.os.Fd, status: u16, headers: [(str, str)], body: [u8], head: bool, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
     send_response_with_len(fd, status, headers, body.len(), body, head, keep_alive)
 }
 
@@ -907,11 +1002,11 @@ priv fn send_response_with_len(
     body: [u8],
     head: bool,
     keep_alive: bool,
-) -> bool needs { std.sys.Net } {
+) -> bool needs { std.sys.Net, std.sys.Clock } {
     let head_bytes = format_response_head(status, headers, content_len, keep_alive)
-    if (try std.sys.Net.send(fd, head_bytes)) is .Err(_) { return false }
+    if !send_nonblocking(fd, head_bytes, WRITE_TIMEOUT_NS) { return false }
     if !head && !body.is_empty() {
-        if (try std.sys.Net.send(fd, body)) is .Err(_) { return false }
+        if !send_nonblocking(fd, body, WRITE_TIMEOUT_NS) { return false }
     }
     keep_alive
 }
