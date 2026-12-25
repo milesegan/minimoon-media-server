@@ -51,6 +51,63 @@ struct Listener {
     task: JoinHandle<()>,
 }
 
+impl Listener {
+    fn start(tcp: tokio::net::TcpListener, address: SocketAddr, state: AppState) -> Self {
+        let (shutdown, shutdown_rx) = oneshot::channel::<()>();
+        let app = router(state);
+        let task = tokio::spawn(async move {
+            let serve = axum::serve(tcp, app.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                });
+            if let Err(error) = serve.await {
+                tracing::error!("HTTP server stopped: {error}");
+            }
+        });
+        Self {
+            address,
+            shutdown,
+            task,
+        }
+    }
+}
+
+/// Context on a failed TCP bind, distinct from I/O errors opening the library.
+#[derive(Clone, Copy, Debug)]
+pub struct BindError {
+    pub port: u16,
+    pub kind: std::io::ErrorKind,
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "can't listen on port {}", self.port)
+    }
+}
+
+async fn bind_listener(options: &ServerOptions) -> Result<(tokio::net::TcpListener, SocketAddr)> {
+    let bind = SocketAddr::from((options.bind, options.port));
+    let mut attempts = 0;
+    let tcp = loop {
+        match tokio::net::TcpListener::bind(bind).await {
+            Ok(tcp) => break tcp,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempts < 50 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => {
+                let failure = BindError {
+                    port: bind.port(),
+                    kind: error.kind(),
+                };
+                return Err(error).context(failure);
+            }
+        }
+    };
+    let address = tcp.local_addr()?;
+    Ok((tcp, address))
+}
+
 /// A running media server.
 pub struct MediaServer {
     library: Arc<Library>,
@@ -65,6 +122,8 @@ pub struct MediaServer {
 impl MediaServer {
     /// Starts the library, the listener, Bonjour and the sleep thread.
     pub async fn start(options: ServerOptions) -> Result<Self> {
+        // Reserve the port before touching a potentially shared index or starting workers.
+        let (tcp, address) = bind_listener(&options).await?;
         let library_options = options.library.clone();
         let library =
             Arc::new(tokio::task::spawn_blocking(move || Library::start(library_options)).await??);
@@ -81,16 +140,17 @@ impl MediaServer {
             art_cache_dir: library.data_dir().join("art-cache"),
             software_version: options.software_version.clone(),
         };
+        let listener = Listener::start(tcp, address, state.clone());
         let server = Self {
             library,
             state,
             options,
-            listener: tokio::sync::Mutex::new(None),
+            listener: tokio::sync::Mutex::new(Some(listener)),
             advertiser: Mutex::new(None),
             activity,
             sleep_stop,
         };
-        server.listen().await?;
+        server.readvertise();
         Ok(server)
     }
 
@@ -99,38 +159,8 @@ impl MediaServer {
         if listener.is_some() {
             return Ok(());
         }
-        let bind = SocketAddr::from((self.options.bind, self.options.port));
-        let mut attempts = 0;
-        let tcp = loop {
-            match tokio::net::TcpListener::bind(bind).await {
-                Ok(tcp) => break tcp,
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempts < 50 => {
-                    attempts += 1;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("can't listen on port {}", bind.port()))
-                }
-            }
-        };
-        let address = tcp.local_addr()?;
-        let (shutdown, shutdown_rx) = oneshot::channel::<()>();
-        let app = router(self.state.clone());
-        let task = tokio::spawn(async move {
-            let serve = axum::serve(tcp, app.into_make_service_with_connect_info::<SocketAddr>())
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                });
-            if let Err(error) = serve.await {
-                tracing::error!("HTTP server stopped: {error}");
-            }
-        });
-        *listener = Some(Listener {
-            address,
-            shutdown,
-            task,
-        });
+        let (tcp, address) = bind_listener(&self.options).await?;
+        *listener = Some(Listener::start(tcp, address, self.state.clone()));
         drop(listener);
         self.readvertise();
         Ok(())
