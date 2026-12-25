@@ -3,7 +3,7 @@
 //!
 //! A driver thread owns the scanning state machine. Walks and metadata reads run on worker
 //! threads and report back over a channel, so the shared state is locked only for quick
-//! transitions and for rebuilding what's published. The HTTP routes never lock it: they read
+//! transitions. Publication runs outside the lock. The HTTP routes never lock it: they read
 //! the latest [`Published`] view.
 //!
 //! Scan safety (spec §5):
@@ -14,9 +14,9 @@
 //!   folder's snapshot in one database transaction and one publication;
 //! - a folder with no snapshot yet is unavailable until its first scan completes.
 
-use crate::index::{Change, FileRecord, IndexStore, ReadStatus, Snapshot};
+use crate::index::{Change, FileEntry, FileRecord, IndexStore, Metadata, ReadStatus, Snapshot};
 use crate::model::ReadError;
-use crate::published::{self, FolderView, ItemCache, Published};
+use crate::published::{self, FolderView, Published};
 use crate::reader::{self, file_type, reader_version, Reader};
 use crate::scan::{self, ScanError, ScanResult};
 use crate::settings::{Settings, SharedFolderSettings};
@@ -37,8 +37,7 @@ use uuid::Uuid;
 const MAX_READ_ATTEMPTS: u32 = 5;
 /// The first retry waits this long; each later one waits four times longer.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
-/// Background re-reads (reader upgrades, retries) are done this many files at a time, each
-/// batch published on its own.
+/// Background re-reads (reader upgrades, retries) are done this many files at a time.
 const BACKGROUND_BATCH: usize = 256;
 /// After a change event, wait this long for more before rescanning…
 const DEBOUNCE: Duration = Duration::from_secs(2);
@@ -202,7 +201,7 @@ struct Job {
     reader: Option<Reader>,
     origin: Origin,
     /// The record it replaces, when the file's content hasn't changed (a background re-read).
-    unchanged: Option<FileRecord>,
+    unchanged: Option<FileEntry>,
 }
 
 struct WorkItem {
@@ -288,13 +287,13 @@ fn spawn_worker(queue: Arc<JobQueue>, tx: Sender<Msg>) {
 /// What a scan found and what it still has to read before publishing.
 struct Plan {
     token: u64,
-    scanned: Vec<scan::ScannedFile>,
+    scanned: usize,
     removed: Vec<String>,
     pending: HashSet<u64>,
     /// How many files the plan reads.
     reads: usize,
     results: HashMap<String, FileRecord>,
-    bumped: bool,
+    bumps: Vec<String>,
     /// Subfolders and files the walk couldn't read, so treated as not there.
     errors: Vec<ScanError>,
 }
@@ -307,7 +306,11 @@ enum Phase {
 
 struct FolderState {
     canonical_root: Option<PathBuf>,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<Arc<Snapshot>>,
+    temporary: usize,
+    unreadable: usize,
+    /// Earliest retry, or i64::MAX until a scan or reindex invalidates it.
+    background_due_ms: i64,
     volume_ok: bool,
     unavailable: Option<volume::Unavailable>,
     phase: Phase,
@@ -320,7 +323,7 @@ struct FolderState {
     pending_writes: HashSet<String>,
     background: HashSet<u64>,
     /// Finished background reads: the path, the new record, and the record it was read from.
-    background_results: Vec<(String, FileRecord, FileRecord)>,
+    background_results: Vec<(String, FileRecord, FileEntry)>,
     /// Files read by an older reader, counted when the current background batch started.
     outdated: usize,
     /// `outdated` when the current re-read started.
@@ -331,7 +334,18 @@ impl FolderState {
     fn new(snapshot: Option<Snapshot>) -> Self {
         Self {
             canonical_root: None,
-            snapshot,
+            temporary: snapshot.as_ref().map_or(0, |s| {
+                s.values()
+                    .filter(|e| matches!(e.status, ReadStatus::Temporary { .. }))
+                    .count()
+            }),
+            unreadable: snapshot.as_ref().map_or(0, |s| {
+                s.values()
+                    .filter(|e| e.status == ReadStatus::Unreadable)
+                    .count()
+            }),
+            snapshot: snapshot.map(Arc::new),
+            background_due_ms: 0,
             volume_ok: false,
             unavailable: None,
             phase: Phase::Idle,
@@ -366,12 +380,13 @@ struct Core {
     settings: Settings,
     store: IndexStore,
     folders: HashMap<Uuid, FolderState>,
-    cache: ItemCache,
+    publishing: bool,
+    background_publish: bool,
     jobs: HashMap<u64, Job>,
     next_id: u64,
     queue: Arc<JobQueue>,
     tx: Sender<Msg>,
-    publish_due: bool,
+    publish_due: Option<Instant>,
     published: Arc<RwLock<Arc<Published>>>,
     events: broadcast::Sender<ServerEvent>,
     write_log: Arc<WriteLog>,
@@ -412,8 +427,8 @@ impl Core {
         if !self.jobs.is_empty() {
             next = next.min(now + Duration::from_secs(1));
         }
-        if self.publish_due {
-            next = now;
+        if let Some(due) = self.publish_due {
+            next = next.min(due);
         }
         next.saturating_duration_since(now)
     }
@@ -443,8 +458,8 @@ impl Core {
         for id in &ids {
             self.maybe_start_background(*id);
         }
-        if self.publish_due {
-            self.publish();
+        if self.background_publish && self.folders.values().all(|s| s.background.is_empty()) {
+            self.publish_due = Some(now);
         }
         self.maybe_save_event_id(now);
     }
@@ -656,7 +671,7 @@ impl Core {
                 state.canonical_root = None;
             }
             state.volume_ok = ok;
-            self.publish_due = true;
+            self.publish_due = Some(Instant::now());
         } else if !ok {
             state.canonical_root = None;
         }
@@ -744,7 +759,7 @@ impl Core {
                 state.volume_ok = false;
                 state.unavailable = Some(unavailable);
                 state.last_volume_check = Some(Instant::now());
-                self.publish_due = true;
+                self.publish_due = Some(Instant::now());
                 return;
             }
         };
@@ -755,18 +770,20 @@ impl Core {
             );
         }
         let empty = Snapshot::new();
-        let previous = state.snapshot.as_ref().unwrap_or(&empty);
+        let previous = state.snapshot.as_deref().unwrap_or(&empty);
         let scanned_paths: HashSet<&str> = result.files.iter().map(|f| f.path.as_str()).collect();
         let removed: Vec<String> = previous
             .keys()
-            .filter(|path| !scanned_paths.contains(path.as_str()))
-            .cloned()
+            .filter(|path| !scanned_paths.contains(path.as_ref()))
+            .map(ToString::to_string)
             .collect();
+        drop(scanned_paths);
+        let scanned = result.files.len();
         let mut to_read = Vec::new();
         let mut bumps = Vec::new();
-        for file in &result.files {
-            match previous.get(&file.path) {
-                None => to_read.push(file.clone()),
+        for file in result.files {
+            match previous.get(file.path.as_str()) {
+                None => to_read.push(file),
                 Some(record) if record.size == file.size && record.mtime_ns == file.mtime_ns => {
                     let ctime_moved = match (record.ctime_ns, file.ctime_ns) {
                         (Some(before), Some(now)) => before != now,
@@ -780,7 +797,7 @@ impl Core {
                     if writes.contains(&file.path) && ctime_moved {
                         // Written in place with size and mtime unchanged: a new revision.
                         bumps.push(file.path.clone());
-                        to_read.push(file.clone());
+                        to_read.push(file);
                     }
                 }
                 Some(record) => {
@@ -790,11 +807,10 @@ impl Core {
                     if file.mtime_ns <= record.mtime_ns {
                         bumps.push(file.path.clone());
                     }
-                    to_read.push(file.clone());
+                    to_read.push(file);
                 }
             }
         }
-        drop(scanned_paths);
         for path in &bumps {
             let rev = self.settings.bump_rev(id, path);
             tracing::info!("in-place write detected; rev {rev} for {path}");
@@ -806,12 +822,12 @@ impl Core {
         }
         let mut plan = Plan {
             token,
-            scanned: result.files,
+            scanned,
             removed,
             pending: HashSet::new(),
             reads: to_read.len(),
             results: HashMap::new(),
-            bumped: !bumps.is_empty(),
+            bumps,
             errors: result.errors,
         };
         let root = self
@@ -823,14 +839,14 @@ impl Core {
             let reader = file_type(scan::split_name(&file.path)).reader;
             if reader.is_none() {
                 plan.results.insert(
-                    file.path.clone(),
+                    file.path,
                     FileRecord {
                         size: file.size,
                         mtime_ns: file.mtime_ns,
                         ctime_ns: file.ctime_ns,
                         reader_version: 0,
                         status: ReadStatus::Read,
-                        meta: None,
+                        meta: Metadata::Replace(None),
                     },
                 );
                 continue;
@@ -849,7 +865,7 @@ impl Core {
                 job_id,
                 Job {
                     folder: id,
-                    path: file.path.clone(),
+                    path: file.path,
                     size: file.size,
                     mtime_ns: file.mtime_ns,
                     ctime_ns: file.ctime_ns,
@@ -876,33 +892,34 @@ impl Core {
         let Phase::Reading(plan) = std::mem::replace(&mut state.phase, Phase::Idle) else {
             return;
         };
-        let mut snapshot = state.snapshot.take().unwrap_or_default();
         let mut changes = Vec::with_capacity(plan.removed.len() + plan.results.len());
-        for path in plan.removed {
-            snapshot.remove(&path);
-            changes.push(Change::Delete(path));
-        }
-        for (path, record) in plan.results {
-            changes.push(Change::Upsert(path.clone(), record.clone()));
-            snapshot.insert(path, record);
-        }
-        debug_assert_eq!(snapshot.len(), plan.scanned.len());
+        changes.extend(plan.removed.into_iter().map(Change::Delete));
+        changes.extend(
+            plan.results
+                .into_iter()
+                .map(|(path, record)| Change::Upsert(path, record)),
+        );
+        let changed = !changes.is_empty() || state.snapshot.is_none();
         if let Err(error) = self.store.apply(id, &changes, now_ms()) {
             tracing::error!("can't write the index: {error:#}");
+            state.pending_writes.extend(plan.bumps);
+            state.failures += 1;
+            state.scan_due = Some(Instant::now() + ERROR_RETRY);
+            return;
         }
+        state.commit(changes);
         state.failures = 0;
         state.scan_errors = plan.errors;
-        let changed = !changes.is_empty() || state.snapshot_was_missing();
-        state.snapshot = Some(snapshot);
         let snapshot = state.snapshot.as_ref().expect("just set");
+        debug_assert_eq!(snapshot.len(), plan.scanned);
         let pruned = self
             .settings
             .prune_revs(id, |path| snapshot.contains_key(path));
         if pruned {
             self.save_settings();
         }
-        if changed || plan.bumped || pruned {
-            self.publish_due = true;
+        if changed || pruned {
+            self.publish_due = Some(Instant::now());
         }
     }
 
@@ -943,11 +960,11 @@ impl Core {
             ctime_ns: job.ctime_ns,
             reader_version: version,
             status: ReadStatus::Read,
-            meta: None,
+            meta: Metadata::Replace(None),
         };
         match result {
             Ok(meta) => FileRecord {
-                meta: meta.map(Arc::from),
+                meta: Metadata::Replace(meta),
                 ..base
             },
             Err(ReadError::Unreadable(message)) => {
@@ -967,10 +984,10 @@ impl Core {
                             ReadStatus::Temporary { attempts, .. } => attempts,
                             _ => 0,
                         },
-                        previous.meta.clone(),
+                        Metadata::Keep,
                         previous.reader_version,
                     ),
-                    None => (0, None, version),
+                    None => (0, Metadata::Replace(None), version),
                 };
                 let attempts = attempts + 1;
                 if attempts >= MAX_READ_ATTEMPTS {
@@ -1042,7 +1059,11 @@ impl Core {
         let Some(state) = self.folders.get(&id) else {
             return;
         };
-        if !state.idle() || !state.volume_ok || !state.background.is_empty() {
+        if !state.idle()
+            || !state.volume_ok
+            || !state.background.is_empty()
+            || state.background_due_ms > now
+        {
             return;
         }
         let Some(snapshot) = &state.snapshot else {
@@ -1055,8 +1076,9 @@ impl Core {
         let counting = state.outdated == 0;
         let mut complete = true;
         let mut outdated = 0;
-        let mut wanted: Vec<(String, FileRecord, Reader)> = Vec::new();
-        for (path, record) in snapshot {
+        let mut next_retry = i64::MAX;
+        let mut wanted: Vec<(String, FileEntry, Reader)> = Vec::new();
+        for (path, record) in snapshot.iter() {
             if wanted.len() == BACKGROUND_BATCH && !counting {
                 complete = false;
                 break;
@@ -1065,7 +1087,10 @@ impl Core {
                 continue;
             };
             let due = match record.status {
-                ReadStatus::Temporary { retry_at_ms, .. } => retry_at_ms <= now,
+                ReadStatus::Temporary { retry_at_ms, .. } => {
+                    next_retry = next_retry.min(retry_at_ms);
+                    retry_at_ms <= now
+                }
                 _ => {
                     let old = record.reader_version < reader_version(Some(reader));
                     outdated += usize::from(old);
@@ -1073,11 +1098,13 @@ impl Core {
                 }
             };
             if due && wanted.len() < BACKGROUND_BATCH {
-                wanted.push((path.clone(), record.clone(), reader));
+                wanted.push((path.to_string(), record.clone(), reader));
             }
         }
         if complete {
             if let Some(state) = self.folders.get_mut(&id) {
+                // Skip subsequent full walks until a retry is due or the snapshot changes.
+                state.background_due_ms = if wanted.is_empty() { next_retry } else { 0 };
                 state.outdated = outdated;
                 state.outdated_total = if outdated == 0 {
                     0
@@ -1124,52 +1151,56 @@ impl Core {
         state.outdated = state
             .outdated
             .saturating_sub(results.iter().filter(|r| was_outdated(r)).count());
-        let Some(snapshot) = state.snapshot.as_mut() else {
+        let Some(snapshot) = state.snapshot.as_ref() else {
             return;
         };
         let mut changes = Vec::new();
         for (path, record, original) in results {
             // Only if nothing replaced the record while it was being read: a scan may have
             // re-read the file after an in-place write with the same size and mtime.
-            let Some(current) = snapshot.get_mut(&path) else {
+            let Some(current) = snapshot.get(path.as_str()) else {
                 continue;
             };
             if *current != original {
                 continue;
             }
-            if *current != record {
-                *current = record.clone();
-                changes.push(Change::Upsert(path, record));
-            }
+            changes.push(Change::Upsert(path, record));
         }
         if changes.is_empty() {
             return;
         }
         if let Err(error) = self.store.apply(id, &changes, now_ms()) {
             tracing::error!("can't write the index: {error:#}");
+            state.background_due_ms = now_ms() + ERROR_RETRY.as_millis() as i64;
+            return;
         }
-        self.publish_due = true;
+        state.commit(changes);
+        // Coalesce successive reader-upgrade batches. The last batch flushes in tick.
+        self.background_publish = true;
+        self.publish_due
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
     }
 
-    // MARK: Publishing
-
-    fn publish(&mut self) {
-        self.publish_due = false;
-        let views: Vec<FolderView<'_>> = self
-            .settings
-            .shared_folders
-            .iter()
-            .map(|folder| {
-                let state = self.folders.get(&folder.id);
-                FolderView {
-                    settings: folder,
-                    snapshot: state.and_then(|s| s.snapshot.as_ref()),
-                    volume_ok: state.is_some_and(|s| s.volume_ok),
-                }
-            })
-            .collect();
-        let new = published::build(&self.settings, &views, &mut self.cache);
-        swap_and_announce(&self.published, &self.events, new);
+    /// A failed or pending rebuild must never leave an unshared folder or a
+    /// replacement volume accessible through the previous routing table.
+    fn restrict_published_folders(&self) {
+        let mut current = (**self.published.read().unwrap_or_else(|e| e.into_inner())).clone();
+        let mut changed = false;
+        Arc::make_mut(&mut current.folders).retain_mut(|folder| {
+            let Some(state) = self.folders.get(&folder.id) else {
+                changed = true;
+                return false;
+            };
+            if folder.available && !state.volume_ok {
+                folder.available = false;
+                changed = true;
+            }
+            true
+        });
+        if changed {
+            current.index_ready = false;
+            swap_and_announce(&self.published, &self.events, current);
+        }
     }
 
     /// Replaces only the pairing state in what's published, without rebuilding indexes.
@@ -1183,15 +1214,6 @@ impl Core {
     fn folder_status(&self, folder: &SharedFolderSettings) -> SharedFolderStatus {
         let state = self.folders.get(&folder.id);
         let snapshot = state.and_then(|s| s.snapshot.as_ref());
-        let (temporary, unreadable) = snapshot.map_or((0, 0), |snapshot| {
-            snapshot
-                .values()
-                .fold((0, 0), |(t, u), record| match record.status {
-                    ReadStatus::Temporary { .. } => (t + 1, u),
-                    ReadStatus::Unreadable => (t, u + 1),
-                    ReadStatus::Read => (t, u),
-                })
-        });
         SharedFolderStatus {
             id: folder.id,
             name: folder.name.clone(),
@@ -1232,21 +1254,50 @@ impl Core {
             scan_errors: state.map(|s| s.scan_errors.clone()).unwrap_or_default(),
             failed_scans: state.map_or(0, |s| s.failures),
             files: snapshot.map_or(0, |s| s.len()),
-            temporary_failures: temporary,
-            unreadable,
+            temporary_failures: state.map_or(0, |s| s.temporary),
+            unreadable: state.map_or(0, |s| s.unreadable),
         }
     }
 }
 
 /// Whether a finished background read was for a reader upgrade, not a retry: a record that
 /// wasn't a temporary failure was only re-read because its reader was outdated.
-fn was_outdated((_, _, original): &(String, FileRecord, FileRecord)) -> bool {
+fn was_outdated((_, _, original): &(String, FileRecord, FileEntry)) -> bool {
     !matches!(original.status, ReadStatus::Temporary { .. })
 }
 
 impl FolderState {
-    fn snapshot_was_missing(&self) -> bool {
-        self.snapshot.is_none()
+    /// Only called after SQLite committed the same delta.
+    fn commit(&mut self, changes: Vec<Change>) {
+        let snapshot = Arc::make_mut(self.snapshot.get_or_insert_with(Arc::default));
+        if !changes.is_empty() {
+            self.background_due_ms = 0;
+        }
+        for change in changes {
+            let old = match change {
+                Change::Delete(path) => snapshot.remove(path.as_str()),
+                Change::Upsert(path, record) => {
+                    self.temporary +=
+                        usize::from(matches!(record.status, ReadStatus::Temporary { .. }));
+                    self.unreadable += usize::from(record.status == ReadStatus::Unreadable);
+                    snapshot.insert(
+                        path.into(),
+                        FileEntry {
+                            size: record.size,
+                            mtime_ns: record.mtime_ns,
+                            ctime_ns: record.ctime_ns,
+                            reader_version: record.reader_version,
+                            status: record.status,
+                            meta: (),
+                        },
+                    )
+                }
+            };
+            if let Some(old) = old {
+                self.temporary -= usize::from(matches!(old.status, ReadStatus::Temporary { .. }));
+                self.unreadable -= usize::from(old.status == ReadStatus::Unreadable);
+            }
+        }
     }
 }
 
@@ -1268,7 +1319,7 @@ fn swap_and_announce(
     published: &RwLock<Arc<Published>>,
     events: &broadcast::Sender<ServerEvent>,
     new: Published,
-) {
+) -> Arc<Published> {
     let new = Arc::new(new);
     let old = std::mem::replace(
         &mut *published.write().unwrap_or_else(|e| e.into_inner()),
@@ -1277,6 +1328,7 @@ fn swap_and_announce(
     for event in changes_between(&old, &new) {
         let _ = events.send(event);
     }
+    old
 }
 
 /// The events a change in what's published implies.
@@ -1361,12 +1413,13 @@ impl Library {
             settings,
             store,
             folders,
-            cache: ItemCache::default(),
+            publishing: false,
+            background_publish: false,
             jobs: HashMap::new(),
             next_id: 0,
             queue: queue.clone(),
             tx: tx.clone(),
-            publish_due: true,
+            publish_due: Some(Instant::now()),
             published: published.clone(),
             events: events.clone(),
             write_log: write_log.clone(),
@@ -1386,6 +1439,7 @@ impl Library {
         }
         core.tick();
         let core = Arc::new(Mutex::new(core));
+        publish_if_due(&core);
         let driver_core = core.clone();
         let driver = std::thread::Builder::new()
             .name("mmp-library".into())
@@ -1509,7 +1563,7 @@ impl Library {
         core.folders.insert(id, FolderState::new(None));
         core.settings.shared_folders.push(folder);
         core.save_settings();
-        core.publish_due = true;
+        core.publish_due = Some(Instant::now());
         drop(core);
         self.kick();
         Ok(id)
@@ -1518,19 +1572,23 @@ impl Library {
     /// Stops sharing a folder. Its files leave the index.
     pub fn remove_shared_folder(&self, id: Uuid) -> Result<()> {
         let mut core = self.lock();
-        let before = core.settings.shared_folders.len();
-        core.settings
-            .shared_folders
-            .retain(|folder| folder.id != id);
-        if core.settings.shared_folders.len() == before {
+        if core.settings.folder(id).is_none() {
             bail!("no shared folder {id}");
         }
-        core.settings.revs.files.remove(&id);
+        // Settings are authoritative. A stale cache can be cleaned up on startup.
+        let mut settings = core.settings.clone();
+        settings.shared_folders.retain(|folder| folder.id != id);
+        settings.revs.files.remove(&id);
+        settings.save(&core.options.data_dir)?;
+        core.settings = settings;
         core.folders.remove(&id);
         core.jobs.retain(|_, job| job.folder != id);
-        core.store.remove_folder(id)?;
-        core.save_settings();
-        core.publish_due = true;
+
+        core.restrict_published_folders();
+        if let Err(error) = core.store.remove_folder(id) {
+            tracing::warn!("can't remove cached folder {id}: {error:#}");
+        }
+        core.publish_due = Some(Instant::now());
         drop(core);
         self.kick();
         Ok(())
@@ -1549,7 +1607,7 @@ impl Library {
             .with_context(|| format!("no shared folder {id}"))?;
         folder.name = name.to_string();
         core.save_settings();
-        core.publish_due = true;
+        core.publish_due = Some(Instant::now());
         drop(core);
         self.kick();
         Ok(())
@@ -1582,7 +1640,9 @@ impl Library {
             state.outdated = 0;
             state.outdated_total = 0;
             if let Some(snapshot) = &mut state.snapshot {
-                for record in snapshot.values_mut() {
+                state.background_due_ms = 0;
+                state.temporary = 0;
+                for record in Arc::make_mut(snapshot).values_mut() {
                     record.reader_version = 0;
                     if matches!(record.status, ReadStatus::Temporary { .. }) {
                         record.status = ReadStatus::Read;
@@ -1601,7 +1661,8 @@ impl Library {
     pub fn is_idle(&self) -> bool {
         let core = self.lock();
         let now = Instant::now();
-        !core.publish_due
+        !core.publishing
+            && core.publish_due.is_none()
             && core.jobs.is_empty()
             && core.folders.values().all(|state| {
                 let retry_only = state.failures > 0
@@ -1659,17 +1720,76 @@ fn run_volume_checks(
         .collect()
 }
 
-fn drive(core: Arc<Mutex<Core>>, rx: Receiver<Msg>) {
+/// Only the driver builds indexes. A concurrent folder edit sets publish_due again,
+/// invalidating this build. Pairing changes and renames are merged at commit time.
+fn publish_if_due(shared: &Mutex<Core>) {
+    let mut core = lock(shared);
+    if !core.publish_due.is_some_and(|due| due <= Instant::now()) {
+        return;
+    }
+    core.publish_due = None;
+    core.background_publish = false;
+    core.publishing = true;
+    let settings = core.settings.clone();
+    let path = core.options.data_dir.join("index.sqlite");
+    let snapshots: Vec<_> = settings
+        .shared_folders
+        .iter()
+        .map(|folder| {
+            let state = core.folders.get(&folder.id);
+            (
+                state.and_then(|s| s.snapshot.clone()),
+                state.is_some_and(|s| s.volume_ok),
+            )
+        })
+        .collect();
+    drop(core);
+
+    let views: Vec<_> = settings
+        .shared_folders
+        .iter()
+        .zip(&snapshots)
+        .map(|(settings, (snapshot, volume_ok))| FolderView {
+            settings,
+            snapshot: snapshot.as_deref(),
+            volume_ok: *volume_ok,
+        })
+        .collect();
+    let result =
+        IndexStore::reader(&path).and_then(|store| published::build(&settings, &views, &store));
+    let mut core = lock(shared);
+    core.publishing = false;
+    if core.publish_due.is_some() {
+        return;
+    }
+    match result {
+        Ok(mut new) => {
+            new.name = core.settings.display_name();
+            new.auth = Arc::new(published::auth_state(&core.settings));
+            // Releasing a large routing table can be expensive.
+            let old = swap_and_announce(&core.published, &core.events, new);
+            drop(core);
+            drop(old);
+        }
+        Err(error) => {
+            tracing::error!("can't publish index: {error:#}");
+            core.restrict_published_folders();
+            core.publish_due = Some(Instant::now() + ERROR_RETRY);
+        }
+    }
+}
+
+fn drive(shared: Arc<Mutex<Core>>, rx: Receiver<Msg>) {
     loop {
-        let wait = lock(&core).next_wakeup();
+        let wait = lock(&shared).next_wakeup();
         let first = match rx.recv_timeout(wait) {
             Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
         };
-        let checks = lock(&core).due_volume_checks(Instant::now());
+        let checks = lock(&shared).due_volume_checks(Instant::now());
         let results = run_volume_checks(checks);
-        let mut core = lock(&core);
+        let mut core = lock(&shared);
         for (id, result) in results {
             core.apply_volume_check(id, result);
         }
@@ -1685,11 +1805,13 @@ fn drive(core: Arc<Mutex<Core>>, rx: Receiver<Msg>) {
             core.handle(msg);
         }
         core.tick();
+        drop(core);
+        publish_if_due(&shared);
         if stop {
             break;
         }
     }
-    let mut core = lock(&core);
+    let mut core = lock(&shared);
     core.watcher = None;
     core.volume_monitor = None;
 }
@@ -1743,6 +1865,41 @@ mod tests {
             "the empty index didn't change"
         );
         assert_eq!(published.read().unwrap().folders.len(), 1);
+    }
+
+    #[test]
+    fn failed_publication_disables_offline_routes_until_recovery() {
+        let media = tempfile::tempdir().unwrap();
+        std::fs::write(media.path().join("file.bin"), b"x").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut options = LibraryOptions::new(data.path());
+        options.watch = false;
+        let library = Library::start(options).unwrap();
+        let id = library.add_shared_folder(media.path(), None).unwrap();
+        assert!(library.wait_until_idle(Duration::from_secs(5)));
+        // Drive publication synchronously so the retry cannot race the assertions.
+        library.shutdown();
+        let before = library.published();
+        assert!(before.folder(id).unwrap().available);
+        let conn = rusqlite::Connection::open(data.path().join("index.sqlite")).unwrap();
+        conn.execute("UPDATE files SET meta = x'FF'", []).unwrap();
+        {
+            let mut core = library.lock();
+            core.folders.get_mut(&id).unwrap().volume_ok = false;
+            core.publish_due = Some(Instant::now());
+        }
+        publish_if_due(&library.core);
+        let failed = library.published();
+        assert!(!failed.folder(id).unwrap().available);
+        assert!(!failed.index_ready);
+        assert!(Arc::ptr_eq(&before.index, &failed.index));
+        conn.execute("UPDATE files SET meta = NULL", []).unwrap();
+        library.lock().publish_due = Some(Instant::now());
+        publish_if_due(&library.core);
+        let recovered = library.published();
+        assert!(recovered.index_ready);
+        assert_ne!(before.index.full.etag, recovered.index.full.etag);
+        assert_eq!(recovered.items.len(), 1);
     }
 
     #[test]

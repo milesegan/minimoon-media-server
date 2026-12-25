@@ -17,7 +17,7 @@ fn options(data: &Path) -> LibraryOptions {
 }
 
 fn index(library: &Library) -> Value {
-    serde_json::from_slice(&library.published().index.full.plain).unwrap()
+    serde_json::from_slice(&library.published().index.full.plain_bytes().unwrap()).unwrap()
 }
 
 fn etags(library: &Library) -> (String, String) {

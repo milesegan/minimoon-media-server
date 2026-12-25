@@ -220,7 +220,7 @@ async fn server_info(State(state): State<AppState>, headers: HeaderMap) -> Respo
                 })
                 .collect()
         }),
-        index: paired.then(|| IndexInfo {
+        index: (paired && published.index_ready).then(|| IndexInfo {
             etag: &published.index.full.etag,
             files_etag: &published.index.files.etag,
         }),
@@ -233,22 +233,47 @@ async fn server_info(State(state): State<AppState>, headers: HeaderMap) -> Respo
 }
 
 fn accepts_gzip(headers: &HeaderMap) -> bool {
-    headers
+    let mut wildcard = false;
+    for coding in headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .any(|coding| {
-            let mut parts = coding.split(';');
-            let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            let refused = parts.any(|p| {
-                p.trim()
-                    .strip_prefix("q=")
-                    .and_then(|q| q.trim().parse::<f32>().ok())
-                    .is_some_and(|q| q == 0.0)
-            });
-            (name == "gzip" || name == "x-gzip" || name == "*") && !refused
+    {
+        let mut parts = coding.split(';');
+        let name = parts.next().unwrap_or("").trim();
+        let allowed = !parts.any(|p| {
+            p.split_once('=').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("q") && value.trim().parse::<f32>() == Ok(0.0)
+            })
+        });
+        // An explicit quality for gzip takes precedence over a wildcard.
+        if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+            return allowed;
+        }
+        if name == "*" {
+            wildcard = allowed;
+        }
+    }
+    wildcard
+}
+
+/// Inflate only as fast as the client reads. Each request holds one decoder and
+/// one bounded chunk, even when several clients request the full index together.
+fn plain_index(gzip: bytes::Bytes) -> axum::body::Body {
+    use std::io::{Cursor, Read};
+    let decoder = flate2::read::GzDecoder::new(Cursor::new(gzip));
+    let stream = futures_util::stream::try_unfold(decoder, |mut decoder| async move {
+        tokio::task::spawn_blocking(move || {
+            let mut chunk = vec![0; 64 * 1024];
+            let n = decoder.read(&mut chunk)?;
+            chunk.truncate(n);
+            Ok::<_, std::io::Error>((n > 0).then_some((chunk, decoder)))
         })
+        .await
+        .map_err(std::io::Error::other)?
+    });
+    axum::body::Body::from_stream(stream)
 }
 
 /// `GET /v1/index[?view=full|files]`: every item in every shared folder.
@@ -278,6 +303,13 @@ async fn library_index(
             };
         }
     }
+    if !published.index_ready {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "index_unavailable",
+            "index is being rebuilt",
+        );
+    }
     let index = &published.index;
     let representation = if view == "files" {
         &index.files
@@ -298,25 +330,22 @@ async fn library_index(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    let body = if accepts_gzip(&headers) {
+    let gzip = accepts_gzip(&headers);
+    let len = if gzip {
         response_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        let representation = if view == "files" {
-            index.files.gzipped()
-        } else {
-            let index = index.clone();
-            match tokio::task::spawn_blocking(move || index.full.gzipped()).await {
-                Ok(body) => body,
-                Err(_) => representation.plain.clone(),
-            }
-        };
-        representation
+        representation.gzip.len()
     } else {
-        representation.plain.clone()
+        representation.plain_len
     };
-    response_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+    response_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     if method == Method::HEAD {
         return (StatusCode::OK, response_headers).into_response();
     }
+    let body = if gzip {
+        axum::body::Body::from(representation.gzip.clone())
+    } else {
+        plain_index(representation.gzip.clone())
+    };
     (StatusCode::OK, response_headers, body).into_response()
 }
 
@@ -334,6 +363,7 @@ async fn item_content(
     let Some(item) = published.items.get(&id).cloned() else {
         return error(StatusCode::NOT_FOUND, "not_found", "no such item");
     };
+    drop(published);
     content::serve(&state, &item, &headers, method == Method::HEAD, client).await
 }
 
@@ -351,6 +381,7 @@ async fn item_art(
     let Some(item) = published.items.get(&id).cloned() else {
         return error(StatusCode::NOT_FOUND, "not_found", "no such item");
     };
+    drop(published);
     art::art(
         &state,
         &id,
@@ -375,6 +406,7 @@ async fn item_lyrics(
     let Some(item) = published.items.get(&id).cloned() else {
         return error(StatusCode::NOT_FOUND, "not_found", "no such item");
     };
+    drop(published);
     art::lyrics(&state, &item, &headers, method == Method::HEAD).await
 }
 
@@ -438,4 +470,26 @@ fn event_stream(
             }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn plain_index_streams_large_bodies_in_bounded_chunks() {
+        let raw = b"index entry ".repeat(30_000);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&raw).unwrap();
+        let mut stream = plain_index(gzip.finish().unwrap().into()).into_data_stream();
+        let mut received = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            assert!(chunk.len() <= 64 * 1024);
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, raw);
+    }
 }

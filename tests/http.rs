@@ -235,6 +235,30 @@ async fn index_has_weak_etags_304s_gzip_and_both_views() {
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&plain).unwrap(), index);
 
+    for (encoding, len) in [("identity", plain.len()), ("gzip", bytes.len())] {
+        let head = f
+            .client
+            .head(&url)
+            .header(header::ACCEPT_ENCODING, encoding)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], len.to_string());
+        assert_eq!(head.headers()[header::ETAG], etag);
+        assert!(head.bytes().await.unwrap().is_empty());
+    }
+
+    let identity = f
+        .client
+        .get(&url)
+        .header(header::ACCEPT_ENCODING, "*;q=1, gzip;q=0")
+        .send()
+        .await
+        .unwrap();
+    assert!(!identity.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(identity.bytes().await.unwrap(), plain);
+
     let files = f
         .client
         .get(format!("{url}?view=files"))
@@ -267,6 +291,43 @@ async fn index_has_weak_etags_304s_gzip_and_both_views() {
         .unwrap();
     assert_eq!(files_not_modified.status(), StatusCode::NOT_MODIFIED);
     f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsharing_revokes_access_even_when_the_next_publication_fails() {
+    let f = start_with(false).await;
+    let library = f.server.library();
+    let id = f.item_id("small.bin").await;
+    let folder = library.shared_folders()[0].id;
+    // Simulate a failed metadata query without preventing deletion of the folder.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("keep.bin"), b"keep").unwrap();
+    library.add_shared_folder(other.path(), None).unwrap();
+    f.wait_for_items(5).await;
+    let conn = rusqlite::Connection::open(f._data.path().join("index.sqlite")).unwrap();
+    conn.execute("UPDATE files SET meta = x'FF' WHERE path = 'keep.bin'", [])
+        .unwrap();
+    library.remove_shared_folder(folder).unwrap();
+    for route in ["content", "content-url", "art", "lyrics"] {
+        let response = f
+            .client
+            .get(f.url(&format!("/v1/items/{id}/{route}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
+    }
+    assert_eq!(
+        f.try_index().await.unwrap_err(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    conn.execute("UPDATE files SET meta = NULL WHERE path = 'keep.bin'", [])
+        .unwrap();
+    library
+        .rename_shared_folder(library.shared_folders()[0].id, "Kept")
+        .unwrap();
+    f.wait_for_items(1).await;
+    assert_eq!(f.try_index().await.unwrap()["items"][0]["path"], "keep.bin");
 }
 
 #[tokio::test(flavor = "multi_thread")]

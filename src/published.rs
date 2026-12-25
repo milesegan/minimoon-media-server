@@ -6,44 +6,70 @@
 //! database. Item routes look items up in [`Published::items`], which holds every indexed item:
 //! anything else is answered as if it didn't exist (spec §8, enforcement).
 
-use crate::ids::{folder_id, item_id, weak_etag};
-use crate::index::{FileRecord, Snapshot};
-use crate::reader::{file_type, Reader};
+use crate::ids::{digest_etag, folder_id, item_id};
+use crate::index::{FileEntry, IndexStore, Snapshot};
+use crate::reader::file_type;
 use crate::settings::{AuthMode, PairedDevice, Settings, SharedFolderSettings};
 use bytes::Bytes;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use flate2::write::GzEncoder;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// One representation of the index: its JSON body and weak ETag.
 #[derive(Debug)]
 pub struct Representation {
     pub etag: String,
-    pub plain: Bytes,
-    gzip: OnceLock<Bytes>,
+    pub plain_len: usize,
+    pub gzip: Bytes,
 }
 
 impl Representation {
-    fn new(plain: Vec<u8>) -> Self {
-        Self {
-            etag: weak_etag(&plain),
-            plain: Bytes::from(plain),
-            gzip: OnceLock::new(),
-        }
+    pub fn plain_bytes(&self) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut body = Vec::with_capacity(self.plain_len);
+        flate2::read::GzDecoder::new(&self.gzip[..]).read_to_end(&mut body)?;
+        Ok(body)
+    }
+}
+
+/// Hash the uncompressed wire format while writing it directly to gzip.
+struct BodyBuilder {
+    encoder: GzEncoder<Vec<u8>>,
+    hash: Sha256,
+    len: usize,
+}
+
+impl BodyBuilder {
+    fn new(prefix: &str) -> Self {
+        let mut body = Self {
+            encoder: GzEncoder::new(Vec::new(), flate2::Compression::fast()),
+            hash: Sha256::new(),
+            len: 0,
+        };
+        body.push(prefix);
+        body
     }
 
-    /// The body gzipped, compressed on first use and kept.
-    pub fn gzipped(&self) -> Bytes {
-        self.gzip
-            .get_or_init(|| {
-                let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
-                encoder.write_all(&self.plain).expect("writing to memory");
-                Bytes::from(encoder.finish().expect("writing to memory"))
-            })
-            .clone()
+    fn push(&mut self, json: &str) {
+        self.hash.update(json.as_bytes());
+        self.len += json.len();
+        self.encoder
+            .write_all(json.as_bytes())
+            .expect("writing to memory");
+    }
+
+    fn finish(self) -> Representation {
+        let mut gzip = self.encoder.finish().expect("writing to memory");
+        gzip.shrink_to_fit();
+        Representation {
+            etag: digest_etag(&self.hash.finalize()),
+            plain_len: self.len,
+            gzip: gzip.into(),
+        }
     }
 }
 
@@ -70,8 +96,6 @@ pub struct PublishedFolder {
 pub struct ServedItem {
     pub folder: Uuid,
     pub path: Arc<str>,
-    pub reader: Option<Reader>,
-    pub mime: Option<&'static str>,
     pub rev: u64,
 }
 
@@ -89,6 +113,9 @@ pub struct Published {
     pub server_id: Uuid,
     pub name: String,
     pub folders: Arc<Vec<PublishedFolder>>,
+    /// False while the last index no longer reflects folder access,
+    /// or before the first successful publication.
+    pub index_ready: bool,
     pub index: Arc<IndexViews>,
     pub items: Arc<HashMap<String, ServedItem>>,
     pub auth: Arc<AuthState>,
@@ -101,7 +128,11 @@ impl Published {
             server_id: settings.server_id,
             name: settings.display_name(),
             folders: Arc::new(Vec::new()),
-            index: Arc::new(build_index(settings, &[], &mut ItemCache::default()).0),
+            index_ready: false,
+            index: Arc::new(IndexViews {
+                full: BodyBuilder::new(r#"{"folders":[],"items":[],"offline":[]}"#).finish(),
+                files: BodyBuilder::new(r#"{"items":[],"offline":[]}"#).finish(),
+            }),
             items: Arc::new(HashMap::new()),
             auth: Arc::new(auth_state(settings)),
         }
@@ -141,58 +172,6 @@ impl FolderView<'_> {
     }
 }
 
-/// An item's JSON in both views, kept between builds while the record and `rev` don't change.
-struct CachedItem {
-    size: u64,
-    mtime_ns: i64,
-    rev: u64,
-    meta: Option<Arc<str>>,
-    full: Arc<str>,
-    files: Arc<str>,
-}
-
-/// Keeps item JSON between builds, so a rebuild after a small change mostly concatenates.
-#[derive(Default)]
-pub struct ItemCache {
-    items: HashMap<(Uuid, String), CachedItem>,
-}
-
-impl ItemCache {
-    /// Drops entries for folders that no longer exist and paths no longer indexed.
-    fn retain(&mut self, live: &HashSet<(Uuid, String)>) {
-        self.items.retain(|key, _| live.contains(key));
-    }
-
-    fn get(&mut self, folder: Uuid, path: &str, record: &FileRecord, rev: u64) -> &CachedItem {
-        let key = (folder, path.to_string());
-        let fresh = self.items.get(&key).is_some_and(|cached| {
-            cached.size == record.size
-                && cached.mtime_ns == record.mtime_ns
-                && cached.rev == rev
-                && match (&cached.meta, &record.meta) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-                    (None, None) => true,
-                    _ => false,
-                }
-        });
-        if !fresh {
-            let (full, files) = item_json(folder, path, record, rev);
-            self.items.insert(
-                key.clone(),
-                CachedItem {
-                    size: record.size,
-                    mtime_ns: record.mtime_ns,
-                    rev,
-                    meta: record.meta.clone(),
-                    full: Arc::from(full),
-                    files: Arc::from(files),
-                },
-            );
-        }
-        &self.items[&key]
-    }
-}
-
 /// Splits an index path into its folder part and file name.
 fn split_path(path: &str) -> (&str, &str) {
     match path.rfind('/') {
@@ -206,14 +185,20 @@ fn json_string(value: &str) -> String {
 }
 
 /// An item's JSON in the full view and in the file list.
-fn item_json(folder: Uuid, path: &str, record: &FileRecord, rev: u64) -> (String, String) {
-    let id = item_id(folder, path);
+fn item_json(
+    id: &str,
+    folder: Uuid,
+    path: &str,
+    record: &FileEntry,
+    meta: Option<&str>,
+    rev: u64,
+) -> (String, String) {
     let (dir, name) = split_path(path);
     let file_type = file_type(name);
     let mtime = crate::scan::ns_to_ms(record.mtime_ns);
     let mut full = format!(
         "{{\"id\":{},\"sharedFolderId\":\"{folder}\",\"parentId\":{},\"name\":{},\"path\":{},\"kind\":\"{}\"",
-        json_string(&id),
+        json_string(id),
         json_string(&folder_id(folder, dir)),
         json_string(name),
         json_string(path),
@@ -226,7 +211,7 @@ fn item_json(folder: Uuid, path: &str, record: &FileRecord, rev: u64) -> (String
         ",\"size\":{},\"mtime\":{mtime},\"rev\":{rev}",
         record.size
     ));
-    if let Some(meta) = record.meta.as_deref() {
+    if let Some(meta) = meta {
         // `meta` is a JSON object; merge its members into the item.
         let inner = meta
             .trim()
@@ -242,7 +227,7 @@ fn item_json(folder: Uuid, path: &str, record: &FileRecord, rev: u64) -> (String
     full.push('}');
     let files = format!(
         "{{\"id\":{},\"sharedFolderId\":\"{folder}\",\"path\":{},\"size\":{},\"mtime\":{mtime},\"rev\":{rev}}}",
-        json_string(&id),
+        json_string(id),
         json_string(path),
         record.size,
     );
@@ -250,7 +235,11 @@ fn item_json(folder: Uuid, path: &str, record: &FileRecord, rev: u64) -> (String
 }
 
 /// Builds what the routes serve from the settings and every folder's snapshot.
-pub fn build(settings: &Settings, folders: &[FolderView<'_>], cache: &mut ItemCache) -> Published {
+pub fn build(
+    settings: &Settings,
+    folders: &[FolderView<'_>],
+    store: &IndexStore,
+) -> anyhow::Result<Published> {
     let published_folders: Vec<PublishedFolder> = folders
         .iter()
         .map(|view| PublishedFolder {
@@ -261,39 +250,10 @@ pub fn build(settings: &Settings, folders: &[FolderView<'_>], cache: &mut ItemCa
         })
         .collect();
 
-    let mut live = HashSet::new();
-    for view in folders {
-        if let Some(snapshot) = view.snapshot {
-            for path in snapshot.keys() {
-                live.insert((view.settings.id, path.clone()));
-            }
-        }
-    }
-    cache.retain(&live);
-
-    let (index, items) = build_index(settings, folders, cache);
-    Published {
-        server_id: settings.server_id,
-        name: settings.display_name(),
-        folders: Arc::new(published_folders),
-        index: Arc::new(index),
-        items: Arc::new(items),
-        auth: Arc::new(auth_state(settings)),
-    }
-}
-
-/// The index of every shared folder in both views, and the items it lists by id.
-fn build_index(
-    settings: &Settings,
-    folders: &[FolderView<'_>],
-    cache: &mut ItemCache,
-) -> (IndexViews, HashMap<String, ServedItem>) {
-    let mut folder_json: Vec<String> = Vec::new();
-    let mut full_items: Vec<Arc<str>> = Vec::new();
-    let mut file_items: Vec<Arc<str>> = Vec::new();
-    let mut offline: Vec<String> = Vec::new();
-    let mut served: HashMap<String, ServedItem> = HashMap::new();
-
+    let mut full = BodyBuilder::new(r#"{"folders":["#);
+    let mut files = BodyBuilder::new(r#"{"items":["#);
+    let mut first_dir = true;
+    let mut offline = Vec::new();
     for view in folders {
         let folder = view.settings.id;
         if !view.available() {
@@ -333,82 +293,66 @@ fn build_index(
                     json_string(dir)
                 ));
             }
-            folder_json.push(json);
+            if !first_dir {
+                full.push(",");
+            }
+            first_dir = false;
+            full.push(&json);
         }
-        for (path, record) in snapshot {
+    }
+    full.push(r#"],"items":["#);
+    let count = folders
+        .iter()
+        .filter_map(|v| v.snapshot)
+        .map(Snapshot::len)
+        .sum();
+    let mut served = HashMap::with_capacity(count);
+    for view in folders {
+        let Some(snapshot) = view.snapshot else {
+            continue;
+        };
+        let folder = view.settings.id;
+        store.visit_metadata(folder, snapshot, |path, record, meta| {
+            if !served.is_empty() {
+                full.push(",");
+                files.push(",");
+            }
             let rev = settings.rev(folder, path);
-            let cached = cache.get(folder, path, record, rev);
-            full_items.push(cached.full.clone());
-            file_items.push(cached.files.clone());
-            let file_type = file_type(split_path(path).1);
+            let id = item_id(folder, path);
+            let (item, file) = item_json(&id, folder, path, record, meta, rev);
+            full.push(&item);
+            files.push(&file);
             served.insert(
-                item_id(folder, path),
+                id,
                 ServedItem {
                     folder,
-                    path: Arc::from(path.as_str()),
-                    reader: file_type.reader,
-                    mime: file_type.mime,
+                    path: path.clone(),
                     rev,
                 },
             );
-        }
+        })?;
     }
-
-    let offline_json = format!(
-        "[{}]",
-        offline
-            .iter()
-            .map(|id| format!("\"{id}\""))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let full = join_body(
-        &[
-            ("folders", &folder_json_refs(&folder_json)),
-            ("items", &full_items),
-        ],
-        &offline_json,
-    );
-    let files = join_body(&[("items", &file_items)], &offline_json);
-    let views = IndexViews {
-        full: Representation::new(full),
-        files: Representation::new(files),
-    };
-    (views, served)
-}
-
-fn folder_json_refs(folders: &[String]) -> Vec<Arc<str>> {
-    folders
-        .iter()
-        .map(|json| Arc::from(json.as_str()))
-        .collect()
-}
-
-fn join_body(arrays: &[(&str, &Vec<Arc<str>>)], offline: &str) -> Vec<u8> {
-    let size: usize = arrays
-        .iter()
-        .map(|(_, values)| values.iter().map(|v| v.len() + 1).sum::<usize>())
-        .sum();
-    let mut body = Vec::with_capacity(size + offline.len() + 64);
-    body.push(b'{');
-    for (name, values) in arrays {
-        body.extend_from_slice(format!("\"{name}\":[").as_bytes());
-        for (index, value) in values.iter().enumerate() {
-            if index > 0 {
-                body.push(b',');
-            }
-            body.extend_from_slice(value.as_bytes());
-        }
-        body.extend_from_slice(b"],");
-    }
-    body.extend_from_slice(format!("\"offline\":{offline}}}").as_bytes());
-    body
+    let suffix = format!(r#"],"offline":{}}}"#, serde_json::to_string(&offline)?);
+    full.push(&suffix);
+    files.push(&suffix);
+    Ok(Published {
+        server_id: settings.server_id,
+        name: settings.display_name(),
+        folders: Arc::new(published_folders),
+        index_ready: true,
+        index: Arc::new(IndexViews {
+            full: full.finish(),
+            files: files.finish(),
+        }),
+        items: Arc::new(served),
+        auth: Arc::new(auth_state(settings)),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::ReadStatus;
+    use crate::index::{Change, FileRecord, Metadata, ReadStatus};
     use crate::volume::VolumeIdentity;
     use serde_json::Value;
 
@@ -428,7 +372,7 @@ mod tests {
             ctime_ns: None,
             reader_version: 1,
             status: ReadStatus::Read,
-            meta: meta.map(Arc::from),
+            meta: Metadata::Replace(meta.map(String::from)),
         }
     }
 
@@ -439,19 +383,29 @@ mod tests {
         let movies = folder_settings("Movies");
         settings.shared_folders = vec![music.clone(), movies.clone()];
         settings.bump_rev(music.id, "Jazz/b.flac");
-        let mut snapshot = Snapshot::new();
-        snapshot.insert(
-            "Jazz/a.flac".into(),
-            record(Some(
-                r#"{"audio":{"channels":2},"tags":{"compilation":false}}"#,
-            )),
-        );
-        snapshot.insert("Jazz/b.flac".into(), record(None));
-        snapshot.insert("Rock/c.flac".into(), record(None));
+        let mut store = IndexStore::in_memory().unwrap();
+        store
+            .apply(
+                music.id,
+                &[
+                    Change::Upsert(
+                        "Jazz/a.flac".into(),
+                        record(Some(
+                            r#"{"audio":{"channels":2},"tags":{"compilation":false}}"#,
+                        )),
+                    ),
+                    Change::Upsert("Jazz/b.flac".into(), record(None)),
+                    Change::Upsert("Rock/c.flac".into(), record(None)),
+                ],
+                1,
+            )
+            .unwrap();
+        let snapshots = store.load().unwrap();
+        let snapshot = &snapshots[&music.id];
         let views = [
             FolderView {
                 settings: &music,
-                snapshot: Some(&snapshot),
+                snapshot: Some(snapshot),
                 volume_ok: true,
             },
             FolderView {
@@ -460,9 +414,10 @@ mod tests {
                 volume_ok: true,
             },
         ];
-        let published = build(&settings, &views, &mut ItemCache::default());
+        let published = build(&settings, &views, &store).unwrap();
 
-        let body: Value = serde_json::from_slice(&published.index.full.plain).unwrap();
+        let body: Value =
+            serde_json::from_slice(&published.index.full.plain_bytes().unwrap()).unwrap();
         assert_eq!(body["items"].as_array().unwrap().len(), 3);
         // The root, Jazz and Rock.
         assert_eq!(body["folders"].as_array().unwrap().len(), 3);
@@ -484,7 +439,8 @@ mod tests {
         assert!(root.get("parentId").is_none());
         assert_eq!(a["parentId"], body["folders"][1]["id"]);
 
-        let files: Value = serde_json::from_slice(&published.index.files.plain).unwrap();
+        let files: Value =
+            serde_json::from_slice(&published.index.files.plain_bytes().unwrap()).unwrap();
         assert!(files.get("folders").is_none());
         assert_eq!(
             files["items"][0].as_object().unwrap().len(),
@@ -495,6 +451,16 @@ mod tests {
 
         // Every indexed item is served.
         assert_eq!(published.items.len(), 3);
+        let served = &published.items[a["id"].as_str().unwrap()];
+        assert!(Arc::ptr_eq(
+            &served.path,
+            snapshot.first_key_value().unwrap().0
+        ));
+        for view in [&published.index.full, &published.index.files] {
+            let bytes = view.plain_bytes().unwrap();
+            assert_eq!(bytes.len(), view.plain_len);
+            assert_eq!(crate::ids::weak_etag(&bytes), view.etag);
+        }
         assert_ne!(published.index.full.etag, published.index.files.etag);
     }
 
@@ -503,26 +469,33 @@ mod tests {
         let mut settings = Settings::new();
         let music = folder_settings("Music");
         settings.shared_folders = vec![music.clone()];
-        let build_with = |meta: Option<&str>, cache: &mut ItemCache| {
-            let mut snapshot = Snapshot::new();
-            snapshot.insert("a.flac".into(), record(meta));
+        let mut store = IndexStore::in_memory().unwrap();
+        let mut build_with = |meta: Option<&str>| {
+            store
+                .apply(
+                    music.id,
+                    &[Change::Upsert("a.flac".into(), record(meta))],
+                    1,
+                )
+                .unwrap();
+            let snapshots = store.load().unwrap();
+            let snapshot = &snapshots[&music.id];
             let views = [FolderView {
                 settings: &music,
-                snapshot: Some(&snapshot),
+                snapshot: Some(snapshot),
                 volume_ok: true,
             }];
-            let published = build(&settings, &views, cache);
+            let published = build(&settings, &views, &store).unwrap();
             (
                 published.index.full.etag.clone(),
                 published.index.files.etag.clone(),
             )
         };
-        let mut cache = ItemCache::default();
-        let (full_a, files_a) = build_with(None, &mut cache);
-        let (full_b, files_b) = build_with(Some(r#"{"tags":{"title":"x"}}"#), &mut cache);
+        let (full_a, files_a) = build_with(None);
+        let (full_b, files_b) = build_with(Some(r#"{"tags":{"title":"x"}}"#));
         assert_ne!(full_a, full_b);
         assert_eq!(files_a, files_b);
-        let (full_c, _) = build_with(Some(r#"{"tags":{"title":"x"}}"#), &mut cache);
+        let (full_c, _) = build_with(Some(r#"{"tags":{"title":"x"}}"#));
         assert_eq!(full_b, full_c);
     }
 
@@ -530,7 +503,8 @@ mod tests {
     fn an_empty_server_serves_an_empty_index() {
         let settings = Settings::new();
         let published = Published::empty(&settings);
-        let body: Value = serde_json::from_slice(&published.index.full.plain).unwrap();
+        let body: Value =
+            serde_json::from_slice(&published.index.full.plain_bytes().unwrap()).unwrap();
         assert_eq!(
             body,
             serde_json::json!({"folders": [], "items": [], "offline": []})

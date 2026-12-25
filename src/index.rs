@@ -53,7 +53,7 @@ impl ReadStatus {
 
 /// One indexed file.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FileRecord {
+pub struct FileRecord<M = Metadata> {
     pub size: u64,
     /// Full precision, nanoseconds since the Unix epoch.
     pub mtime_ns: i64,
@@ -63,11 +63,21 @@ pub struct FileRecord {
     pub reader_version: u32,
     pub status: ReadStatus,
     /// The metadata as a JSON object merged into the item (`audio`/`video` and `tags`).
-    pub meta: Option<Arc<str>>,
+    pub meta: M,
 }
 
-/// One shared folder's published files, by path.
-pub type Snapshot = BTreeMap<String, FileRecord>;
+/// A retry that failed temporarily must preserve the last good tags in SQLite.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Metadata {
+    Replace(Option<String>),
+    Keep,
+}
+
+/// Snapshots retain only the fields needed for scan comparisons and retries.
+pub type FileEntry = FileRecord<()>;
+
+/// Paths are shared with the HTTP routing table.
+pub type Snapshot = BTreeMap<Arc<str>, FileEntry>;
 
 /// A change to one folder's snapshot.
 #[derive(Clone, Debug)]
@@ -177,8 +187,7 @@ impl IndexStore {
             }
         }
         let mut files = self.conn.prepare(
-            "SELECT folder, path, size, mtime_ns, reader_version, status, attempts, retry_at, meta,
-                    ctime_ns
+            "SELECT folder, path, size, mtime_ns, reader_version, status, attempts, retry_at, ctime_ns
              FROM files",
         )?;
         let rows = files.query_map([], |row| {
@@ -188,10 +197,10 @@ impl IndexStore {
                 FileRecord {
                     size: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
                     mtime_ns: row.get(3)?,
-                    ctime_ns: row.get(9)?,
+                    ctime_ns: row.get(8)?,
                     reader_version: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
                     status: ReadStatus::from_columns(row.get(5)?, row.get(6)?, row.get(7)?),
-                    meta: row.get::<_, Option<String>>(8)?.map(Arc::from),
+                    meta: (),
                 },
             ))
         })?;
@@ -202,10 +211,43 @@ impl IndexStore {
                 .ok()
                 .and_then(|id| snapshots.get_mut(&id))
             {
-                snapshot.insert(path, record);
+                snapshot.insert(path.into(), record);
             }
         }
+        drop(files);
+        drop(folders);
+        let _ = self.conn.release_memory();
         Ok(snapshots)
+    }
+
+    /// A publication must never trigger schema recovery or create a missing database.
+    pub(crate) fn reader(path: &Path) -> Result<Self> {
+        Ok(Self {
+            conn: Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+        })
+    }
+
+    /// SQLite's binary path order matches the snapshot's. Borrow one row at a time.
+    pub(crate) fn visit_metadata(
+        &self,
+        folder: Uuid,
+        snapshot: &Snapshot,
+        mut visit: impl FnMut(&Arc<str>, &FileEntry, Option<&str>),
+    ) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, meta FROM files WHERE folder = ?1 ORDER BY path")?;
+        let mut rows = stmt.query([folder.to_string()])?;
+        for (path, entry) in snapshot {
+            let row = rows.next()?.context("missing index row")?;
+            anyhow::ensure!(
+                row.get_ref(0)?.as_str()? == path.as_ref(),
+                "index path mismatch"
+            );
+            visit(path, entry, row.get_ref(1)?.as_str_or_null()?);
+        }
+        anyhow::ensure!(rows.next()?.is_none(), "unexpected index row");
+        Ok(())
     }
 
     /// Applies changes to one folder's snapshot in a single transaction, marking the folder as
@@ -223,7 +265,7 @@ impl IndexStore {
                      size = excluded.size, mtime_ns = excluded.mtime_ns,
                      reader_version = excluded.reader_version, status = excluded.status,
                      attempts = excluded.attempts, retry_at = excluded.retry_at,
-                     meta = excluded.meta, ctime_ns = excluded.ctime_ns",
+                     meta = CASE WHEN ?11 THEN files.meta ELSE excluded.meta END, ctime_ns = excluded.ctime_ns",
             )?;
             let mut delete =
                 tx.prepare_cached("DELETE FROM files WHERE folder = ?1 AND path = ?2")?;
@@ -240,8 +282,12 @@ impl IndexStore {
                             status,
                             attempts,
                             retry_at,
-                            record.meta.as_deref(),
+                            match &record.meta {
+                                Metadata::Replace(value) => value.as_deref(),
+                                Metadata::Keep => None,
+                            },
                             record.ctime_ns,
+                            matches!(record.meta, Metadata::Keep),
                         ])?;
                     }
                     Change::Delete(path) => {
@@ -256,6 +302,7 @@ impl IndexStore {
             )?;
         }
         tx.commit()?;
+        let _ = self.conn.release_memory();
         Ok(())
     }
 
@@ -266,13 +313,15 @@ impl IndexStore {
         tx.execute("DELETE FROM files WHERE folder = ?1", [&folder])?;
         tx.execute("DELETE FROM snapshots WHERE folder = ?1", [&folder])?;
         tx.commit()?;
+        let _ = self.conn.release_memory();
         Ok(())
     }
 
     /// Marks every file as read by no reader, so all are read again ("Reindex everything").
     pub fn reset_reader_versions(&mut self) -> Result<()> {
         self.conn
-            .execute("UPDATE files SET reader_version = 0", [])?;
+            .execute("UPDATE files SET reader_version = 0, status = CASE WHEN status = 1 THEN 0 ELSE status END", [])?;
+        let _ = self.conn.release_memory();
         Ok(())
     }
 }
@@ -291,7 +340,7 @@ mod tests {
                 attempts: 2,
                 retry_at_ms: 99,
             },
-            meta: Some(Arc::from(r#"{"audio":{}}"#)),
+            meta: Metadata::Replace(Some(r#"{"audio":{}}"#.into())),
         }
     }
 
@@ -321,9 +370,35 @@ mod tests {
         let store = IndexStore::open(&path).unwrap();
         let snapshots = store.load().unwrap();
         assert_eq!(snapshots[&folder].len(), 1);
-        assert_eq!(snapshots[&folder]["b.flac"], record(2));
+        assert_eq!(snapshots[&folder]["b.flac"].size, 2);
+        store
+            .visit_metadata(folder, &snapshots[&folder], |_, _, meta| {
+                assert_eq!(meta, Some(r#"{"audio":{}}"#));
+            })
+            .unwrap();
         // A folder whose scan found nothing still has a snapshot.
         assert!(snapshots[&empty].is_empty());
+    }
+
+    #[test]
+    fn retries_keep_tags_but_a_replacement_can_clear_them() {
+        let mut store = IndexStore::in_memory().unwrap();
+        let folder = Uuid::new_v4();
+        let path = "a.flac";
+        for (meta, expected) in [
+            (record(1).meta, Some(r#"{"audio":{}}"#)),
+            (Metadata::Keep, Some(r#"{"audio":{}}"#)),
+            (Metadata::Replace(None), None),
+        ] {
+            let change = Change::Upsert(path.into(), FileRecord { meta, ..record(1) });
+            store.apply(folder, &[change], 1).unwrap();
+            let snapshots = store.load().unwrap();
+            let snapshot = &snapshots[&folder];
+            assert_eq!(snapshot.len(), 1);
+            store
+                .visit_metadata(folder, snapshot, |_, _, value| assert_eq!(value, expected))
+                .unwrap();
+        }
     }
 
     #[test]

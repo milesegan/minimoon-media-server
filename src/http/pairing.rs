@@ -296,7 +296,11 @@ pub async fn content_url(
         Ok(client) => client,
         Err(response) => return response,
     };
-    if !published.items.contains_key(&id) {
+    if !published
+        .items
+        .get(&id)
+        .is_some_and(|item| published.folder(item.folder).is_some())
+    {
         return error(StatusCode::NOT_FOUND, "not_found", "no such item");
     }
     let (Some(client_id), Some(key)) = (client, published.auth.signing_key.as_deref()) else {
@@ -345,6 +349,7 @@ pub async fn signed_content(
     let head = method == Method::HEAD;
     if published.auth.mode != crate::settings::AuthMode::Pairing {
         // Pairing is off: the server ignores tokens and signatures.
+        drop(published);
         return super::content::serve(&state, &item, &headers, head, None).await;
     }
     let params: HashMap<String, String> = query
@@ -406,6 +411,7 @@ pub async fn signed_content(
     if expires < crate::http::content::unix_now() {
         return error(StatusCode::UNAUTHORIZED, "url_expired", "the URL expired");
     }
+    drop(published);
     super::content::serve(&state, &item, &headers, head, Some(client.clone())).await
 }
 
