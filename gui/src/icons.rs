@@ -17,12 +17,6 @@ macro_rules! glyph {
     };
 }
 
-glyph!(
-    FOLDER,
-    "M2 7 V6 Q2 4 4 4 H9 L12 7 H20 Q22 7 22 9 V18 Q22 20 20 20 H4 Q2 20 2 18 Z M2 10 H22"
-);
-glyph!(DEVICES,"M11 17 H4 Q2 17 2 15 V6 Q2 4 4 4 H18 Q20 4 20 6 V7 M9 17 V20 M6 20 H11 M16 10 H20 Q22 10 22 12 V19 Q22 21 20 21 H16 Q14 21 14 19 V12 Q14 10 16 10 Z M17.5 18 H18.5");
-glyph!(SERVER,"M5 3 H19 Q21 3 21 5 V8 Q21 10 19 10 H5 Q3 10 3 8 V5 Q3 3 5 3 Z M5 14 H19 Q21 14 21 16 V19 Q21 21 19 21 H5 Q3 21 3 19 V16 Q3 14 5 14 Z M7 6.5 H8 M7 17.5 H8");
 glyph!(PLUS, "M12 4 V20 M4 12 H20");
 glyph!(COPY,"M15 6 V5 Q15 3 13 3 H5 Q3 3 3 5 V13 Q3 15 5 15 H6 M11 9 H19 Q21 9 21 11 V19 Q21 21 19 21 H11 Q9 21 9 19 V11 Q9 9 11 9 Z");
 glyph!(CHECK, "M4 12 L10 18 L21 6");
@@ -30,11 +24,33 @@ glyph!(PAUSE, "M8 5 V19 M16 5 V19");
 glyph!(PLAY, "M6 4 L19 12 L6 20 Z");
 glyph!(REFRESH, "M21 4 V10 H15 M20 9 A8.5 8.5 0 1 0 20 16");
 glyph!(
-    INDEX,
-    "M2 7 L12 2 L22 7 L12 12 Z M2 12 L12 17 L22 12 M2 17 L12 22 L22 17"
-);
-glyph!(UPDATE, "M12 2 V16 M6 10 L12 16 L18 10 M4 17 V21 H20 V17");
-glyph!(
     WARNING,
     "M10.3 4 Q12 1 13.7 4 L22 18 Q23.5 21 20 21 H4 Q0.5 21 2 18 Z M12 9 V13 M12 17 V17.2"
 );
+glyph!(
+    PHONE,
+    "M8 2H16Q18 2 18 4V20Q18 22 16 22H8Q6 22 6 20V4Q6 2 8 2ZM12 18V18.3"
+);
+glyph!(
+    EDIT,
+    "M3 21L4 16L17 3Q18 2 19 3L21 5Q22 6 21 7L8 20ZM15 5L19 9"
+);
+glyph!(DOWN, "M5 9L12 16L19 9");
+glyph!(CLOSE, "M6 6L18 18M18 6L6 18");
+pub static DOTS: Icon = Icon {
+    name: "minimoon-actions",
+    view: 24.,
+    body: r#"<g fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></g>"#,
+};
+
+// Rune samples this icon independently, without rebuilding the library on every beat.
+pub static METER: Icon = Icon {
+    name: "minimoon-meter",
+    view: 18.,
+    body: r#"<g fill="currentColor" transform="translate(0 17) scale(1 -1)">
+<rect x="0" y="0" width="3" height="6" rx="1.5"><animate attributeName="height" values="6;9;15;7;6" dur="0.8s" repeatCount="indefinite"/></rect>
+<rect x="5" y="0" width="3" height="9" rx="1.5"><animate attributeName="height" values="9;15;7;6;9" dur="0.8s" repeatCount="indefinite"/></rect>
+<rect x="10" y="0" width="3" height="15" rx="1.5"><animate attributeName="height" values="15;7;6;9;15" dur="0.8s" repeatCount="indefinite"/></rect>
+<rect x="15" y="0" width="3" height="7" rx="1.5"><animate attributeName="height" values="7;6;9;15;7" dur="0.8s" repeatCount="indefinite"/></rect>
+</g>"#,
+};

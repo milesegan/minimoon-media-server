@@ -740,6 +740,26 @@ impl Locale {
             Self::Ja => format!("{n}件のメタデータが読み取れません"),
         }
     }
+    pub fn more(self) -> &'static str {
+        match self {
+            Self::En => "More",
+            Self::De => "Mehr",
+            Self::Es => "Más",
+            Self::Fr => "Plus",
+            Self::Ja => "その他",
+        }
+    }
+
+    pub fn pairing_title(self, name: &str) -> String {
+        match self {
+            Self::En => format!("{name} wants to pair"),
+            Self::De => format!("{name} möchte sich koppeln"),
+            Self::Es => format!("{name} quiere enlazarse"),
+            Self::Fr => format!("{name} souhaite se jumeler"),
+            Self::Ja => format!("{name} がペアリングを要求しています"),
+        }
+    }
+
     pub fn instruction(self, app: &str, platform: &str) -> String {
         match self {
             Self::En => format!("Enter this code in {app} on {platform}."),

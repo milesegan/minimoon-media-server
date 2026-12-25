@@ -174,7 +174,10 @@ async fn serve(
         };
         ui.update(move |s, tx| {
             if let Some(view) = snapshot {
-                s.refresh(view, tx)
+                if s.server_name() != Some(view.name.as_str()) {
+                    tx.set_title(format!("{} – {TITLE}", view.name));
+                }
+                s.refresh(view)
             }
             if let Some(result) = result {
                 let failed = result.is_err();
@@ -317,11 +320,7 @@ fn main() -> Result<()> {
         min_size: Some((740., 140.)),
         ..AppSpec::without_init(TITLE, (780., 740.), ui::view)
     })
-    // Keep the scroll viewport below AppKit's title bar and traffic lights.
-    .chrome(rune::Chrome {
-        full_size_content: false,
-        ..Default::default()
-    })
+    .chrome(ui::CHROME)
     .fit_content_height()
     .with_state(state)
     .args([]);
