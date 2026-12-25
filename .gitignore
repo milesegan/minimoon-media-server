@@ -1,3 +1,7 @@
-/.blood
+.blood/
 /build
+/cli
+/app
+/packages/cli/cli
+/packages/app/app
 *.log

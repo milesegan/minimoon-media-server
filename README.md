@@ -21,12 +21,12 @@ Media Protocol (MMP) v1, specified in
 
 ## Workspace layout
 
-- `core/` (`minimoon` library) — MMP v1 HTTP/1.1 server, streaming range & SSE support, SQLite
+- `packages/core/` (`minimoon` library) — MMP v1 HTTP/1.1 server, streaming range & SSE support, SQLite
   index (`bsqlite`), audio & video readers, artwork resizing (`image`), Bonjour (`mdns_sd`),
-  FSEvents & DiskArbitration platform shim (`core/c/platform.c`), and idle-sleep assertions.
-- `cli/` (`minimoon.cli`) — Terminal server binary with animated progress bar, ETA, pairing
+  FSEvents & DiskArbitration platform shim (`packages/core/c/platform.c`), and idle-sleep assertions.
+- `packages/cli/` (`minimoon.cli`) — Terminal server binary with animated progress bar, ETA, pairing
   code output, and Ctrl-C shutdown.
-- `app/` (`minimoon.app`) — Native desktop UI application running the server in-process.
+- `packages/app/` (`minimoon.app`) — Native desktop UI application running the server in-process.
 - `vendor/audio_metadata/` — Vendored copy of `milesegan/blood-audio-metadata` with its package
   name normalized from `audio-metadata` to `audio_metadata` for Blood's package naming rules.
 
@@ -41,8 +41,8 @@ blood run minimoon.cli.main -- ~/Music ~/Movies
 Or build a standalone native binary:
 
 ```sh
-blood build minimoon.cli.main -o build/minimoon-media-server
-./build/minimoon-media-server ~/Music ~/Movies
+blood build minimoon.cli.main
+./cli ~/Music ~/Movies
 ```
 
 Options:
@@ -69,8 +69,8 @@ blood run minimoon.app.main
 Or build a standalone native binary:
 
 ```sh
-blood build minimoon.app.main -o build/minimoon-media-server-app
-./build/minimoon-media-server-app
+blood build minimoon.app.main
+./app
 ```
 
 It accepts `--data-dir <dir>` and `--port <port>` and shares the same data directory as the CLI
@@ -84,12 +84,12 @@ blood test
 blood lint
 ```
 
-- `core/core_tests.blood` and `core/integration_tests.blood` test all core modules plus live
+- `packages/core/core_tests.blood` and `packages/core/integration_tests.blood` test all core modules plus live
   end-to-end HTTP/1.1 servers (index, gzip, 304, byte ranges, `If-Range`, JPEG artwork resize,
   pairing, HMAC signed URLs, and device revocation).
-- `cli/cli_tests.blood` tests CLI option parsing, table & count formatting, progress bar/ETA
+- `packages/cli/cli_tests.blood` tests CLI option parsing, table & count formatting, progress bar/ETA
   rendering, and folder status monitoring.
-- `app/app_tests.blood` tests UI formatting, folder status summarization, pairing/toast state
+- `packages/app/app_tests.blood` tests UI formatting, folder status summarization, pairing/toast state
   transitions, and headless UI scene rendering (`ui.FakeShell` + `ui.OutlineText`).
 
 ## HTTP API
