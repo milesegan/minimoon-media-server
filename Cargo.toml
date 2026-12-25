@@ -66,3 +66,8 @@ notify = "8.2.2"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Power"] }
+
+# Keep the GUI's __eh_frame below the macOS linker's 16 MiB compact-unwind
+# limit in dev and test builds while leaving MiniMoon itself unoptimized.
+[profile.dev.package.rune-runtime]
+opt-level = 2
