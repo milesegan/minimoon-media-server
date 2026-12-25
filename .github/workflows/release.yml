@@ -49,7 +49,8 @@ jobs:
           plutil -insert CFBundleShortVersionString -string "$VERSION" "$app/Contents/Info.plist"
           exe=minimoon-media-server-gui
           lipo -create target/{aarch64,x86_64}-apple-darwin/release/"$exe" -output "$app/Contents/MacOS/$exe"
-          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/$exe"
+          lipo "$app/Contents/MacOS/$exe" -verify_arch arm64
+          lipo "$app/Contents/MacOS/$exe" -verify_arch x86_64
           ln -s /Applications target/dmg/Applications
       - uses: apple-actions/import-codesign-certs@v3
         if: runner.os == 'macOS'
