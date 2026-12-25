@@ -391,8 +391,8 @@ priv enum AuthResult {
     Denied { code: str, message: str }
 }
 
-priv fn check_auth(pub_view: Published, headers: Map<str, str>) -> AuthResult {
-    if pub_view.auth.mode != .Pairing {
+priv fn check_auth(auth: AuthState, headers: Map<str, str>) -> AuthResult {
+    if auth.mode != .Pairing {
         return .Allowed(.None)
     }
     let .Some(auth_hdr) = headers.lookup("authorization") else {
@@ -403,7 +403,7 @@ priv fn check_auth(pub_view: Published, headers: Map<str, str>) -> AuthResult {
     }
     let tok = auth_hdr[7..].trim()
     let hash = token_hash(tok)
-    for d in pub_view.auth.devices {
+    for d in auth.devices {
         if d.token_hash == hash {
             if d.revoked {
                 return .Denied { code: "token_revoked", message: "this device was revoked" }
@@ -415,26 +415,20 @@ priv fn check_auth(pub_view: Published, headers: Map<str, str>) -> AuthResult {
 }
 
 priv fn still_paired(ctx: HttpContext, client: Option<str>) -> bool {
-    let .Some(cid) = client else { return true }
-    let pub_view = ctx.library.published()
-    for d in pub_view.auth.devices {
-        if d.client_id == cid && !d.revoked {
-            return true
-        }
-    }
-    false
+    ctx.library.still_paired(client)
 }
 
 priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let pub_view = ctx.library.published()
-    let paired = check_auth(pub_view, req.headers) is .Allowed(_)
+    let auth = ctx.library.auth_state()
+    let paired = check_auth(auth, req.headers) is .Allowed(_)
+    let info = ctx.library.server_info()
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"id\":")
-    push_json_str(mut out, pub_view.server_id)
+    push_json_str(mut out, info.server_id)
     out.push_str(",\"name\":")
-    push_json_str(mut out, pub_view.name)
+    push_json_str(mut out, info.name)
     out.push_str(",\"auth\":")
-    push_json_str(mut out, pub_view.auth.mode.as_str())
+    push_json_str(mut out, info.auth_mode.as_str())
     out.push_str(",\"protocol\":{\"major\":")
     out.push_u64(PROTOCOL_MAJOR.to_u64())
     out.push_str(",\"minor\":")
@@ -444,9 +438,9 @@ priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, 
     out.push_byte('}')
     if paired {
         out.push_str(",\"sharedFolders\":[")
-        for i in 0..pub_view.folders.len() {
+        for i in 0..info.folders.len() {
             if i > 0 { out.push_byte(',') }
-            let f = pub_view.folders[i]
+            let f = info.folders[i]
             out.push_str("{\"id\":")
             push_json_str(mut out, f.id)
             out.push_str(",\"name\":")
@@ -456,9 +450,9 @@ priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, 
             out.push_byte('}')
         }
         out.push_str("],\"index\":{\"etag\":")
-        push_json_str(mut out, pub_view.index.full.etag)
+        push_json_str(mut out, info.full_etag)
         out.push_str(",\"filesEtag\":")
-        push_json_str(mut out, pub_view.index.files.etag)
+        push_json_str(mut out, info.files_etag)
         out.push_byte('}')
     }
     out.push_byte('}')
@@ -467,75 +461,75 @@ priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, 
 }
 
 priv fn handle_index(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let pub_view = ctx.library.published()
-    if check_auth(pub_view, req.headers) is .Denied { code, message } {
+    let auth = ctx.library.auth_state()
+    if check_auth(auth, req.headers) is .Denied { code, message } {
         return send_error(fd, 401, code, message, req.keep_alive)
     }
-    let view_kind = "full"
+    let files_only = false
     if !req.query.is_empty() {
         for pair in req.query.split("&") {
             if pair.starts_with("view=") {
                 let v = pair[5..].clone()
-                if v == "full" || v == "files" {
-                    view_kind = v
+                if v == "full" {
+                    files_only = false
+                } else if v == "files" {
+                    files_only = true
                 } else {
                     return send_error(fd, 400, "unsupported_feature", "view must be full or files", req.keep_alive)
                 }
             }
         }
     }
-    let rep = if view_kind == "files" { pub_view.index.files } else { pub_view.index.full }
-    let etag = rep.etag.clone()
-    if none_match(req.headers.lookup("if-none-match"), etag) {
-        return send_response(fd, 304, [("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")], [], true, req.keep_alive)
-    }
     let want_gz = accepts_gzip(req.headers.lookup("accept-encoding"))
-    if want_gz {
-        let body = rep.gzipped()
-        send_response(
-            fd,
-            200,
-            [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache"), ("Content-Encoding", "gzip")],
-            body,
-            head,
-            req.keep_alive,
-        )
-    } else {
-        send_response(
-            fd,
-            200,
-            [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")],
-            rep.plain,
-            head,
-            req.keep_alive,
-        )
+    match ctx.library.fetch_index(files_only, want_gz, req.headers.lookup("if-none-match")) {
+        .NotModified(etag) => {
+            send_response(fd, 304, [("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")], [], true, req.keep_alive)
+        }
+        .Body { etag, gzipped, data } => {
+            if gzipped {
+                send_response(
+                    fd,
+                    200,
+                    [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache"), ("Content-Encoding", "gzip")],
+                    data,
+                    head,
+                    req.keep_alive,
+                )
+            } else {
+                send_response(
+                    fd,
+                    200,
+                    [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")],
+                    data,
+                    head,
+                    req.keep_alive,
+                )
+            }
+        }
     }
 }
 
 priv fn handle_item_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
-    let pub_view = ctx.library.published()
-    let client = match check_auth(pub_view, req.headers) {
+    let auth = ctx.library.auth_state()
+    let client = match check_auth(auth, req.headers) {
         .Allowed(c) => c
         .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
     }
-    let .Some(item) = pub_view.items.lookup(id) else {
+    let .Some((item, folder)) = ctx.library.lookup_item(id) else {
         return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
     }
-    serve_content(fd, pub_view, item, req, ctx, head, client)
+    serve_content(fd, folder, item, req, ctx, head, client)
 }
 
 priv fn serve_content(
     fd: std.os.Fd,
-    pub_view: Published,
+    folder: PublishedFolder,
     item: ServedItem,
     req: ParsedHttpReq,
     ctx: HttpContext,
     head: bool,
     client: Option<str>,
 ) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
-    let .Some(folder) = pub_view.folder_cloned(item.folder) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
-    }
     if !folder.available {
         return send_error(fd, 503, "folder_unavailable", "the item's shared folder is unavailable", req.keep_alive)
     }
@@ -554,7 +548,8 @@ priv fn serve_content(
     }
     let etag = content_etag(file_size, mtime_ns, item.rev)
     let last_mod = format_http_date(mtime_ns / 1_000_000_000i64)
-    let content_type: str = if item.mime is .Some(m) { m.clone() } else { "application/octet-stream" }
+    let ft = file_type(split_name(item.path))
+    let content_type: str = if ft.mime is .Some(m) { m.clone() } else { "application/octet-stream" }
 
     if none_match(req.headers.lookup("if-none-match"), etag) {
         return send_response(fd, 304, [("Accept-Ranges", "bytes"), ("ETag", etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
@@ -641,8 +636,8 @@ priv fn serve_content(
 }
 
 priv fn handle_item_art(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
-    let pub_view = ctx.library.published()
-    let client = match check_auth(pub_view, req.headers) {
+    let auth = ctx.library.auth_state()
+    let client = match check_auth(auth, req.headers) {
         .Allowed(c) => c
         .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
     }
@@ -650,10 +645,7 @@ priv fn handle_item_art(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpCon
         .Ok(ms) => ms
         .Err(msg) => return send_error(fd, 400, "unsupported_feature", msg, req.keep_alive)
     }
-    let .Some(item) = pub_view.items.lookup(id) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
-    }
-    let .Some(folder) = pub_view.folder_cloned(item.folder) else {
+    let .Some((item, folder)) = ctx.library.lookup_item(id) else {
         return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
     }
     if !folder.available {
@@ -666,17 +658,18 @@ priv fn handle_item_art(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpCon
     let c_etag = content_etag(st.len, st.modified.ns, item.rev)
     let c_etag_inner = if c_etag.len() >= 2 { c_etag[1..c_etag.len() - 1].clone() } else { c_etag.clone() }
     let last_mod = format_http_date(st.modified.ns / 1_000_000_000i64)
-    let is_image = file_type(split_name(item.path)).kind == .Image
+    let ft = file_type(split_name(item.path))
+    let is_image = ft.kind == .Image
 
     let .Some(ms) = max_size else {
         if is_image {
-            return serve_content(fd, pub_view, item, req, ctx, head, client)
+            return serve_content(fd, folder, item, req, ctx, head, client)
         }
         let art_etag = "\"$c_etag_inner-art\""
         if none_match(req.headers.lookup("if-none-match"), art_etag) {
             return send_response(fd, 304, [("ETag", art_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
         }
-        let pic_opt = read_art(path, item.reader) catch { _ => .None }
+        let pic_opt = read_art(path, ft.reader) catch { _ => .None }
         let .Some(pic) = pic_opt else {
             return send_error(fd, 404, "not_found", "this item has no embedded art", req.keep_alive)
         }
@@ -687,21 +680,18 @@ priv fn handle_item_art(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpCon
     if none_match(req.headers.lookup("if-none-match"), resized_etag) {
         return send_response(fd, 304, [("ETag", resized_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
     }
-    let .Some(jpeg) = load_or_resize_art(ctx.art_cache_dir, id, c_etag, ms, path, is_image, item.reader) else {
+    let .Some(jpeg) = load_or_resize_art(ctx.art_cache_dir, id, c_etag, ms, path, is_image, ft.reader) else {
         return send_error(fd, 404, "not_found", "this item has no art to resize", req.keep_alive)
     }
     send_response(fd, 200, [("ETag", resized_etag), ("Last-Modified", last_mod), ("Content-Type", "image/jpeg")], jpeg, head, req.keep_alive)
 }
 
 priv fn handle_item_lyrics(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let pub_view = ctx.library.published()
-    if check_auth(pub_view, req.headers) is .Denied { code, message } {
+    let auth = ctx.library.auth_state()
+    if check_auth(auth, req.headers) is .Denied { code, message } {
         return send_error(fd, 401, code, message, req.keep_alive)
     }
-    let .Some(item) = pub_view.items.lookup(id) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
-    }
-    let .Some(folder) = pub_view.folder_cloned(item.folder) else {
+    let .Some((item, folder)) = ctx.library.lookup_item(id) else {
         return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
     }
     if !folder.available {
@@ -718,7 +708,8 @@ priv fn handle_item_lyrics(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: Http
     if none_match(req.headers.lookup("if-none-match"), lyr_etag) {
         return send_response(fd, 304, [("ETag", lyr_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
     }
-    let text_opt = read_lyrics(path, item.reader) catch { _ => .None }
+    let ft = file_type(split_name(item.path))
+    let text_opt = read_lyrics(path, ft.reader) catch { _ => .None }
     let .Some(text) = text_opt else {
         return send_error(fd, 404, "not_found", "this item has no embedded lyrics", req.keep_alive)
     }
@@ -726,8 +717,8 @@ priv fn handle_item_lyrics(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: Http
 }
 
 priv fn handle_pair(fd: std.os.Fd, peer_ip: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
-    let pub_view = ctx.library.published()
-    if pub_view.auth.mode != .Pairing {
+    let auth = ctx.library.auth_state()
+    if auth.mode != .Pairing {
         return send_error(fd, 400, "unsupported_feature", "this server doesn't require pairing", req.keep_alive)
     }
     let now_ns = std.sys.Clock.now()
@@ -789,15 +780,15 @@ priv fn handle_pair_confirm(fd: std.os.Fd, peer_ip: str, pairing_id: str, req: P
 }
 
 priv fn handle_content_url(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let pub_view = ctx.library.published()
-    let client_opt = match check_auth(pub_view, req.headers) {
+    let auth = ctx.library.auth_state()
+    let client_opt = match check_auth(auth, req.headers) {
         .Allowed(c) => c
         .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
     }
-    if !pub_view.items.contains(id) {
+    if !ctx.library.has_item(id) {
         return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
     }
-    let (client_id, key) = match (client_opt, pub_view.auth.signing_key) {
+    let (client_id, key) = match (client_opt, auth.signing_key) {
         (.Some(c), .Some(k)) => (c, k)
         _ => {
             let out = std.bytes.Bytes.new()
@@ -808,7 +799,7 @@ priv fn handle_content_url(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: Http
         }
     }
     let gen_opt: Option<u64> = .None
-    for d in pub_view.auth.devices {
+    for d in auth.devices {
         if d.client_id == client_id {
             gen_opt = .Some(d.generation)
             break
@@ -832,12 +823,12 @@ priv fn handle_content_url(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: Http
 }
 
 priv fn handle_signed_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
-    let pub_view = ctx.library.published()
-    let .Some(item) = pub_view.items.lookup(id) else {
+    let .Some((item, folder)) = ctx.library.lookup_item(id) else {
         return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
     }
-    if pub_view.auth.mode != .Pairing {
-        return serve_content(fd, pub_view, item, req, ctx, head, .None)
+    let auth = ctx.library.auth_state()
+    if auth.mode != .Pairing {
+        return serve_content(fd, folder, item, req, ctx, head, .None)
     }
     let params: Map<str, str> = Map.new()
     for pair in req.query.split("&") {
@@ -862,7 +853,7 @@ priv fn handle_signed_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: H
     let (.Some(gen), .Some(exp)) = (gen_opt, exp_opt) else {
         return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
     }
-    let .Some(key) = pub_view.auth.signing_key else {
+    let .Some(key) = auth.signing_key else {
         return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
     }
     let sig_dec: Option<Vec<u8>> = try std.enc.base64_decode_vec(sig_s, .UrlNoPad)
@@ -873,7 +864,7 @@ priv fn handle_signed_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: H
         return send_error(fd, 401, "not_paired", "bad signature", req.keep_alive)
     }
     let matched_dev: Option<PairedDevice> = .None
-    for d in pub_view.auth.devices {
+    for d in auth.devices {
         if d.client_id == client {
             matched_dev = .Some(d.clone())
             break
@@ -889,12 +880,12 @@ priv fn handle_signed_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: H
     if exp < now_s {
         return send_error(fd, 401, "url_expired", "the URL expired", req.keep_alive)
     }
-    serve_content(fd, pub_view, item, req, ctx, head, .Some(client))
+    serve_content(fd, folder, item, req, ctx, head, .Some(client))
 }
 
 priv fn handle_events(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext) needs { std.sys.Net, std.sys.Clock } {
-    let pub_view = ctx.library.published()
-    let client = match check_auth(pub_view, req.headers) {
+    let auth = ctx.library.auth_state()
+    let client = match check_auth(auth, req.headers) {
         .Allowed(c) => c
         .Denied { code, message } => {
             let _ = send_error(fd, 401, code, message, false)

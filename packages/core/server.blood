@@ -404,11 +404,11 @@ priv fn run_http_loop(
             c.bind_error = .None
         }
 
-        let conn_ch: std.sync.Channel<(std.os.Fd, HttpContext)> = std.sync.Channel.new(64)
+        let conn_ch: std.sync.Channel<(std.os.Fd, HttpContext)> = std.sync.Channel.new(32)
         // Spawn a pool of HTTP worker tasks inside a scoped group; closing `conn_ch` joins them all cleanly
         scope {
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-            for _ in 0..16u64 {
+            for _ in 0..8u64 {
                 let w = fork {
                     http_worker_loop(conn_ch)
                 }

@@ -142,7 +142,7 @@ priv fn run_desktop_app() -> u8 needs {
 
                 let r = ui.app.Runner.open<ui.app.Main, Msg>()
                 defer r.close()
-                r.set_idle_wait_ms(250)
+                r.set_idle_wait_ms(400)
 
                 let state = move init_state
                 let last_poll_ns: u64 = 0
@@ -167,7 +167,7 @@ priv fn run_desktop_app() -> u8 needs {
                         opened = true
                     }
                     let now_ns = std.sys.Clock.now()
-                    if now_ns >= last_poll_ns + 350_000_000u64 {
+                    if now_ns >= last_poll_ns + 500_000_000u64 {
                         last_poll_ns = now_ns
                         let prev_snap = state.snapshot.clone()
                         let prev_phase = state.phase.clone()

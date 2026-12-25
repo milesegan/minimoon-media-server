@@ -1,25 +1,33 @@
 namespace minimoon
 
-/// One index representation: plain JSON, lazy gzip, and weak content-derived ETag (MMP v1 §5).
+// Compact published HTTP view: stores gzipped index representations (decompressing on demand
+// only for clients without gzip), compact `ServedItem` entries without duplicate UUID/MIME
+// strings, and streams JSON directly into Bytes without retaining an ItemCache in RAM.
+
+/// One index representation: gzipped bytes, original uncompressed length, and weak ETag (MMP v1 §5).
 @derive(Eq, Show)
 pub struct Representation {
     pub etag: str
-    pub plain: Vec<u8>
-    pub gzip: Option<Vec<u8>> = .None
+    pub plain_len: u64
+    pub gzip: Vec<u8>
 }
 
-pub fn Representation.new(move plain: Vec<u8>) -> Representation {
+pub fn Representation.new(plain: [u8]) -> Representation {
     let etag = weak_etag(plain)
-    Representation { etag, plain, gzip: .None }
+    let gz = std.compress.gzip.compress(plain)
+    // Trim any doubling slack from compressor output buffer
+    let exact: Vec<u8> = Vec.with_capacity(gz.len())
+    for b in gz { exact.push(b) }
+    Representation {
+        etag
+        plain_len: plain.len()
+        gzip: move exact
+    }
 }
 
-pub fn Representation.gzipped(mut rep: Representation) -> Vec<u8> {
-    if rep.gzip is .Some(gz) {
-        return gz.clone()
-    }
-    let gz = std.compress.gzip.compress(rep.plain)
-    rep.gzip = .Some(gz.clone())
-    gz
+pub fn Representation.plain_bytes(rep: Representation) -> Vec<u8> {
+    let cap = rep.plain_len + 64
+    std.compress.gzip.decompress(rep.gzip, cap) catch { _ => [] }
 }
 
 @derive(Eq, Show)
@@ -36,12 +44,11 @@ pub struct PublishedFolder {
     pub root: str
 }
 
+/// Compact per-item routing entry (derives `reader` and `mime` on demand from `path`).
 @derive(Eq, Show)
 pub struct ServedItem {
-    pub folder: str
+    pub folder_idx: u32
     pub path: str
-    pub reader: Option<ReaderKind>
-    pub mime: Option<str>
     pub rev: u64
 }
 
@@ -77,19 +84,6 @@ pub fn auth_state_from_settings(s: Settings) -> AuthState {
     }
 }
 
-pub fn Published.empty(s: Settings) -> Published needs { PlatformSys } {
-    let cache = ItemCache {}
-    let (views, items) = build_index_views(s, [], mut cache)
-    Published {
-        server_id: s.server_id.clone()
-        name: s.display_name()
-        folders: []
-        index: views
-        items
-        auth: auth_state_from_settings(s)
-    }
-}
-
 pub fn Published.folder_cloned(p: Published, id: str) -> Option<PublishedFolder> {
     for f in p.folders {
         if f.id == id {
@@ -99,42 +93,29 @@ pub fn Published.folder_cloned(p: Published, id: str) -> Option<PublishedFolder>
     .None
 }
 
-/// Input view for one shared folder when rebuilding `Published`.
-pub struct FolderSnapshotView {
-    pub settings: SharedFolderSettings
-    pub snapshot: Option<Snapshot>
-    pub volume_ok: bool
+pub fn Published.folder_at(p: Published, idx: u32) -> Option<PublishedFolder> {
+    let i = idx.to_u64()
+    if i < p.folders.len() {
+        .Some(p.folders[i].clone())
+    } else {
+        .None
+    }
 }
 
-pub fn FolderSnapshotView.available(v: FolderSnapshotView) -> bool {
-    v.volume_ok && v.snapshot.is_some()
-}
-
-priv struct CachedItemJson {
-    size: u64
-    mtime_ns: i64
-    rev: u64
-    meta: Option<str>
-    full: str
-    files: str
-}
-
-/// Caches per-item JSON strings across index rebuilds.
-pub struct ItemCache {
-    priv items: Map<str, CachedItemJson> = Map.new()
-}
-
-priv fn item_cache_key(folder_id: str, path: str) -> str {
-    "$folder_id\n$path"
-}
-
-priv fn item_json_pair(folder: str, path: str, record: FileRecord, rev: u64) -> (str, str) {
+/// Streams a single item's JSON directly into `full_out` and `files_out` with zero intermediate String allocs.
+priv fn push_item_json_pair(
+    folder: str,
+    path: str,
+    record: FileRecord,
+    rev: u64,
+    mut full: std.bytes.Bytes,
+    mut files: std.bytes.Bytes,
+) {
     let id = item_id(folder, path)
     let (dir, name) = split_path(path)
     let ft = file_type(name)
     let mtime = ns_to_ms(record.mtime_ns)
 
-    let full = std.bytes.Bytes.with_capacity(256)
     full.push_str("{\"id\":")
     push_json_str(mut full, id)
     full.push_str(",\"sharedFolderId\":")
@@ -169,7 +150,6 @@ priv fn item_json_pair(folder: str, path: str, record: FileRecord, rev: u64) -> 
     }
     full.push_byte('}')
 
-    let files = std.bytes.Bytes.with_capacity(160)
     files.push_str("{\"id\":")
     push_json_str(mut files, id)
     files.push_str(",\"sharedFolderId\":")
@@ -177,70 +157,60 @@ priv fn item_json_pair(folder: str, path: str, record: FileRecord, rev: u64) -> 
     files.push_str(",\"path\":")
     push_json_str(mut files, path)
     files.push_str(",\"size\":")
-    files.push_u64(record.size)
-    files.push_str(",\"mtime\":")
-    files.push_i64(mtime)
-    files.push_str(",\"rev\":")
-    push_json_str_u64_end(mut files, rev)
-    (full.to_str() ?? "{}", files.to_str() ?? "{}")
+    push_json_str_u64_pair(mut files, record.size, mtime, rev)
 }
 
-priv fn push_json_str_u64_end(mut out: std.bytes.Bytes, v: u64) {
-    out.push_u64(v)
+priv fn push_json_str_u64_pair(mut out: std.bytes.Bytes, size: u64, mtime: i64, rev: u64) {
+    out.push_u64(size)
+    out.push_str(",\"mtime\":")
+    out.push_i64(mtime)
+    out.push_str(",\"rev\":")
+    out.push_u64(rev)
     out.push_byte('}')
 }
 
-pub fn build_published(s: Settings, folders: [FolderSnapshotView], mut cache: ItemCache) -> Published needs { PlatformSys } {
+/// Builds `Published` directly from `Settings` and borrowed `FolderRuntime` snapshots
+/// without cloning any `Snapshot` or keeping an in-memory `ItemCache`.
+pub fn build_published_direct(s: Settings, folders: Map<str, FolderRuntime>) -> Published needs { PlatformSys } {
     let pub_folders: Vec<PublishedFolder> = []
-    for i in 0..folders.len() {
-        let v = folders[i]
+    let offline: Vec<str> = []
+    let total_items_est: u64 = 0
+
+    for f in s.shared_folders {
+        let avail = if folders.get_view(f.id) is .Some(rt) {
+            if rt.snapshot is .Some(snap) {
+                total_items_est += snap.files.len()
+            }
+            rt.volume_ok && rt.snapshot.is_some()
+        } else {
+            false
+        }
+        if !avail {
+            offline.push(f.id.clone())
+        }
         pub_folders.push(PublishedFolder {
-            id: v.settings.id.clone()
-            name: v.settings.name.clone()
-            available: v.available()
-            root: v.settings.path.clone()
+            id: f.id.clone()
+            name: f.name.clone()
+            available: avail
+            root: f.path.clone()
         })
     }
-    let (views, items) = build_index_views(s, folders, mut cache)
-    Published {
-        server_id: s.server_id.clone()
-        name: s.display_name()
-        folders: pub_folders
-        index: views
-        items
-        auth: auth_state_from_settings(s)
-    }
-}
 
-priv fn build_index_views(s: Settings, folders: [FolderSnapshotView], mut cache: ItemCache) -> (IndexViews, Map<str, ServedItem>) {
-    let folder_jsons: Vec<str> = []
-    let full_items: Vec<str> = []
-    let file_items: Vec<str> = []
-    let offline: Vec<str> = []
-    let served: Map<str, ServedItem> = Map.new()
-    let live_keys: Set<str> = Set.new()
+    // Stream full JSON: {"folders":[...],"items":[...],"offline":[...]}
+    let full_out = std.bytes.Bytes.with_capacity(512 + total_items_est * 320)
+    full_out.push_str("{\"folders\":[")
+    let folder_count: u64 = 0
 
-    for fi in 0..folders.len() {
-        let v = folders[fi]
-        let fid = v.settings.id
-        if !v.available() {
-            offline.push(fid.clone())
-        }
-        let .Some(snap) = v.snapshot else { continue }
+    // Pass 1: emit folder tree entries in deterministic sorted order
+    for fi in 0..s.shared_folders.len() {
+        let f = s.shared_folders[fi]
+        let .Some(rt) = folders.get_view(f.id) else { continue }
+        let .Some(snap) = rt.snapshot else { continue }
         if snap.files.is_empty() { continue }
 
-        // Sort paths deterministically so ETags are stable
-        let paths: Vec<str> = []
-        let raw_keys = snap.files.keys_view()
-        for k in raw_keys {
-            paths.push(k.clone())
-        }
-        paths.sort_by { a, b => std.bytes.cmp(a, b) }
-
-        // Collect all ancestor directories up to ""
         let dir_set: Set<str> = Set.new()
-        dir_set.insert("")
-        for p in paths {
+        let _ = dir_set.insert("")
+        for p in snap.files.keys_view() {
             let (dir, _) = split_path(p)
             let cur = dir
             while !cur.is_empty() && dir_set.insert(cur.clone()) {
@@ -248,117 +218,92 @@ priv fn build_index_views(s: Settings, folders: [FolderSnapshotView], mut cache:
                 cur = parent
             }
         }
-        let dirs: Vec<str> = []
-        let dkeys = dir_set.items_view()
-        for d in dkeys { dirs.push(d.clone()) }
+        let dirs: Vec<str> = Vec.with_capacity(dir_set.len())
+        for d in dir_set.items_view() { dirs.push(d.clone()) }
         dirs.sort_by { a, b => std.bytes.cmp(a, b) }
 
         for dir in dirs {
-            let fb = std.bytes.Bytes.with_capacity(128)
-            fb.push_str("{\"id\":")
-            push_json_str(mut fb, folder_id(fid, dir))
-            fb.push_str(",\"sharedFolderId\":")
-            push_json_str(mut fb, fid)
+            if folder_count > 0 { full_out.push_byte(',') }
+            folder_count += 1
+            full_out.push_str("{\"id\":")
+            push_json_str(mut full_out, folder_id(f.id, dir))
+            full_out.push_str(",\"sharedFolderId\":")
+            push_json_str(mut full_out, f.id)
             if dir.is_empty() {
-                fb.push_str(",\"name\":")
-                push_json_str(mut fb, v.settings.name)
-                fb.push_str(",\"path\":\"\"}")
+                full_out.push_str(",\"name\":")
+                push_json_str(mut full_out, f.name)
+                full_out.push_str(",\"path\":\"\"}")
             } else {
                 let (parent, dname) = split_path(dir)
-                fb.push_str(",\"parentId\":")
-                push_json_str(mut fb, folder_id(fid, parent))
-                fb.push_str(",\"name\":")
-                push_json_str(mut fb, dname)
-                fb.push_str(",\"path\":")
-                push_json_str(mut fb, dir)
-                fb.push_byte('}')
+                full_out.push_str(",\"parentId\":")
+                push_json_str(mut full_out, folder_id(f.id, parent))
+                full_out.push_str(",\"name\":")
+                push_json_str(mut full_out, dname)
+                full_out.push_str(",\"path\":")
+                push_json_str(mut full_out, dir)
+                full_out.push_byte('}')
             }
-            folder_jsons.push(fb.to_str() ?? "{}")
         }
+    }
 
+    full_out.push_str("],\"items\":[")
+    let files_out = std.bytes.Bytes.with_capacity(256 + total_items_est * 150)
+    files_out.push_str("{\"items\":[")
+
+    let served: Map<str, ServedItem> = Map.new()
+    let item_count: u64 = 0
+
+    // Pass 2: emit sorted items directly into both `full_out` and `files_out`
+    for fi in 0..s.shared_folders.len() {
+        let f = s.shared_folders[fi]
+        let .Some(rt) = folders.get_view(f.id) else { continue }
+        let .Some(snap) = rt.snapshot else { continue }
+        if snap.files.is_empty() { continue }
+
+        let paths: Vec<str> = Vec.with_capacity(snap.files.len())
+        for k in snap.files.keys_view() { paths.push(k.clone()) }
+        paths.sort_by { a, b => std.bytes.cmp(a, b) }
+
+        let f_idx = fi.to_u32()
         for p in paths {
             let .Some(rec) = snap.files.get_view(p) else { continue }
-            let rev = s.rev(fid, p)
-            let ck = item_cache_key(fid, p)
-            live_keys.insert(ck.clone())
-            let fresh = if cache.items.get_view(ck) is .Some(c) {
-                c.size == rec.size && c.mtime_ns == rec.mtime_ns && c.rev == rev && c.meta == rec.meta
-            } else {
-                false
+            let rev = s.rev(f.id, p)
+            if item_count > 0 {
+                full_out.push_byte(',')
+                files_out.push_byte(',')
             }
-            if !fresh {
-                let (fj, flj) = item_json_pair(fid, p, rec.clone(), rev)
-                cache.items.insert(ck.clone(), CachedItemJson {
-                    size: rec.size
-                    mtime_ns: rec.mtime_ns
-                    rev
-                    meta: rec.meta.clone()
-                    full: fj
-                    files: flj
-                })
-            }
-            if cache.items.get_view(ck) is .Some(c) {
-                full_items.push(c.full.clone())
-                file_items.push(c.files.clone())
-            }
-            let ft = file_type(split_name(p))
-            served.insert(item_id(fid, p), ServedItem {
-                folder: fid.clone()
+            item_count += 1
+            push_item_json_pair(f.id, p, rec.clone(), rev, mut full_out, mut files_out)
+            served.insert(item_id(f.id, p), ServedItem {
+                folder_idx: f_idx
                 path: p.clone()
-                reader: ft.reader
-                mime: ft.mime
                 rev
             })
         }
     }
 
-    // Prune stale cache entries
-    let existing_keys: Vec<str> = []
-    for k in cache.items.keys_view() {
-        if !live_keys.contains(k) {
-            existing_keys.push(k.clone())
-        }
-    }
-    for k in existing_keys {
-        let _ = cache.items.remove(k)
-    }
-
+    // Finish both JSON documents with the offline array
     let offline_b = std.bytes.Bytes.new()
-    offline_b.push_byte('[')
+    offline_b.push_str("],\"offline\":[")
     for i in 0..offline.len() {
         if i > 0 { offline_b.push_byte(',') }
         push_json_str(mut offline_b, offline[i])
     }
-    offline_b.push_byte(']')
-    let offline_s = offline_b.to_str() ?? "[]"
+    offline_b.push_str("]}")
+    let tail = offline_b.view_of()
+    full_out.push_bytes(tail)
+    files_out.push_bytes(tail)
 
-    let full_body = join_index_body(true, folder_jsons, full_items, offline_s)
-    let files_body = join_index_body(false, [], file_items, offline_s)
-    let views = IndexViews {
-        full: Representation.new(move full_body)
-        files: Representation.new(move files_body)
-    }
-    (views, served)
-}
+    let full_rep = Representation.new(full_out.view_of())
+    let files_rep = Representation.new(files_out.view_of())
+    let views = IndexViews { full: full_rep, files: files_rep }
 
-priv fn join_index_body(include_folders: bool, folders: [str], items: [str], offline: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256 + items.len() * 128)
-    out.push_byte('{')
-    if include_folders {
-        out.push_str("\"folders\":[")
-        for i in 0..folders.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(folders[i])
-        }
-        out.push_str("],")
+    Published {
+        server_id: s.server_id.clone()
+        name: s.display_name()
+        folders: pub_folders
+        index: views
+        items: served
+        auth: auth_state_from_settings(s)
     }
-    out.push_str("\"items\":[")
-    for i in 0..items.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str(items[i])
-    }
-    out.push_str("],\"offline\":")
-    out.push_str(offline)
-    out.push_byte('}')
-    std.bytes.Bytes.into_vec(move out)
 }

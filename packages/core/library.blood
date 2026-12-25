@@ -83,28 +83,51 @@ pub fn WriteLog.last_write(w: WriteLog, path: str) -> u64 {
     w.last.lookup(path) ?? 0
 }
 
-priv struct FolderRuntime {
-    canonical_root: Option<str> = .None
-    snapshot: Option<Snapshot> = .None
-    volume_ok: bool = false
-    unavailable: Option<Unavailable> = .None
-    activity: IndexActivity = .Idle
-    scan_due_ns: Option<u64> = .None
-    debounce_cap_ns: Option<u64> = .None
-    last_scan_ns: Option<u64> = .None
-    last_volume_check_ns: Option<u64> = .None
-    scan_errors: Vec<ScanError> = []
-    failures: u32 = 0
-    pending_writes: Set<str> = Set.new()
-    outdated: u64 = 0
-    outdated_total: u64 = 0
+pub struct FolderRuntime {
+    pub canonical_root: Option<str> = .None
+    pub snapshot: Option<Snapshot> = .None
+    pub volume_ok: bool = false
+    pub unavailable: Option<Unavailable> = .None
+    pub activity: IndexActivity = .Idle
+    pub scan_due_ns: Option<u64> = .None
+    pub debounce_cap_ns: Option<u64> = .None
+    pub last_scan_ns: Option<u64> = .None
+    pub last_volume_check_ns: Option<u64> = .None
+    pub scan_errors: Vec<ScanError> = []
+    pub failures: u32 = 0
+    pub pending_writes: Set<str> = Set.new()
+    pub outdated: u64 = 0
+    pub outdated_total: u64 = 0
+    pub file_count: u64 = 0
+    pub temp_count: u64 = 0
+    pub unread_count: u64 = 0
+}
+
+priv fn FolderRuntime.recount(mut rt: FolderRuntime) {
+    let files: u64 = 0
+    let temp: u64 = 0
+    let unread: u64 = 0
+    if rt.snapshot is .Some(snap) {
+        files = snap.files.len()
+        for k in snap.files.keys_view() {
+            if snap.files.get_view(k) is .Some(rec) {
+                match rec.status {
+                    .Temporary { .. } => temp += 1
+                    .Unreadable => unread += 1
+                    .Read => ()
+                }
+            }
+        }
+    }
+    rt.file_count = files
+    rt.temp_count = temp
+    rt.unread_count = unread
 }
 
 priv struct LibraryShared {
     options: LibraryOptions
     settings: Settings
     folders: Map<str, FolderRuntime>
-    cache: ItemCache
     published: Published
     write_log: WriteLog
     events: Vec<(u64, ServerEvent)>
@@ -115,6 +138,22 @@ priv struct LibraryShared {
     event_id_candidate: Option<u64>
     event_id_saved_at_ns: Option<u64>
     stop: bool
+}
+
+/// Lightweight snapshot of `/v1/server` metadata (avoids cloning index bytes or item map).
+pub struct ServerInfoData {
+    pub server_id: str
+    pub name: str
+    pub auth_mode: AuthMode
+    pub folders: Vec<PublishedFolder>
+    pub full_etag: str
+    pub files_etag: str
+}
+
+/// Result of a targeted `/v1/index` fetch under the library lock.
+pub enum IndexFetch {
+    NotModified(str)
+    Body { etag: str, gzipped: bool, data: Vec<u8> }
 }
 
 /// Thread-safe handle to the library, shareable across HTTP, CLI, and GUI tasks.
@@ -151,6 +190,7 @@ pub fn Library.create(options: LibraryOptions) -> (LibraryHandle, LibraryRunner)
             snapshot: move snap
             scan_due_ns: .Some(now_ns)
         }
+        rt.recount()
         folders.insert(f.id.clone(), move rt)
     }
     // Remove stale folders deleted from settings while stopped
@@ -181,14 +221,11 @@ pub fn Library.create(options: LibraryOptions) -> (LibraryHandle, LibraryRunner)
         }
     }
 
-    let cache = ItemCache {}
-    let views = build_folder_views(settings, folders)
-    let pub_view = build_published(settings, views, mut cache)
+    let pub_view = build_published_direct(settings, folders)
     let state = LibraryShared {
         options: options.clone()
         settings
         folders
-        cache
         published: move pub_view
         write_log: WriteLog {}
         events: []
@@ -236,6 +273,71 @@ pub fn LibraryHandle.settings(h: LibraryHandle) -> Settings {
 
 pub fn LibraryHandle.published(h: LibraryHandle) -> Published {
     h.shared.with_mutex { s => s.published.clone() }
+}
+
+/// Lightweight auth-only snapshot (~200 bytes) for HTTP request authentication.
+pub fn LibraryHandle.auth_state(h: LibraryHandle) -> AuthState {
+    h.shared.with_mutex { s => s.published.auth.clone() }
+}
+
+pub fn LibraryHandle.still_paired(h: LibraryHandle, client: Option<str>) -> bool {
+    let .Some(cid) = client else { return true }
+    h.shared.with_mutex { s =>
+        for d in s.published.auth.devices {
+            if d.client_id == cid && !d.revoked {
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// Lightweight `/v1/server` metadata without cloning index bytes or item maps.
+pub fn LibraryHandle.server_info(h: LibraryHandle) -> ServerInfoData {
+    h.shared.with_mutex { s =>
+        ServerInfoData {
+            server_id: s.published.server_id.clone()
+            name: s.published.name.clone()
+            auth_mode: s.published.auth.mode
+            folders: s.published.folders.clone()
+            full_etag: s.published.index.full.etag.clone()
+            files_etag: s.published.index.files.etag.clone()
+        }
+    }
+}
+
+/// Checks `If-None-Match` in-place under the lock and returns only the requested index bytes.
+pub fn LibraryHandle.fetch_index(
+    h: LibraryHandle,
+    files_only: bool,
+    want_gzip: bool,
+    if_none_match: Option<str>,
+) -> IndexFetch {
+    h.shared.with_mutex { s =>
+        let rep = if files_only { s.published.index.files } else { s.published.index.full }
+        let etag = rep.etag.clone()
+        if none_match(if_none_match, etag) {
+            return .NotModified(etag)
+        }
+        if want_gzip {
+            .Body { etag, gzipped: true, data: rep.gzip.clone() }
+        } else {
+            .Body { etag, gzipped: false, data: rep.plain_bytes() }
+        }
+    }
+}
+
+/// Looks up one served item and its owning folder without cloning the full index.
+pub fn LibraryHandle.lookup_item(h: LibraryHandle, id: str) -> Option<(ServedItem, PublishedFolder)> {
+    h.shared.with_mutex { s =>
+        let item = s.published.items.lookup(id)?
+        let folder = s.published.folder_at(item.folder_idx)?
+        .Some((item, folder))
+    }
+}
+
+pub fn LibraryHandle.has_item(h: LibraryHandle, id: str) -> bool {
+    h.shared.with_mutex { s => s.published.items.contains(id) }
 }
 
 pub fn LibraryHandle.last_write(h: LibraryHandle, path: str) -> u64 {
@@ -481,8 +583,7 @@ pub fn LibraryHandle.reindex_everything(h: LibraryHandle) {
             if s.folders.remove(fid) is .Some(rt) {
                 rt.outdated = 0
                 rt.outdated_total = 0
-                if rt.snapshot is .Some(snap0) {
-                    let snap = snap0.clone()
+                if std.mem.take(mut rt.snapshot) is .Some(snap) {
                     let keys: Vec<str> = []
                     for k in snap.files.keys_view() { keys.push(k.clone()) }
                     for k in keys {
@@ -496,6 +597,7 @@ pub fn LibraryHandle.reindex_everything(h: LibraryHandle) {
                         }
                     }
                     rt.snapshot = .Some(move snap)
+                    rt.recount()
                 }
                 s.folders.insert(fid.clone(), move rt)
             }
@@ -778,8 +880,7 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
                         if r.3 { dec += 1 }
                     }
                     rt.outdated = if rt.outdated > dec { rt.outdated - dec } else { 0 }
-                    if rt.snapshot is .Some(snap0) {
-                        let snap = snap0.clone()
+                    if std.mem.take(mut rt.snapshot) is .Some(snap) {
                         for r in results {
                             let (rel, new_rec, orig, _) = r
                             if snap.files.get_view(rel) is .Some(cur) {
@@ -790,6 +891,7 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
                             }
                         }
                         rt.snapshot = .Some(move snap)
+                        rt.recount()
                     }
                     s.folders.insert(fid.clone(), move rt)
                 }
@@ -978,23 +1080,16 @@ priv fn run_folder_scan(
 
     shared.with_mutex { mut s =>
         let was_missing = false
+        let pruned = false
         if s.folders.remove(id) is .Some(rt) {
             was_missing = rt.snapshot.is_none()
+            pruned = s.settings.prune_revs(id) { p => new_snap.files.contains(p) }
             rt.activity = .Idle
             rt.failures = 0
             rt.scan_errors = scan_res.errors
             rt.snapshot = .Some(move new_snap)
+            rt.recount()
             s.folders.insert(id.clone(), move rt)
-        }
-        let snap_ref: Option<Snapshot> = if s.folders.get_view(id) is .Some(rt) {
-            rt.snapshot.clone()
-        } else {
-            .None
-        }
-        let pruned = if snap_ref is .Some(sn) {
-            s.settings.prune_revs(id) { p => sn.files.contains(p) }
-        } else {
-            false
         }
         if pruned {
             let _ = try s.settings.save(s.options.data_dir)
@@ -1091,30 +1186,9 @@ priv fn make_record_after_read(
     }
 }
 
-priv fn build_folder_views(s: Settings, folders: Map<str, FolderRuntime>) -> Vec<FolderSnapshotView> {
-    let views: Vec<FolderSnapshotView> = []
-    for f in s.shared_folders {
-        if folders.get_view(f.id) is .Some(rt) {
-            views.push(FolderSnapshotView {
-                settings: f.clone()
-                snapshot: rt.snapshot.clone()
-                volume_ok: rt.volume_ok
-            })
-        } else {
-            views.push(FolderSnapshotView {
-                settings: f.clone()
-                snapshot: .None
-                volume_ok: false
-            })
-        }
-    }
-    views
-}
-
 priv fn publish_locked(mut s: LibraryShared) needs { PlatformSys } {
     s.publish_due = false
-    let views = build_folder_views(s.settings, s.folders)
-    let new_pub = build_published(s.settings, views, mut s.cache)
+    let new_pub = build_published_direct(s.settings, s.folders)
     let evs = compute_events(s.published, new_pub)
     s.published = move new_pub
     for ev in evs {
@@ -1206,22 +1280,7 @@ priv fn compute_folder_status(f: SharedFolderSettings, rt_opt: Option<view Folde
             unreadable: 0
         }
     }
-    let temp_count: u64 = 0
-    let unread_count: u64 = 0
-    let file_count: u64 = 0
     let indexed = rt.snapshot.is_some()
-    if rt.snapshot is .Some(snap) {
-        file_count = snap.files.len()
-        for k in snap.files.keys_view() {
-            if snap.files.get_view(k) is .Some(rec) {
-                match rec.status {
-                    .Temporary { .. } => temp_count += 1
-                    .Unreadable => unread_count += 1
-                    .Read => ()
-                }
-            }
-        }
-    }
     let unavail_reason: Option<str> = if rt.unavailable is .Some(u) {
         .Some(u.describe())
     } else if !indexed {
@@ -1244,8 +1303,8 @@ priv fn compute_folder_status(f: SharedFolderSettings, rt_opt: Option<view Folde
         outdated_total: if rt.volume_ok { rt.outdated_total } else { 0 }
         scan_errors: rt.scan_errors.clone()
         failed_scans: rt.failures
-        files: file_count
-        temporary_failures: temp_count
-        unreadable: unread_count
+        files: rt.file_count
+        temporary_failures: rt.temp_count
+        unreadable: rt.unread_count
     }
 }
