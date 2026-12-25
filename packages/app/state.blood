@@ -119,23 +119,23 @@ pub fn AppState.apply_snapshot(mut s: AppState, move snap: AppSnapshot, now_ns: 
     s.now_ns = now_ns
     s.now_unix_secs = now_unix_secs
 
-    // Detect newly paired devices so matching pairing cards auto-dismiss
-    let newly_paired = false
+    // Detect newly paired devices so only pairing cards matching those new devices auto-dismiss
+    let newly_added: Vec<minimoon.PairedDevice> = []
     let new_ids: Set<str> = Set.new()
     for d in snap.devices {
         if !d.revoked {
             new_ids.insert(d.client_id.clone())
             if !s.known_device_ids.contains(d.client_id) {
-                newly_paired = true
+                newly_added.push(d.clone())
             }
         }
     }
-    if newly_paired && !s.known_device_ids.is_empty() {
+    if !newly_added.is_empty() && !s.pairings.is_empty() {
         let kept: Vec<ActivePairing> = []
         for p in s.pairings {
             let matched = false
-            for d in snap.devices {
-                if !d.revoked && d.client_name == p.client_name && d.app == p.app {
+            for d in newly_added {
+                if d.client_name == p.client_name && d.app == p.app {
                     matched = true
                 }
             }
@@ -151,6 +151,9 @@ pub fn AppState.apply_snapshot(mut s: AppState, move snap: AppSnapshot, now_ns: 
         s.name_draft = (snap.custom_name ?? "").clone()
     }
 
+    if snap.auth != .Pairing {
+        s.pairings.clear()
+    }
     if snap.bind_error is .Some(err) {
         s.phase = .Failed(err.clone())
     } else if snap.address.is_some() || snap.paused {

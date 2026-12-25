@@ -5,8 +5,8 @@ namespace minimoon
 
 test "ids are stable, distinct, and well-formed" {
     provide { std.sys.Host } {
-        let u1 = new_uuid_v4()
-        let u2 = new_uuid_v4()
+        let u1 = new_uuid_v4()?
+        let u2 = new_uuid_v4()?
         assert is_valid_uuid(u1)
         assert is_valid_uuid(u2)
         assert u1 != u2
@@ -47,7 +47,7 @@ test "ids are stable, distinct, and well-formed" {
 }
 
 test "settings JSON round-trip, rev counters, and unique folder names" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PlatformSys } {
         let dir = std.r#test.TempDir.with_prefix("mmp-settings-")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
 
@@ -71,7 +71,7 @@ test "settings JSON round-trip, rev counters, and unique folder names" {
             revoked: false
         })
         s.shared_folders.push(SharedFolderSettings {
-            id: new_uuid_v4()
+            id: new_uuid_v4()?
             name: "Music"
             path: "/Volumes/Media/Music"
             volume: VolumeIdentity { mount_point: "/Volumes/Media", removable: true }
@@ -100,6 +100,10 @@ test "settings JSON round-trip, rev counters, and unique folder names" {
         std.sys.write_text(Settings.path_in(dir.path()), "{not valid json")?
         let bad = try Settings.load_or_create(dir.path())
         assert bad.is_err()
+
+        // formatVersion > u32::MAX (e.g. 2^32 + 1) must not silently wrap to 1
+        let wrapped = try parse_settings_json("{\"formatVersion\":4294967297,\"serverId\":\"00000000-0000-4000-8000-000000000000\"}")
+        assert wrapped.is_err()
     }
 }
 
@@ -111,7 +115,7 @@ test "sqlite index store round-trips snapshots and rebuilds on corruption" {
         let db_path = dir.join("index.sqlite")?
         let store = IndexStore.open(db_path)?
         defer { IndexStore.close(move store) }
-        let fid = new_uuid_v4()
+        let fid = new_uuid_v4()?
         let rec = FileRecord {
             size: 12345
             mtime_ns: 1700000000_000_000_000
@@ -197,6 +201,71 @@ test "scanner skips hidden files and symlinks and SafeFile blocks traversal" {
 
         let bad = try SafeFile.open(root, "../outside.mp3")
         match move bad {
+            .Ok(f) => {
+                SafeFile.close(move f)
+                assert false
+            }
+            .Err(_) => ()
+        }
+
+        // POSIX filename with backslash is both scanned and safely opened
+        if std.os.target() != .Windows {
+            std.sys.write_text(std.path.join(root, "Albums/a\\b.txt"), "slashok")?
+            let res_bs = scan_folder(root)
+            let found_bs = false
+            for f in res_bs.files {
+                if f.path == "Albums/a\\b.txt" { found_bs = true }
+            }
+            assert found_bs
+            assert resolve_inside(root, "Albums/a\\b.txt").is_some()
+            let sf_bs = SafeFile.open(root, "Albums/a\\b.txt")?
+            defer { SafeFile.close(move sf_bs) }
+            assert std.text.from_utf8(sf_bs.read_exact_at(0, 7)?)? == "slashok"
+        }
+
+        // Real symlink refusal: scan_folder skips symlinks and SafeFile/resolve_inside reject them
+        let outside = std.r#test.TempDir.with_prefix("mmp-outside-")?
+        defer { let _ = try std.r#test.TempDir.close(move outside) }
+        let secret_file = std.path.join(outside.path(), "secret.txt")
+        std.sys.write_text(secret_file, "topsecret")?
+        let link_file = std.path.join(root, "Albums/link.txt")
+        let link_dir = std.path.join(root, "linked_dir")
+        let ln1 = std.sys.run_bytes(std.sys.Command {
+            program: "/bin/ln"
+            args: ["-s", secret_file, link_file]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }, 1024)?
+        assert ln1.status == .Code { code: 0 }
+        let ln2 = std.sys.run_bytes(std.sys.Command {
+            program: "/bin/ln"
+            args: ["-s", outside.path(), link_dir]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }, 1024)?
+        assert ln2.status == .Code { code: 0 }
+
+        let res_sym = scan_folder(root)
+        for f in res_sym.files {
+            assert f.path != "Albums/link.txt"
+            assert !f.path.starts_with("linked_dir/")
+        }
+        assert resolve_inside(root, "Albums/link.txt").is_none()
+        assert resolve_inside(root, "linked_dir/secret.txt").is_none()
+        let sf_sym = try SafeFile.open(root, "Albums/link.txt")
+        match move sf_sym {
+            .Ok(f) => {
+                SafeFile.close(move f)
+                assert false
+            }
+            .Err(_) => ()
+        }
+        let sf_symdir = try SafeFile.open(root, "linked_dir/secret.txt")
+        match move sf_symdir {
             .Ok(f) => {
                 SafeFile.close(move f)
                 assert false
@@ -328,7 +397,7 @@ test "pairing store rate limits, expires, locks after 5 bad codes, and verifies 
         assert store.allow("192.168.1.50", t0 + PAIRING_RATE_WINDOW_NS + 1)
 
         // Create pairing & lock after 5 wrong codes
-        let req = store.create_pairing("iPhone", "MiniMoon", "ios", t0)
+        let req = store.create_pairing("iPhone", "MiniMoon", "ios", t0)?
         assert req.code.len() == 6
         let (seq1, polled) = store.poll_requests(0)
         assert seq1 == 1
@@ -343,11 +412,11 @@ test "pairing store rate limits, expires, locks after 5 bad codes, and verifies 
         assert store.confirm(req.pairing_id, req.code, t0 + 3000) == .Locked
 
         // Fresh pairing confirms cleanly
-        let req2 = store.create_pairing("iPad", "MiniMoon", "ipados", t0)
+        let req2 = store.create_pairing("iPad", "MiniMoon", "ipados", t0)?
         assert store.confirm(req2.pairing_id, req2.code, t0 + 1000) is .Accepted(_)
 
         // HMAC signed content URL binds item, client, generation, expires
-        let key = std.bytes.of_str(new_signing_key())
+        let key = std.bytes.of_str(new_signing_key()?)
         let sig = sign_content_url(key, "item-1", "dev-1", 1, 9999999999)
         assert verify_content_url_sig(key, "item-1", "dev-1", 1, 9999999999, sig)
         assert !verify_content_url_sig(key, "item-2", "dev-1", 1, 9999999999, sig)
@@ -383,4 +452,141 @@ test "art resizer converts PNG to JPEG without enlarging and validates maxSize" 
     let decoded = image.decode(jpg, image.Caps.default())?
     assert decoded.w == 60
     assert decoded.h == 40
+}
+
+test "accepts_gzip honors RFC 9110 q=0 precedence and case-insensitivity" {
+    assert accepts_gzip(.Some("gzip, deflate"))
+    assert accepts_gzip(.Some("*"))
+    assert !accepts_gzip(.Some("gzip;q=0, *"))
+    assert !accepts_gzip(.Some("gzip;Q=0, *"))
+    assert !accepts_gzip(.Some("x-gzip; q = 0.000, *"))
+    assert accepts_gzip(.Some("*;q=0, gzip;q=0.5"))
+    assert !accepts_gzip(.Some("*;q=0"))
+}
+
+test "video parsers handle MKV SeekHead before Tracks and reject overflowing 64-bit box sizes" {
+    // 1. Malformed MP4 VisualSampleEntry with extended 64-bit box size = u64::MAX must not trap
+    let bad_entry = std.bytes.Bytes.zeroed(86)
+    // box header: sz=1 (extended), fourcc="dvcC", extended_size=u64::MAX
+    bad_entry.push_bytes([0u8, 0, 0, 1, 'd', 'v', 'c', 'C'])
+    bad_entry.push_bytes([0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    assert mp4_sample_entry_dv(bad_entry.view_of()).is_none()
+
+    // 2. MKV SeekHead containing Tracks SeekID (0x1654AE6B) pointing to Tracks with Dolby Vision
+    // Build Tracks payload: TrackEntry (0xAE) -> TrackNumber (0xD7)=1 + BlockAdditionMapping (0x41E4)
+    let bam = std.bytes.Bytes.new()
+    // BlockAddIDType (0x41E7) = "dvvC" (0x64767643)
+    bam.push_bytes([0x41u8, 0xE7, 0x84, 0x64, 0x76, 0x76, 0x43])
+    // BlockAddIDExtraData (0x41ED): 5 bytes, profile 8 level 6 rpu=1 el=0 bl=1 compat=1
+    bam.push_bytes([0x41u8, 0xED, 0x85, 0x01, 0x00, 0x10, 0x1B, 0x10])
+
+    let entry = std.bytes.Bytes.new()
+    entry.push_bytes([0xD7u8, 0x81, 0x01]) // TrackNumber = 1
+    entry.push_bytes([0x41u8, 0xE4, (0x80u64 | bam.len()).to_u8()])
+    entry.push_bytes(bam.view_of())
+
+    let tracks = std.bytes.Bytes.new()
+    tracks.push_bytes([0xAEu8, (0x80u64 | entry.len()).to_u8()])
+    tracks.push_bytes(entry.view_of())
+
+    // Build SeekHead referencing Tracks SeekID (0x1654AE6B) at position 200
+    let seek = std.bytes.Bytes.new()
+    seek.push_bytes([0x53u8, 0xAB, 0x84, 0x16, 0x54, 0xAE, 0x6B])
+    seek.push_bytes([0x53u8, 0xAC, 0x81, 200])
+    let seekhead = std.bytes.Bytes.new()
+    seekhead.push_bytes([0x4Du8, 0xBB, (0x80u64 | seek.len()).to_u8()])
+    seekhead.push_bytes(seek.view_of())
+
+    assert parse_mkv_seekhead_tracks(seekhead.view_of()) == .Some(200)
+    let dv_map: Map<u64, DolbyVision> = Map.new()
+    parse_mkv_tracks_dv(tracks.view_of(), mut dv_map)
+    let dv = dv_map.lookup(1)
+    assert dv.is_some()
+    if dv is .Some(d) {
+        assert d.profile == 8
+    }
+}
+
+test "Vorbis RATING, WAV IRTD, and bounded u32 tag parsing preserve raw ratings and reject u32 overflow" {
+    // Raw Vorbis RATING (0-255 per MMP v1 §5) is preserved directly from native comments
+    assert vorbis_raw_rating([("TITLE", "So What"), ("RATING", "204")]) == .Some(204)
+    assert vorbis_raw_rating([("rating:user@example.com", "255")]) == .Some(255)
+    assert vorbis_raw_rating([("RATING", "9999999999999999")]) == .None
+
+    // WAV RIFF IRTD rating
+    assert riff_raw_rating([("IRTD", "153")]) == .Some(153)
+    assert riff_raw_rating([("IRTD", "not-a-num")]) == .None
+
+    // Bounded u32 rejects > u32::MAX instead of wrapping
+    assert parse_bounded_u32("4294967295") == .Some(4294967295u32)
+    assert parse_bounded_u32("4294967296") == .None
+    assert parse_video_u32("4294967296") == .None
+
+    // Build a minimal tagged FLAC in memory from the fixture by injecting a VORBIS_COMMENT block with RATING=204
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mmp-flac-rating-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let raw_flac = std.sys.Fs.read("tests/fixtures/sinewave.flac")?
+        // fLaC (4B) + STREAMINFO header (4B: type 0, last-bit may be set) + 34B STREAMINFO payload
+        assert raw_flac.len() > 42
+        // Find where the audio frames start in sinewave.flac by skipping existing metadata blocks
+        let frame_off: u64 = 4
+        while frame_off + 4 <= raw_flac.len() {
+            let bh = raw_flac[frame_off]
+            let is_last = (bh & 0x80u8) != 0
+            let blen = (raw_flac[frame_off + 1].to_u64() << 16)
+                | (raw_flac[frame_off + 2].to_u64() << 8)
+                | raw_flac[frame_off + 3].to_u64()
+            frame_off += 4 + blen
+            if is_last { break }
+        }
+        assert frame_off < raw_flac.len()
+
+        let tagged = std.bytes.Bytes.with_capacity(raw_flac.len() + 128)
+        tagged.push_bytes(raw_flac[0..4])
+        // Clear last-metadata-block flag (bit 7) on STREAMINFO
+        let si_hdr0 = raw_flac[4] & 0x7Fu8
+        tagged.push_byte(si_hdr0)
+        tagged.push_bytes(raw_flac[5..42])
+
+        // Build VORBIS_COMMENT block (type 4, last-block flag set)
+        let vc = std.bytes.Bytes.new()
+        vc.push_u32_le(4)
+        vc.push_str("test")
+        vc.push_u32_le(3) // 3 comments
+        let c1 = "TITLE=Blue in Green"
+        vc.push_u32_le(c1.len().to_u32())
+        vc.push_str(c1)
+        let c2 = "RATING=204"
+        vc.push_u32_le(c2.len().to_u32())
+        vc.push_str(c2)
+        let c3 = "UNSYNCEDLYRICS=Test lyrics line"
+        vc.push_u32_le(c3.len().to_u32())
+        vc.push_str(c3)
+
+        let vc_len = vc.len()
+        tagged.push_byte(0x84u8) // last=1, type=4 (VORBIS_COMMENT)
+        tagged.push_byte(((vc_len >> 16) & 0xFF).to_u8())
+        tagged.push_byte(((vc_len >> 8) & 0xFF).to_u8())
+        tagged.push_byte((vc_len & 0xFF).to_u8())
+        tagged.push_bytes(vc.view_of())
+        tagged.push_bytes(raw_flac[frame_off..])
+
+        let p = dir.join("rated.flac")?
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move tagged))?
+        let rd = read_audio(p)?
+        assert rd.tags.title == .Some("Blue in Green")
+        assert rd.tags.rating == .Some(204)
+        assert rd.tags.has_lyrics
+        assert read_audio_lyrics(p)? == .Some("Test lyrics line")
+    }
+}
+
+test "relative_watched_path handles macOS FSEvents trailing slashes and rejects hidden/outside paths" {
+    assert relative_watched_path("/Users/miles/Music", "/Users/miles/Music") == .Some("")
+    assert relative_watched_path("/Users/miles/Music", "/Users/miles/Music/") == .Some("")
+    assert relative_watched_path("/Users/miles/Music/", "/Users/miles/Music/Albums/") == .Some("Albums")
+    assert relative_watched_path("/Users/miles/Music", "/Users/miles/Music/Albums/song.flac") == .Some("Albums/song.flac")
+    assert relative_watched_path("/Users/miles/Music", "/Users/miles/Music/.DS_Store").is_none()
+    assert relative_watched_path("/Users/miles/Music", "/Users/miles/Music2/song.flac").is_none()
 }

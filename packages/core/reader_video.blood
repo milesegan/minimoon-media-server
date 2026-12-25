@@ -210,9 +210,11 @@ priv fn extract_video_read(path: str, media: remux.Media) -> VideoRead needs { r
                 let first = timestamps[0]
                 let last = timestamps[timestamps.len() - 1]
                 if last > first {
-                    let secs = (last - first).to_f64() / 1_000_000_000.0
-                    let rate = (timestamps.len() - 1).to_f64() / secs
-                    streams[untimed_stream_idx].frame_rate = round_frame_rate(snap_frame_rate(rate))
+                    let secs = (last.to_f64() - first.to_f64()) / 1_000_000_000.0
+                    if secs > 0.0 {
+                        let rate = (timestamps.len() - 1).to_f64() / secs
+                        streams[untimed_stream_idx].frame_rate = round_frame_rate(snap_frame_rate(rate))
+                    }
                 }
             }
         }
@@ -303,18 +305,18 @@ priv fn mp4_sample_entry_dv(entry_box: [u8]) -> Option<DolbyVision> {
     if entry_box.len() <= 86 { return .None }
     let body = entry_box[86..]
     let pos: u64 = 0
-    while pos + 8 <= body.len() {
+    while body.len() - pos >= 8 {
         let sz = std.bytes.load_u32_be(body, pos).to_u64()
         let hdr: u64 = 8
         let box_sz = sz
         if box_sz == 1 {
-            if pos + 16 > body.len() { break }
+            if body.len() - pos < 16 { break }
             box_sz = std.bytes.load_u64_be(body, pos + 8)
             hdr = 16
         } else if box_sz == 0 {
             box_sz = body.len() - pos
         }
-        if box_sz < hdr || pos + box_sz > body.len() { break }
+        if box_sz < hdr || box_sz > body.len() - pos { break }
         let kind = body[pos + 4..pos + 8]
         if std.bytes.eq(kind, b"dvcC") || std.bytes.eq(kind, b"dvvC") || std.bytes.eq(kind, b"dvwC") {
             if DolbyVision.parse(body[pos + hdr..pos + box_sz]) is .Some(dv) {
@@ -326,22 +328,130 @@ priv fn mp4_sample_entry_dv(entry_box: [u8]) -> Option<DolbyVision> {
     .None
 }
 
-/// Lightweight Matroska Tracks scan for `BlockAdditionMapping` Dolby Vision records (`dvcC`/`dvvC`/`dvwC`).
+/// Walks Matroska Segment top-level elements (following `SeekHead` if `Tracks` appears after
+/// `Cluster`) and parses `Tracks -> TrackEntry -> BlockAdditionMapping` for Dolby Vision records.
 priv fn scan_mkv_dolby_vision() -> Map<u64, DolbyVision> needs { remux.Source } {
     let found: Map<u64, DolbyVision> = Map.new()
     let total = remux.Source.size() catch { _ => return found }
-    let head_len = std.num.min(total, 512 * 1024)
-    let head = remux.Source.read(0, head_len) catch { _ => return found }
-    // Locate Tracks element (ID 0x1654AE6B) within the header bytes
-    let tracks_magic: [u8; 4] = [0x16, 0x54, 0xAE, 0x6B]
-    let pos = std.bytes.find(head, 0, head.len(), tracks_magic)
-    if pos >= head.len() { return found }
-    let cursor = pos + 4
-    let .Some(tracks_sz) = ebml_read_vint(head, mut cursor, false) else { return found }
-    if tracks_sz == std.u64.MAX || cursor + tracks_sz > head.len() { return found }
-    let tracks_body = head[cursor..cursor + tracks_sz]
-    parse_mkv_tracks_dv(tracks_body, mut found)
+    let pos: u64 = 0
+
+    // Skip top-level elements until Segment (0x18538067)
+    let seg_data_start: Option<u64> = .None
+    let seg_end: u64 = total
+    let top_steps: u64 = 0
+    while pos < total && top_steps < 32 {
+        top_steps += 1
+        let hdr_len = std.num.min(total - pos, 16)
+        let hdr = remux.Source.read(pos, hdr_len) catch { _ => return found }
+        let c: u64 = 0
+        let .Some(id) = ebml_read_vint(hdr, mut c, true) else { return found }
+        let .Some(sz) = ebml_read_vint(hdr, mut c, false) else { return found }
+        let data_start = pos + c
+        if id == 0x18538067u64 {
+            seg_data_start = .Some(data_start)
+            if sz != std.u64.MAX && sz <= total - data_start {
+                seg_end = data_start + sz
+            }
+            break
+        }
+        if sz == std.u64.MAX || sz > total - data_start {
+            return found
+        }
+        pos = data_start + sz
+    }
+
+    let .Some(seg_start) = seg_data_start else { return found }
+    let cur = seg_start
+    let seek_tracks_rel: Option<u64> = .None
+    let steps: u64 = 0
+    while cur < seg_end && steps < 256 {
+        steps += 1
+        let hdr_len = std.num.min(seg_end - cur, 16)
+        let hdr = remux.Source.read(cur, hdr_len) catch { _ => break }
+        let c: u64 = 0
+        let .Some(id) = ebml_read_vint(hdr, mut c, true) else { break }
+        let .Some(sz) = ebml_read_vint(hdr, mut c, false) else { break }
+        let elem_start = cur + c
+        if id == 0x1654AE6Bu64 {
+            if sz != std.u64.MAX && sz <= MAX_VIDEO_STRUCTURE_BYTES && sz <= seg_end - elem_start {
+                if (try remux.Source.read(elem_start, sz)) is .Ok(tracks_body) {
+                    parse_mkv_tracks_dv(tracks_body, mut found)
+                }
+            }
+            return found
+        }
+        if id == 0x114D9B74u64 && seek_tracks_rel.is_none() {
+            // SeekHead: record Tracks position in case Tracks lives after Cluster
+            if sz != std.u64.MAX && sz <= 1024 * 1024 && sz <= seg_end - elem_start {
+                if (try remux.Source.read(elem_start, sz)) is .Ok(sh_body) {
+                    seek_tracks_rel = parse_mkv_seekhead_tracks(sh_body)
+                }
+            }
+        }
+        if id == 0x1F43B675u64 {
+            // Reached Cluster: stop linear scan and fall back to SeekHead pointer if any
+            break
+        }
+        if sz == std.u64.MAX || sz > seg_end - elem_start {
+            break
+        }
+        cur = elem_start + sz
+    }
+
+    if seek_tracks_rel is .Some(rel) {
+        if rel <= seg_end - seg_start {
+            let tpos = seg_start + rel
+            let hdr_len = std.num.min(seg_end - tpos, 16)
+            if (try remux.Source.read(tpos, hdr_len)) is .Ok(hdr) {
+                let c: u64 = 0
+                if ebml_read_vint(hdr, mut c, true) == .Some(0x1654AE6Bu64) {
+                    if ebml_read_vint(hdr, mut c, false) is .Some(sz) {
+                        let elem_start = tpos + c
+                        if sz != std.u64.MAX && sz <= MAX_VIDEO_STRUCTURE_BYTES && sz <= seg_end - elem_start {
+                            if (try remux.Source.read(elem_start, sz)) is .Ok(tracks_body) {
+                                parse_mkv_tracks_dv(tracks_body, mut found)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     found
+}
+
+/// Extracts the Segment-relative `SeekPosition` of `Tracks` (`0x1654AE6B`) from a `SeekHead` body.
+priv fn parse_mkv_seekhead_tracks(body: [u8]) -> Option<u64> {
+    let pos: u64 = 0
+    while pos < body.len() {
+        let .Some(id) = ebml_read_vint(body, mut pos, true) else { break }
+        let .Some(sz) = ebml_read_vint(body, mut pos, false) else { break }
+        if sz == std.u64.MAX || sz > body.len() - pos { break }
+        let elem = body[pos..pos + sz]
+        pos += sz
+        if id != 0x4DBBu64 { continue } // Seek
+        let is_tracks = false
+        let seek_pos: Option<u64> = .None
+        let epos: u64 = 0
+        while epos < elem.len() {
+            let .Some(cid) = ebml_read_vint(elem, mut epos, true) else { break }
+            let .Some(csz) = ebml_read_vint(elem, mut epos, false) else { break }
+            if csz == std.u64.MAX || csz > elem.len() - epos { break }
+            let cval = elem[epos..epos + csz]
+            epos += csz
+            if cid == 0x53ABu64 {
+                if cval.len() == 4 && cval[0] == 0x16 && cval[1] == 0x54 && cval[2] == 0xAE && cval[3] == 0x6B {
+                    is_tracks = true
+                }
+            } else if cid == 0x53ACu64 {
+                seek_pos = .Some(ebml_uint(cval))
+            }
+        }
+        if is_tracks && seek_pos.is_some() {
+            return seek_pos
+        }
+    }
+    .None
 }
 
 priv fn parse_mkv_tracks_dv(tracks_body: [u8], mut found: Map<u64, DolbyVision>) {
@@ -349,7 +459,7 @@ priv fn parse_mkv_tracks_dv(tracks_body: [u8], mut found: Map<u64, DolbyVision>)
     while pos < tracks_body.len() {
         let .Some(id) = ebml_read_vint(tracks_body, mut pos, true) else { break }
         let .Some(sz) = ebml_read_vint(tracks_body, mut pos, false) else { break }
-        if sz == std.u64.MAX || pos + sz > tracks_body.len() { break }
+        if sz == std.u64.MAX || sz > tracks_body.len() - pos { break }
         let elem = tracks_body[pos..pos + sz]
         pos += sz
         if id != 0xAE { continue }
@@ -359,7 +469,7 @@ priv fn parse_mkv_tracks_dv(tracks_body: [u8], mut found: Map<u64, DolbyVision>)
         while epos < elem.len() {
             let .Some(cid) = ebml_read_vint(elem, mut epos, true) else { break }
             let .Some(csz) = ebml_read_vint(elem, mut epos, false) else { break }
-            if csz == std.u64.MAX || epos + csz > elem.len() { break }
+            if csz == std.u64.MAX || csz > elem.len() - epos { break }
             let cval = elem[epos..epos + csz]
             epos += csz
             if cid == 0xD7 {
@@ -371,7 +481,7 @@ priv fn parse_mkv_tracks_dv(tracks_body: [u8], mut found: Map<u64, DolbyVision>)
                 while mpos < cval.len() {
                     let .Some(mid) = ebml_read_vint(cval, mut mpos, true) else { break }
                     let .Some(msz) = ebml_read_vint(cval, mut mpos, false) else { break }
-                    if msz == std.u64.MAX || mpos + msz > cval.len() { break }
+                    if msz == std.u64.MAX || msz > cval.len() - mpos { break }
                     let mval = cval[mpos..mpos + msz]
                     mpos += msz
                     if mid == 0x41E7 {
@@ -406,7 +516,7 @@ priv fn ebml_read_vint(data: [u8], mut pos: u64, keep_marker: bool) -> Option<u6
         mask = mask >> 1
         len += 1
     }
-    if pos + len > data.len() { return .None }
+    if len > data.len() - pos { return .None }
     let val_mask: u64 = if len == 8 { 0 } else { (1u64 << (8 - len)) - 1 }
     let val: u64 = if keep_marker { first.to_u64() } else { first.to_u64() & val_mask }
     let all_ones = val == val_mask
@@ -451,14 +561,12 @@ priv fn extract_mkv_tags(media: remux.Media) -> VideoTags {
             }
             "SEASON" => {
                 if tags.season.is_none() {
-                    let parsed: Option<u64> = try std.num.parse_u64(val)
-                    if parsed is .Some(n) { tags.season = .Some(n.to_u32()) }
+                    if parse_video_u32(val) is .Some(n) { tags.season = .Some(n) }
                 }
             }
             "EPISODE" | "PART_NUMBER" => {
                 if tags.episode.is_none() {
-                    let parsed: Option<u64> = try std.num.parse_u64(val)
-                    if parsed is .Some(n) { tags.episode = .Some(n.to_u32()) }
+                    if parse_video_u32(val) is .Some(n) { tags.episode = .Some(n) }
                 }
             }
             "DATE_RELEASED" => {
@@ -477,6 +585,12 @@ priv fn extract_mkv_tags(media: remux.Media) -> VideoTags {
     tags
 }
 
+priv fn parse_video_u32(s: str) -> Option<u32> {
+    let n = std.num.parse_u64(s.trim()) catch { _ => return .None }
+    if n > std.u32.MAX.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
 /// Reads the MP4 `moov` box cleanly without loading multi-GB `mdat`, then parses `ilst` via `audio_metadata.mp4`.
 priv fn read_mp4_ilst_bounded(path: str, cover_art: bool) -> Option<audio_metadata.mp4.Ilst> needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
@@ -484,17 +598,22 @@ priv fn read_mp4_ilst_bounded(path: str, cover_art: bool) -> Option<audio_metada
     let st = std.sys.Fs.stat_fd(fd) catch { _ => return .None }
     let total = st.len
     let pos: u64 = 0
-    while pos + 8 <= total {
+    let box_steps: u64 = 0
+    while total - pos >= 8 && box_steps < 1024 {
+        box_steps += 1
         let hdr = std.sys.Fs.read_exact_at(fd, pos, 8) catch { _ => return .None }
         let sz = std.bytes.load_u32_be(hdr, 0).to_u64()
+        let hdr_len: u64 = 8
         let box_sz = sz
         if box_sz == 1 {
+            if total - pos < 16 { return .None }
             let ext = std.sys.Fs.read_exact_at(fd, pos + 8, 8) catch { _ => return .None }
             box_sz = std.bytes.load_u64_be(ext, 0)
+            hdr_len = 16
         } else if box_sz == 0 {
             box_sz = total - pos
         }
-        if box_sz < 8 || pos + box_sz > total { return .None }
+        if box_sz < hdr_len || box_sz > total - pos { return .None }
         if std.bytes.eq(hdr[4..8], b"moov") {
             if box_sz > MAX_VIDEO_STRUCTURE_BYTES { return .None }
             let moov = std.sys.Fs.read_exact_at(fd, pos, box_sz) catch { _ => return .None }
@@ -585,8 +704,7 @@ priv fn ilst_u32(ilst: audio_metadata.mp4.Ilst, fourcc: [u8; 4]) -> Option<u32> 
                             if value >= 0 { return .Some(value.to_u32()) }
                         }
                         .Utf8 { value } | .Utf16 { value } => {
-                            let parsed: Option<u64> = try std.num.parse_u64(value.trim())
-                            if parsed is .Some(n) { return .Some(n.to_u32()) }
+                            if parse_video_u32(value) is .Some(n) { return .Some(n) }
                         }
                         _ => ()
                     }

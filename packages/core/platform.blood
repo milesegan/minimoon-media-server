@@ -7,6 +7,8 @@ pub shareable extern service PlatformSys {
     fn term_width() -> u32 = "mmp_term_width"
     fn hostname(mut out: [u8]) -> i64 = "mmp_hostname"
     fn open_inside(root: [u8], rel: [u8]) -> i32 = "mmp_open_inside"
+    fn write_file_atomic_0600(path: [u8], data: [u8]) -> i32 = "mmp_write_file_atomic_0600"
+    fn chmod_0600(path: [u8]) -> i32 = "mmp_chmod_0600"
     fn pread_fd(fd: i32, offset: u64, mut out: [u8]) -> i64 = "mmp_pread_fd"
     fn fstat_fd(fd: i32, mut out_size: u64, mut out_mtime_ns: i64) -> i32 = "mmp_fstat_fd"
     fn close_fd(fd: i32) = "mmp_close_fd"
@@ -109,6 +111,17 @@ pub fn platform_peer_ip(fd: std.os.Fd) -> str needs { PlatformSys } {
     let n = PlatformSys.peer_ip(raw, mut buf.slice_mut(0, 64))
     if n <= 0 { return "127.0.0.1" }
     std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+}
+
+pub fn write_file_atomic_0600(path: str, data: [u8]) needs { PlatformSys } fails { ServerError } {
+    let rc = PlatformSys.write_file_atomic_0600(path, data)
+    if rc < 0 {
+        fail ServerError.new("can't write $path (errno ${0 - rc})")
+    }
+}
+
+pub fn restrict_file_permissions(path: str) needs { PlatformSys } {
+    let _ = PlatformSys.chmod_0600(path)
 }
 
 pub fn platform_is_removable(path: str) -> Option<bool> needs { PlatformSys } {

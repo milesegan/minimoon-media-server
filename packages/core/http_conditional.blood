@@ -82,9 +82,11 @@ pub fn parse_range(range_header: Option<str>, size: u64) -> RangeRequest {
     .Range { start, end: clamped }
 }
 
-/// Whether `Accept-Encoding` permits gzip (ignoring `q=0`).
+/// Whether `Accept-Encoding` permits gzip (RFC 9110 §12.5.3: explicit `gzip`/`x-gzip` overrides `*`).
 pub fn accepts_gzip(accept_encoding: Option<str>) -> bool {
     let .Some(hdr) = accept_encoding else { return false }
+    let explicit_gzip: Option<bool> = .None
+    let wildcard_ok: Option<bool> = .None
     let parts = hdr.split(",")
     for part in parts {
         let semi = part.split(";")
@@ -92,19 +94,43 @@ pub fn accepts_gzip(accept_encoding: Option<str>) -> bool {
         let name = ascii_lower(semi[0].trim())
         let refused = false
         for i in 1..semi.len() {
-            let p = semi[i].trim()
-            if p.starts_with("q=") {
-                let qv = p[2..].trim()
-                if qv == "0" || qv == "0.0" || qv == "0.00" || qv == "0.000" {
+            let p = ascii_lower(semi[i].trim())
+            if (try p.find("=")) is .Ok(eq) {
+                let k = p[0..eq].trim()
+                let qv = p[eq + 1..].trim()
+                if k == "q" && is_zero_qvalue(qv) {
                     refused = true
                 }
             }
         }
-        if !refused && (name == "gzip" || name == "x-gzip" || name == "*") {
-            return true
+        if name == "gzip" || name == "x-gzip" {
+            if !refused {
+                explicit_gzip = .Some(true)
+            } else if explicit_gzip.is_none() {
+                explicit_gzip = .Some(false)
+            }
+        } else if name == "*" {
+            if !refused {
+                wildcard_ok = .Some(true)
+            } else if wildcard_ok.is_none() {
+                wildcard_ok = .Some(false)
+            }
         }
     }
-    false
+    match explicit_gzip {
+        .Some(allowed) => allowed
+        .None => wildcard_ok ?? false
+    }
+}
+
+priv fn is_zero_qvalue(qv: str) -> bool {
+    if qv.is_empty() { return false }
+    if qv == "0" { return true }
+    if !qv.starts_with("0.") { return false }
+    for i in 2..qv.len() {
+        if qv.byte(i) != '0' { return false }
+    }
+    qv.len() > 2
 }
 
 /// Formats a Unix timestamp in seconds as an IMF-fixdate HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`).

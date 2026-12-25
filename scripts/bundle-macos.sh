@@ -61,6 +61,9 @@ if [[ -z "$VERSION" ]]; then
     exit 1
 fi
 
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+
 APP_BUNDLE="$OUT_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"

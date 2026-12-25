@@ -70,10 +70,10 @@ pub struct Settings {
     pub keep_awake: bool = false
 }
 
-pub fn Settings.new() -> Settings needs { std.sys.Random } {
+pub fn Settings.new() -> Settings needs { std.sys.Random } fails { ServerError } {
     Settings {
         format_version: SETTINGS_FORMAT_VERSION
-        server_id: new_uuid_v4()
+        server_id: new_uuid_v4()?
     }
 }
 
@@ -83,7 +83,7 @@ pub fn Settings.path_in(data_dir: str) -> str {
 
 /// Loads `settings.json`, or creates and saves a fresh one when missing.
 /// Never silently replaces an unparseable file (spec §8).
-pub fn Settings.load_or_create(data_dir: str) -> Settings needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+pub fn Settings.load_or_create(data_dir: str) -> Settings needs { std.sys.Fs, std.sys.Random, PlatformSys } fails { ServerError } {
     let path = Settings.path_in(data_dir)
     let text_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -97,7 +97,7 @@ pub fn Settings.load_or_create(data_dir: str) -> Settings needs { std.sys.Fs, st
         }
     }
     let .Some(text) = text_opt else {
-        let fresh = Settings.new()
+        let fresh = Settings.new()?
         fresh.save(data_dir)?
         return fresh
     }
@@ -108,13 +108,13 @@ pub fn Settings.load_or_create(data_dir: str) -> Settings needs { std.sys.Fs, st
     parsed
 }
 
-/// Writes `settings.json` atomically (`std.sys.Fs.write` does temp + fsync + atomic rename).
-pub fn Settings.save(s: Settings, data_dir: str) needs { std.sys.Fs } fails { ServerError } {
+/// Writes `settings.json` atomically via a `0600` temp file + `fsync` + `rename` so secrets are never world-readable.
+pub fn Settings.save(s: Settings, data_dir: str) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
     std.sys.Fs.make_dir_all(data_dir) catch { e => fail ServerError.new("can't create $data_dir: ${io_error_message(e)}") }
     let json = encode_settings_json(s)
     let bytes = std.bytes.of_str(json)
     let path = Settings.path_in(data_dir)
-    std.sys.Fs.write(path, bytes) catch { e => fail ServerError.new("can't write $path: ${io_error_message(e)}") }
+    write_file_atomic_0600(path, bytes)?
 }
 
 pub fn Settings.display_name(s: Settings) -> str needs { PlatformSys } {
@@ -206,15 +206,28 @@ priv fn folder_name_taken(s: Settings, name: str) -> bool {
 /// macOS: `~/Library/Application Support/com.plastaq.sync-server/media-server`
 /// Linux: `$XDG_DATA_HOME` or `~/.local/share` + `/com.plastaq.sync-server/media-server`
 pub fn default_data_dir() -> str needs { std.sys.Env } fails { ServerError } {
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
-            if !xdg.is_empty() {
-                return std.path.join(std.path.join(xdg, "com.plastaq.sync-server"), "media-server")
+    match std.os.target() {
+        .MacOs => {
+            if std.sys.Env.var("HOME") is .Some(home) {
+                if !home.is_empty() {
+                    let mac_base = std.path.join(std.path.join(home, "Library"), "Application Support")
+                    return std.path.join(std.path.join(mac_base, "com.plastaq.sync-server"), "media-server")
+                }
             }
         }
-        // macOS standard app-data directory
-        let mac_base = std.path.join(std.path.join(home, "Library"), "Application Support")
-        return std.path.join(std.path.join(mac_base, "com.plastaq.sync-server"), "media-server")
+        _ => {
+            if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+                if !xdg.is_empty() {
+                    return std.path.join(std.path.join(xdg, "com.plastaq.sync-server"), "media-server")
+                }
+            }
+            if std.sys.Env.var("HOME") is .Some(home) {
+                if !home.is_empty() {
+                    let base = std.path.join(std.path.join(home, ".local"), "share")
+                    return std.path.join(std.path.join(base, "com.plastaq.sync-server"), "media-server")
+                }
+            }
+        }
     }
     fail ServerError.new("no app-data folder on this system; pass --data-dir")
 }
@@ -343,6 +356,9 @@ priv fn parse_settings_cursor(text: str) -> Settings fails { std.json.Bad, Serve
         fail ServerError.new("settings root must be a JSON object")
     }
     let format_version = root.u64_or("formatVersion", 1)?
+    if format_version > SETTINGS_FORMAT_VERSION.to_u64() {
+        fail ServerError.new("settings written by a newer server (format $format_version)")
+    }
     let .Some(server_id) = root.opt_str("serverId")? else {
         fail ServerError.new("missing serverId")
     }

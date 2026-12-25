@@ -20,6 +20,7 @@ priv struct OpenTransfer {
 pub struct TransferRegistry {
     priv next_id: u64 = 0
     priv active: Map<u64, OpenTransfer> = Map.new()
+    priv art_writes: u64 = 0
     pub sleep: SleepState = SleepState {}
 }
 
@@ -65,6 +66,24 @@ pub fn TransferRegistry.cancel_client(mut r: TransferRegistry, client_id: str) -
     count
 }
 
+pub fn TransferRegistry.cancel_unauthenticated(mut r: TransferRegistry) {
+    let ids: Vec<u64> = []
+    for k in r.active.keys_view() { ids.push(k) }
+    for id in ids {
+        if r.active.remove(id) is .Some(t) {
+            if t.client_id.is_none() {
+                t.cancelled = true
+            }
+            r.active.insert(id, move t)
+        }
+    }
+}
+
+pub fn TransferRegistry.bump_art_write(mut r: TransferRegistry) -> bool {
+    r.art_writes += 1
+    r.art_writes % 32 == 0
+}
+
 pub fn TransferRegistry.cancel_all(mut r: TransferRegistry) {
     let ids: Vec<u64> = []
     for k in r.active.keys_view() { ids.push(k) }
@@ -93,6 +112,7 @@ pub linear struct HttpContext {
     pub pairing: std.sync.Shared<std.sync.Mutex<PairingStore>>
     pub art_cache_dir: str
     pub software_version: str
+    pub verbose: bool = false
 }
 
 pub fn HttpContext.share(c: HttpContext) -> HttpContext {
@@ -102,13 +122,15 @@ pub fn HttpContext.share(c: HttpContext) -> HttpContext {
         pairing: c.pairing.share()
         art_cache_dir: c.art_cache_dir.clone()
         software_version: c.software_version.clone()
+        verbose: c.verbose
     }
 }
 
 pub fn HttpContext.release(move c: HttpContext) {
-    let HttpContext { library, transfers, pairing, art_cache_dir, software_version } = move c
+    let HttpContext { library, transfers, pairing, art_cache_dir, software_version, verbose } = move c
     let _ = art_cache_dir
     let _ = software_version
+    let _ = verbose
     LibraryHandle.release(move library)
     std.sync.Shared.release_mutex(move transfers)
     std.sync.Shared.release_mutex(move pairing)
@@ -123,10 +145,63 @@ priv struct ParsedHttpReq {
     keep_alive: bool
 }
 
+priv enum ReadReqResult {
+    Ok(ParsedHttpReq)
+    Eof
+    BadRequest(str)
+    NotImplemented(str)
+}
+
+priv struct ConnIo {
+    conn_id: u64
+    poller: Option<std.sys.Poller> = .None
+    want_write: bool = false
+    evs: Vec<std.sys.PollEvent> = []
+}
+
+priv fn ConnIo.wait_ready(
+    mut io: ConnIo,
+    fd: std.os.Fd,
+    want_write: bool,
+    timeout_ns: u64,
+) -> Option<std.sys.PollEvent> needs { std.sys.Poll, std.sys.Clock } {
+    let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if std.mem.take(mut io.poller) is .Some(p) {
+        if io.want_write != want_write {
+            let _ = try std.sys.Poll.modify_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, interest)
+            io.want_write = want_write
+        }
+        let _ = try std.sys.Poll.wait(mut p, mut io.evs, .Some(timeout_ns))
+        io.poller = .Some(move p)
+        return if io.evs.is_empty() { .None } else { .Some(io.evs[0]) }
+    }
+    match try std.sys.Poll.open() {
+        .Ok(p0) => {
+            let p = p0
+            if (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, interest)) is .Ok(()) {
+                io.want_write = want_write
+                let _ = try std.sys.Poll.wait(mut p, mut io.evs, .Some(timeout_ns))
+                io.poller = .Some(move p)
+                return if io.evs.is_empty() { .None } else { .Some(io.evs[0]) }
+            }
+            let _ = try std.sys.Poll.close(mut p)
+        }
+        .Err(_) => ()
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(timeout_ns, 5_000_000).to_i64() })
+    .None
+}
+
+priv fn ConnIo.close(mut io: ConnIo) needs { std.sys.Poll } {
+    if std.mem.take(mut io.poller) is .Some(p) {
+        let _ = try std.sys.Poll.close(mut p)
+    }
+}
+
 /// Handles one TCP client connection (HTTP/1.1 with optional keep-alive).
-/// Runs in non-blocking mode so idle keep-alive sockets and stalled transfers exit
-/// promptly when the server pauses, shuts down, or revokes a client.
-pub fn handle_http_connection(move fd: std.os.Fd, move ctx: HttpContext) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, PlatformSys } {
+/// Reuses one `std.sys.Poller` per connection over non-blocking sockets so streaming runs at full
+/// wire speed with zero kqueue churn while idle keep-alive sockets and stalled transfers exit promptly.
+pub fn handle_http_connection(move fd: std.os.Fd, move ctx: HttpContext) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, PlatformSys } {
     defer {
         std.sys.Net.close_quiet(move fd)
         HttpContext.release(move ctx)
@@ -137,35 +212,52 @@ pub fn handle_http_connection(move fd: std.os.Fd, move ctx: HttpContext) needs {
         let now_ns = std.sys.Clock.now()
         ctx.transfers.with_mutex { mut r => r.unregister(conn_id, now_ns) }
     }
+    let io = ConnIo { conn_id, evs: Vec.with_capacity(2) }
+    defer { io.close() }
     let peer_ip = platform_peer_ip(fd)
     let buf = std.bytes.Bytes.with_capacity(4096)
 
     loop {
         if (ctx.transfers.with_mutex { r => r.is_cancelled(conn_id) }) { break }
-        let req_opt = read_http_request(fd, mut buf, ctx, conn_id)
-        let .Some(req) = req_opt else { break }
-        let keep = dispatch_http_request(fd, peer_ip, req, ctx)
-        if !keep { break }
+        match read_http_request(fd, mut io, mut buf, ctx) {
+            .Ok(req) => {
+                let keep = dispatch_http_request(fd, mut io, peer_ip, req, ctx)
+                if !keep { break }
+            }
+            .Eof => break
+            .BadRequest(msg) => {
+                let _ = send_error(fd, mut io, 400, "bad_request", msg, false, false, ctx)
+                break
+            }
+            .NotImplemented(msg) => {
+                let _ = send_error(fd, mut io, 501, "unsupported_feature", msg, false, false, ctx)
+                break
+            }
+        }
     }
 }
 
+priv const POLL_CANCEL_SLICE_NS: u64 = 50_000_000u64
+
 priv fn recv_cancellable(
     fd: std.os.Fd,
+    mut io: ConnIo,
     mut buf: std.bytes.Bytes,
     max_bytes: u64,
     ctx: HttpContext,
-    conn_id: u64,
     timeout_ns: u64,
-) -> Option<u64> needs { std.sys.Net, std.sys.Clock } {
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + timeout_ns
     loop {
-        if (ctx.transfers.with_mutex { r => r.is_cancelled(conn_id) }) { return .None }
+        if (ctx.transfers.with_mutex { r => r.is_cancelled(io.conn_id) }) { return .None }
         match try std.sys.Net.recv_upto(fd, mut buf, max_bytes) {
             .Ok(n) => return .Some(n)
             .Err(ioe) => {
                 if ioe.kind == .WouldBlock {
-                    if std.sys.Clock.now() >= deadline { return .None }
-                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                    let now = std.sys.Clock.now()
+                    if now >= deadline { return .None }
+                    let wait_ns = std.num.min(deadline - now, POLL_CANCEL_SLICE_NS)
+                    let _ = io.wait_ready(fd, false, wait_ns)
                 } else {
                     return .None
                 }
@@ -174,39 +266,14 @@ priv fn recv_cancellable(
     }
 }
 
-priv fn send_nonblocking(fd: std.os.Fd, data: [u8], timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
-    if data.is_empty() { return true }
-    let tx = std.bytes.Bytes.with_capacity(data.len())
-    tx.push_bytes(data)
-    let sent: u64 = 0
-    let deadline = std.sys.Clock.now() + timeout_ns
-    while sent < tx.len() {
-        match try std.sys.Net.send_from(fd, tx, sent) {
-            .Ok(n) => {
-                if n == 0 { return false }
-                sent += n
-                deadline = std.sys.Clock.now() + timeout_ns
-            }
-            .Err(ioe) => {
-                if ioe.kind == .WouldBlock {
-                    if std.sys.Clock.now() >= deadline { return false }
-                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
-                } else {
-                    return false
-                }
-            }
-        }
-    }
-    true
-}
-
 priv fn send_cancellable(
     fd: std.os.Fd,
+    mut io: ConnIo,
     data: [u8],
     ctx: HttpContext,
     transfer_id: u64,
     timeout_ns: u64,
-) -> bool needs { std.sys.Net, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if data.is_empty() { return true }
     let tx = std.bytes.Bytes.with_capacity(data.len())
     tx.push_bytes(data)
@@ -222,8 +289,10 @@ priv fn send_cancellable(
             }
             .Err(ioe) => {
                 if ioe.kind == .WouldBlock {
-                    if std.sys.Clock.now() >= deadline { return false }
-                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                    let now = std.sys.Clock.now()
+                    if now >= deadline { return false }
+                    let wait_ns = std.num.min(deadline - now, POLL_CANCEL_SLICE_NS)
+                    let _ = io.wait_ready(fd, true, wait_ns)
                 } else {
                     return false
                 }
@@ -233,7 +302,7 @@ priv fn send_cancellable(
     true
 }
 
-priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, ctx: HttpContext, conn_id: u64) -> Option<ParsedHttpReq> needs { std.sys.Net, std.sys.Clock } {
+priv fn read_http_request(fd: std.os.Fd, mut io: ConnIo, mut buf: std.bytes.Bytes, ctx: HttpContext) -> ReadReqResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     // Wait for `\r\n\r\n`
     let hdr_end: Option<u64> = .None
     while hdr_end.is_none() {
@@ -243,18 +312,18 @@ priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, ctx: HttpCont
             hdr_end = .Some(pos)
             break
         }
-        if view_b.len() >= MAX_REQ_HEAD_BYTES { return .None }
-        let .Some(n) = recv_cancellable(fd, mut buf, 4096, ctx, conn_id, IDLE_READ_TIMEOUT_NS) else { return .None }
-        if n == 0 { return .None }
+        if view_b.len() >= MAX_REQ_HEAD_BYTES { return .BadRequest("request headers too large") }
+        let .Some(n) = recv_cancellable(fd, mut io, mut buf, 4096, ctx, IDLE_READ_TIMEOUT_NS) else { return .Eof }
+        if n == 0 { return .Eof }
     }
-    let .Some(end_pos) = hdr_end else { return .None }
+    let .Some(end_pos) = hdr_end else { return .Eof }
     let head_str = std.text.from_utf8_lossy(buf.view_range(0, end_pos))
     buf.consume(end_pos + 4)
 
     let lines = head_str.split("\r\n")
-    if lines.is_empty() { return .None }
+    if lines.is_empty() { return .BadRequest("empty request") }
     let req_line = lines[0].split(" ")
-    if req_line.len() < 2 { return .None }
+    if req_line.len() < 2 { return .BadRequest("malformed request line") }
     let method = req_line[0].clone()
     let target = req_line[1].clone()
     let version = if req_line.len() >= 3 { req_line[2].clone() } else { "HTTP/1.1" }
@@ -268,11 +337,26 @@ priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, ctx: HttpCont
     }
 
     let headers: Map<str, str> = Map.new()
+    let cl_seen = false
+    let cl_bad = false
+    let cl_val: u64 = 0
     for i in 1..lines.len() {
         let line = lines[i]
         if (try line.find(":")) is .Ok(colon) {
             let k = ascii_lower(line[0..colon].trim())
             let v = line[colon + 1..].trim()
+            if k == "content-length" {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                let .Some(n) = parsed else {
+                    cl_bad = true
+                    continue
+                }
+                if cl_seen && n != cl_val {
+                    cl_bad = true
+                }
+                cl_seen = true
+                cl_val = n
+            }
             if headers.remove(k) is .Some(prev) {
                 headers.insert(k, "$prev, $v")
             } else {
@@ -281,17 +365,18 @@ priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, ctx: HttpCont
         }
     }
 
-    let content_len: u64 = if headers.lookup("content-length") is .Some(cl) {
-        let parsed: Option<u64> = try std.num.parse_u64(cl)
-        parsed ?? 0
-    } else {
-        0
+    if headers.contains("transfer-encoding") {
+        return .NotImplemented("Transfer-Encoding is not supported")
     }
-    if content_len > MAX_REQ_BODY_BYTES { return .None }
+    if cl_bad {
+        return .BadRequest("invalid Content-Length header")
+    }
+    let content_len: u64 = if cl_seen { cl_val } else { 0 }
+    if content_len > MAX_REQ_BODY_BYTES { return .BadRequest("request body too large") }
     while buf.len() < content_len {
         let need = content_len - buf.len()
-        let .Some(n) = recv_cancellable(fd, mut buf, if need > 4096 { 4096 } else { need }, ctx, conn_id, IDLE_READ_TIMEOUT_NS) else { return .None }
-        if n == 0 { return .None }
+        let .Some(n) = recv_cancellable(fd, mut io, mut buf, if need > 4096 { 4096 } else { need }, ctx, IDLE_READ_TIMEOUT_NS) else { return .Eof }
+        if n == 0 { return .Eof }
     }
     let body: Vec<u8> = []
     if content_len > 0 {
@@ -304,10 +389,17 @@ priv fn read_http_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, ctx: HttpCont
     } else {
         !conn_hdr.contains("close")
     }
-    .Some(ParsedHttpReq { method, path, query, headers, body, keep_alive })
+    .Ok(ParsedHttpReq { method, path, query, headers, body, keep_alive })
 }
 
-priv fn dispatch_http_request(fd: std.os.Fd, peer_ip: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, PlatformSys } {
+priv fn dispatch_http_request(fd: std.os.Fd, mut io: ConnIo, peer_ip: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, PlatformSys } {
+    if ctx.verbose {
+        if req.query.is_empty() {
+            std.sys.Stdio.eprintln("[http] ${req.method} ${req.path}")
+        } else {
+            std.sys.Stdio.eprintln("[http] ${req.method} ${req.path}?${req.query}")
+        }
+    }
     let is_get = req.method == "GET"
     let is_head = req.method == "HEAD"
     let is_post = req.method == "POST"
@@ -315,48 +407,45 @@ priv fn dispatch_http_request(fd: std.os.Fd, peer_ip: str, req: ParsedHttpReq, c
     // Route matching
     if req.path == "/v1/server" {
         if !is_get && !is_head {
-            return send_error(fd, 405, "method_not_allowed", "this route only answers GET and HEAD", req.keep_alive)
+            return send_method_not_allowed(fd, mut io, "GET, HEAD", "this route only answers GET and HEAD", is_head, req.keep_alive, ctx)
         }
-        return handle_server_info(fd, req, ctx, is_head)
+        return handle_server_info(fd, mut io, req, ctx, is_head)
     }
     if req.path == "/v1/index" {
         if !is_get && !is_head {
-            return send_error(fd, 405, "method_not_allowed", "this route only answers GET and HEAD", req.keep_alive)
+            return send_method_not_allowed(fd, mut io, "GET, HEAD", "this route only answers GET and HEAD", is_head, req.keep_alive, ctx)
         }
-        return handle_index(fd, req, ctx, is_head)
+        return handle_index(fd, mut io, req, ctx, is_head)
     }
     if req.path == "/v1/events" {
-        if !is_get {
-            return send_error(fd, 405, "method_not_allowed", "this route only answers GET", req.keep_alive)
+        if !is_get && !is_head {
+            return send_method_not_allowed(fd, mut io, "GET, HEAD", "this route only answers GET and HEAD", is_head, req.keep_alive, ctx)
         }
-        handle_events(fd, req, ctx)
-        return false
+        return handle_events(fd, mut io, req, ctx, is_head)
     }
     if req.path == "/v1/pair" {
         if !is_post {
-            return send_error(fd, 405, "method_not_allowed", "this route only answers POST", req.keep_alive)
+            return send_method_not_allowed(fd, mut io, "POST", "this route only answers POST", is_head, req.keep_alive, ctx)
         }
-        return handle_pair(fd, peer_ip, req, ctx)
+        return handle_pair(fd, mut io, peer_ip, req, ctx)
     }
-    if req.path.starts_with("/v1/pair/") && req.path.ends_with("/confirm") {
-        let inner_len = req.path.len() - 9 - 8
-        if inner_len > 0 {
-            let pid = req.path[9..9 + inner_len].clone()
-            if !pid.contains("/") {
-                if !is_post {
-                    return send_error(fd, 405, "method_not_allowed", "this route only answers POST", req.keep_alive)
-                }
-                return handle_pair_confirm(fd, peer_ip, pid, req, ctx)
+    if req.path.len() > 17 && req.path.starts_with("/v1/pair/") && req.path.ends_with("/confirm") {
+        let inner_len = req.path.len() - 17
+        let pid = req.path[9..9 + inner_len].clone()
+        if !pid.contains("/") {
+            if !is_post {
+                return send_method_not_allowed(fd, mut io, "POST", "this route only answers POST", is_head, req.keep_alive, ctx)
             }
+            return handle_pair_confirm(fd, mut io, peer_ip, pid, req, ctx)
         }
     }
     if req.path.starts_with("/v1/c/") {
         let id = req.path[6..].clone()
         if !id.is_empty() && !id.contains("/") {
             if !is_get && !is_head {
-                return send_error(fd, 405, "method_not_allowed", "this route only answers GET and HEAD", req.keep_alive)
+                return send_method_not_allowed(fd, mut io, "GET, HEAD", "this route only answers GET and HEAD", is_head, req.keep_alive, ctx)
             }
-            return handle_signed_content(fd, id, req, ctx, is_head)
+            return handle_signed_content(fd, mut io, id, req, ctx, is_head)
         }
     }
     if req.path.starts_with("/v1/items/") {
@@ -367,22 +456,22 @@ priv fn dispatch_http_request(fd: std.os.Fd, peer_ip: str, req: ParsedHttpReq, c
             if !id.is_empty() && !sub.contains("/") {
                 if sub == "content" || sub == "content-url" || sub == "art" || sub == "lyrics" {
                     if !is_get && !is_head {
-                        return send_error(fd, 405, "method_not_allowed", "this route only answers GET and HEAD", req.keep_alive)
+                        return send_method_not_allowed(fd, mut io, "GET, HEAD", "this route only answers GET and HEAD", is_head, req.keep_alive, ctx)
                     }
                     if sub == "content" {
-                        return handle_item_content(fd, id, req, ctx, is_head)
+                        return handle_item_content(fd, mut io, id, req, ctx, is_head)
                     } else if sub == "content-url" {
-                        return handle_content_url(fd, id, req, ctx)
+                        return handle_content_url(fd, mut io, id, req, ctx, is_head)
                     } else if sub == "art" {
-                        return handle_item_art(fd, id, req, ctx, is_head)
+                        return handle_item_art(fd, mut io, id, req, ctx, is_head)
                     } else {
-                        return handle_item_lyrics(fd, id, req, ctx, is_head)
+                        return handle_item_lyrics(fd, mut io, id, req, ctx, is_head)
                     }
                 }
             }
         }
     }
-    send_error(fd, 404, "not_found", "no such route", req.keep_alive)
+    send_error(fd, mut io, 404, "not_found", "no such route", is_head, req.keep_alive, ctx)
 }
 
 @derive(Eq)
@@ -418,7 +507,7 @@ priv fn still_paired(ctx: HttpContext, client: Option<str>) -> bool {
     ctx.library.still_paired(client)
 }
 
-priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn handle_server_info(fd: std.os.Fd, mut io: ConnIo, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let auth = ctx.library.auth_state()
     let paired = check_auth(auth, req.headers) is .Allowed(_)
     let info = ctx.library.server_info()
@@ -457,13 +546,13 @@ priv fn handle_server_info(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, 
     }
     out.push_byte('}')
     let body = std.bytes.Bytes.into_vec(move out)
-    send_response(fd, 200, [("Content-Type", "application/json"), ("Cache-Control", "no-cache")], body, head, req.keep_alive)
+    send_response(fd, mut io, 200, [("Content-Type", "application/json"), ("Cache-Control", "no-cache")], body, head, req.keep_alive, ctx)
 }
 
-priv fn handle_index(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn handle_index(fd: std.os.Fd, mut io: ConnIo, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let auth = ctx.library.auth_state()
     if check_auth(auth, req.headers) is .Denied { code, message } {
-        return send_error(fd, 401, code, message, req.keep_alive)
+        return send_error(fd, mut io, 401, code, message, head, req.keep_alive, ctx)
     }
     let files_only = false
     if !req.query.is_empty() {
@@ -475,76 +564,108 @@ priv fn handle_index(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext, head: 
                 } else if v == "files" {
                     files_only = true
                 } else {
-                    return send_error(fd, 400, "unsupported_feature", "view must be full or files", req.keep_alive)
+                    return send_error(fd, mut io, 400, "unsupported_feature", "view must be full or files", head, req.keep_alive, ctx)
                 }
             }
         }
     }
     let want_gz = accepts_gzip(req.headers.lookup("accept-encoding"))
-    match ctx.library.fetch_index(files_only, want_gz, req.headers.lookup("if-none-match")) {
+    match ctx.library.fetch_index(files_only, want_gz, head, req.headers.lookup("if-none-match")) {
         .NotModified(etag) => {
-            send_response(fd, 304, [("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")], [], true, req.keep_alive)
+            send_response(fd, mut io, 304, [("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")], [], true, req.keep_alive, ctx)
+        }
+        .Head { etag, gzipped, content_len } => {
+            if gzipped {
+                send_response_with_len(
+                    fd,
+                    mut io,
+                    200,
+                    [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache"), ("Content-Encoding", "gzip")],
+                    content_len,
+                    [],
+                    true,
+                    req.keep_alive,
+                    ctx,
+                )
+            } else {
+                send_response_with_len(
+                    fd,
+                    mut io,
+                    200,
+                    [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")],
+                    content_len,
+                    [],
+                    true,
+                    req.keep_alive,
+                    ctx,
+                )
+            }
         }
         .Body { etag, gzipped, data } => {
             if gzipped {
                 send_response(
                     fd,
+                    mut io,
                     200,
                     [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache"), ("Content-Encoding", "gzip")],
                     data,
                     head,
                     req.keep_alive,
+                    ctx,
                 )
             } else {
                 send_response(
                     fd,
+                    mut io,
                     200,
                     [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")],
                     data,
                     head,
                     req.keep_alive,
+                    ctx,
                 )
             }
         }
     }
 }
 
-priv fn handle_item_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
+priv fn handle_item_content(fd: std.os.Fd, mut io: ConnIo, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, PlatformSys } {
     let auth = ctx.library.auth_state()
     let client = match check_auth(auth, req.headers) {
         .Allowed(c) => c
-        .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
+        .Denied { code, message } => return send_error(fd, mut io, 401, code, message, head, req.keep_alive, ctx)
     }
     let .Some((item, folder)) = ctx.library.lookup_item(id) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
-    serve_content(fd, folder, item, req, ctx, head, client)
+    serve_content(fd, mut io, folder, item, req, ctx, head, client)
 }
 
 priv fn serve_content(
     fd: std.os.Fd,
+    mut io: ConnIo,
     folder: PublishedFolder,
     item: ServedItem,
     req: ParsedHttpReq,
     ctx: HttpContext,
     head: bool,
     client: Option<str>,
-) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, PlatformSys } {
     if !folder.available {
-        return send_error(fd, 503, "folder_unavailable", "the item's shared folder is unavailable", req.keep_alive)
+        return send_error(fd, mut io, 503, "folder_unavailable", "the item's shared folder is unavailable", head, req.keep_alive, ctx)
     }
     let .Some(resolved_path) = resolve_inside(folder.root, item.path) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
     let canon_path = std.sys.Fs.resolve(resolved_path) catch { _ => resolved_path.clone() }
     let file = SafeFile.open(folder.root, item.path) catch {
-        _ => return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        _ => return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
     defer SafeFile.close(move file)
 
     let stat_res = try { file.stat()? }
     let .Ok((file_size, mtime_ns)) = stat_res else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
     let etag = content_etag(file_size, mtime_ns, item.rev)
     let last_mod = format_http_date(mtime_ns / 1_000_000_000i64)
@@ -552,7 +673,7 @@ priv fn serve_content(
     let content_type: str = if ft.mime is .Some(m) { m.clone() } else { "application/octet-stream" }
 
     if none_match(req.headers.lookup("if-none-match"), etag) {
-        return send_response(fd, 304, [("Accept-Ranges", "bytes"), ("ETag", etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
+        return send_response(fd, mut io, 304, [("Accept-Ranges", "bytes"), ("ETag", etag), ("Last-Modified", last_mod)], [], true, req.keep_alive, ctx)
     }
 
     let range_req: RangeRequest = if if_range_allows(req.headers.lookup("if-range"), etag) {
@@ -568,11 +689,13 @@ priv fn serve_content(
             let err_body = error_json_bytes("range_not_satisfiable", "the range starts past the end of the file")
             return send_response(
                 fd,
+                mut io,
                 416,
                 [("Content-Type", "application/json"), ("Accept-Ranges", "bytes"), ("ETag", etag), ("Last-Modified", last_mod), ("Content-Range", "bytes */$file_size")],
                 err_body,
                 head,
                 req.keep_alive,
+                ctx,
             )
         }
     }
@@ -588,7 +711,7 @@ priv fn serve_content(
     }
 
     if head || length == 0 {
-        return send_response_with_len(fd, status, resp_hdrs, length, [], true, req.keep_alive)
+        return send_response_with_len(fd, mut io, status, resp_hdrs, length, [], true, req.keep_alive, ctx)
     }
 
     let transfer_id = ctx.transfers.with_mutex { mut r => r.register(client.clone(), true) }
@@ -597,12 +720,17 @@ priv fn serve_content(
         ctx.transfers.with_mutex { mut r => r.unregister(transfer_id, now_ns) }
     }
     if !still_paired(ctx, client) {
-        return send_error(fd, 401, "token_revoked", "this device was revoked", req.keep_alive)
+        let (code, msg) = if client.is_none() {
+            ("not_paired", "this server requires pairing")
+        } else {
+            ("token_revoked", "this device was revoked")
+        }
+        return send_error(fd, mut io, 401, code, msg, head, req.keep_alive, ctx)
     }
 
     // Send response head
     let head_bytes = format_response_head(status, resp_hdrs, length, req.keep_alive)
-    if !send_cancellable(fd, head_bytes, ctx, transfer_id, WRITE_TIMEOUT_NS) {
+    if !send_cancellable(fd, mut io, head_bytes, ctx, transfer_id, WRITE_TIMEOUT_NS) {
         return false
     }
 
@@ -628,33 +756,103 @@ priv fn serve_content(
                 return false
             }
         }
-        if !send_cancellable(fd, chunk, ctx, transfer_id, WRITE_TIMEOUT_NS) {
+        if !send_cancellable(fd, mut io, chunk, ctx, transfer_id, WRITE_TIMEOUT_NS) {
             return false
         }
     }
     req.keep_alive
 }
 
-priv fn handle_item_art(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
+/// Serves an in-memory representation (e.g. embedded or resized artwork) with full
+/// content headers and conditional/range rules (MMP v1 §6).
+priv fn serve_bytes_response(
+    fd: std.os.Fd,
+    mut io: ConnIo,
+    data: [u8],
+    content_type: str,
+    etag: str,
+    last_mod: str,
+    req: ParsedHttpReq,
+    head: bool,
+    ctx: HttpContext,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if none_match(req.headers.lookup("if-none-match"), etag) {
+        return send_response(fd, mut io, 304, [("Accept-Ranges", "bytes"), ("ETag", etag.clone()), ("Last-Modified", last_mod.clone())], [], true, req.keep_alive, ctx)
+    }
+    let total = data.len()
+    let range_req: RangeRequest = if if_range_allows(req.headers.lookup("if-range"), etag) {
+        parse_range(req.headers.lookup("range"), total)
+    } else {
+        .Whole
+    }
+    match range_req {
+        .Whole => {
+            send_response(
+                fd,
+                mut io,
+                200,
+                [("Accept-Ranges", "bytes"), ("ETag", etag.clone()), ("Last-Modified", last_mod.clone()), ("Content-Type", content_type.clone())],
+                data,
+                head,
+                req.keep_alive,
+                ctx,
+            )
+        }
+        .Range { start, end } => {
+            let slice = data[start..end + 1]
+            send_response(
+                fd,
+                mut io,
+                206,
+                [
+                    ("Accept-Ranges", "bytes"),
+                    ("ETag", etag.clone()),
+                    ("Last-Modified", last_mod.clone()),
+                    ("Content-Type", content_type.clone()),
+                    ("Content-Range", "bytes $start-$end/$total"),
+                ],
+                slice,
+                head,
+                req.keep_alive,
+                ctx,
+            )
+        }
+        .Unsatisfiable => {
+            let err_body = error_json_bytes("range_not_satisfiable", "the range starts past the end of the file")
+            send_response(
+                fd,
+                mut io,
+                416,
+                [("Content-Type", "application/json"), ("Accept-Ranges", "bytes"), ("ETag", etag.clone()), ("Last-Modified", last_mod.clone()), ("Content-Range", "bytes */$total")],
+                err_body,
+                head,
+                req.keep_alive,
+                ctx,
+            )
+        }
+    }
+}
+
+priv fn handle_item_art(fd: std.os.Fd, mut io: ConnIo, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, PlatformSys } {
     let auth = ctx.library.auth_state()
     let client = match check_auth(auth, req.headers) {
         .Allowed(c) => c
-        .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
+        .Denied { code, message } => return send_error(fd, mut io, 401, code, message, head, req.keep_alive, ctx)
     }
     let max_size = match parse_max_size(req.query) {
         .Ok(ms) => ms
-        .Err(msg) => return send_error(fd, 400, "unsupported_feature", msg, req.keep_alive)
+        .Err(msg) => return send_error(fd, mut io, 400, "unsupported_feature", msg, head, req.keep_alive, ctx)
     }
     let .Some((item, folder)) = ctx.library.lookup_item(id) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
     if !folder.available {
-        return send_error(fd, 503, "folder_unavailable", "the item's shared folder is unavailable", req.keep_alive)
+        return send_error(fd, mut io, 503, "folder_unavailable", "the item's shared folder is unavailable", head, req.keep_alive, ctx)
     }
     let .Some(path) = resolve_inside(folder.root, item.path) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
-    let st = std.sys.Fs.stat(path) catch { _ => return send_error(fd, 404, "not_found", "no such item", req.keep_alive) }
+    let st = std.sys.Fs.stat(path) catch { _ => return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx) }
     let c_etag = content_etag(st.len, st.modified.ns, item.rev)
     let c_etag_inner = if c_etag.len() >= 2 { c_etag[1..c_etag.len() - 1].clone() } else { c_etag.clone() }
     let last_mod = format_http_date(st.modified.ns / 1_000_000_000i64)
@@ -663,97 +861,112 @@ priv fn handle_item_art(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpCon
 
     let .Some(ms) = max_size else {
         if is_image {
-            return serve_content(fd, folder, item, req, ctx, head, client)
+            return serve_content(fd, mut io, folder, item, req, ctx, head, client)
         }
         let art_etag = "\"$c_etag_inner-art\""
-        if none_match(req.headers.lookup("if-none-match"), art_etag) {
-            return send_response(fd, 304, [("ETag", art_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
-        }
         let pic_opt = read_art(path, ft.reader) catch { _ => .None }
         let .Some(pic) = pic_opt else {
-            return send_error(fd, 404, "not_found", "this item has no embedded art", req.keep_alive)
+            return send_error(fd, mut io, 404, "not_found", "this item has no embedded art", head, req.keep_alive, ctx)
         }
-        return send_response(fd, 200, [("ETag", art_etag), ("Last-Modified", last_mod), ("Content-Type", pic.mime)], pic.data, head, req.keep_alive)
+        return serve_bytes_response(fd, mut io, pic.data, pic.mime, art_etag, last_mod, req, head, ctx)
     }
 
     let resized_etag = "\"$c_etag_inner-art$ms-r$ART_RESIZER_VERSION\""
-    if none_match(req.headers.lookup("if-none-match"), resized_etag) {
-        return send_response(fd, 304, [("ETag", resized_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
+    let .Some((jpeg, wrote)) = load_or_resize_art(ctx.art_cache_dir, id, c_etag, ms, path, is_image, ft.reader) else {
+        return send_error(fd, mut io, 404, "not_found", "this item has no art to resize", head, req.keep_alive, ctx)
     }
-    let .Some(jpeg) = load_or_resize_art(ctx.art_cache_dir, id, c_etag, ms, path, is_image, ft.reader) else {
-        return send_error(fd, 404, "not_found", "this item has no art to resize", req.keep_alive)
+    if wrote {
+        let should_trim = ctx.transfers.with_mutex { mut r => r.bump_art_write() }
+        if should_trim {
+            trim_art_cache(ctx.art_cache_dir)
+        }
     }
-    send_response(fd, 200, [("ETag", resized_etag), ("Last-Modified", last_mod), ("Content-Type", "image/jpeg")], jpeg, head, req.keep_alive)
+    serve_bytes_response(fd, mut io, jpeg, "image/jpeg", resized_etag, last_mod, req, head, ctx)
 }
 
-priv fn handle_item_lyrics(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+priv fn handle_item_lyrics(fd: std.os.Fd, mut io: ConnIo, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     let auth = ctx.library.auth_state()
     if check_auth(auth, req.headers) is .Denied { code, message } {
-        return send_error(fd, 401, code, message, req.keep_alive)
+        return send_error(fd, mut io, 401, code, message, head, req.keep_alive, ctx)
     }
     let .Some((item, folder)) = ctx.library.lookup_item(id) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
     if !folder.available {
-        return send_error(fd, 503, "folder_unavailable", "the item's shared folder is unavailable", req.keep_alive)
+        return send_error(fd, mut io, 503, "folder_unavailable", "the item's shared folder is unavailable", head, req.keep_alive, ctx)
     }
     let .Some(path) = resolve_inside(folder.root, item.path) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
-    let st = std.sys.Fs.stat(path) catch { _ => return send_error(fd, 404, "not_found", "no such item", req.keep_alive) }
+    let st = std.sys.Fs.stat(path) catch { _ => return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx) }
     let c_etag = content_etag(st.len, st.modified.ns, item.rev)
     let c_etag_inner = if c_etag.len() >= 2 { c_etag[1..c_etag.len() - 1].clone() } else { c_etag.clone() }
     let lyr_etag = "\"$c_etag_inner-lyrics\""
     let last_mod = format_http_date(st.modified.ns / 1_000_000_000i64)
-    if none_match(req.headers.lookup("if-none-match"), lyr_etag) {
-        return send_response(fd, 304, [("ETag", lyr_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive)
-    }
     let ft = file_type(split_name(item.path))
     let text_opt = read_lyrics(path, ft.reader) catch { _ => .None }
     let .Some(text) = text_opt else {
-        return send_error(fd, 404, "not_found", "this item has no embedded lyrics", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "this item has no embedded lyrics", head, req.keep_alive, ctx)
     }
-    send_response(fd, 200, [("ETag", lyr_etag), ("Last-Modified", last_mod), ("Content-Type", "text/plain; charset=utf-8")], std.bytes.of_str(text), head, req.keep_alive)
+    if none_match(req.headers.lookup("if-none-match"), lyr_etag) {
+        return send_response(fd, mut io, 304, [("ETag", lyr_etag), ("Last-Modified", last_mod)], [], true, req.keep_alive, ctx)
+    }
+    send_response(fd, mut io, 200, [("ETag", lyr_etag), ("Last-Modified", last_mod), ("Content-Type", "text/plain; charset=utf-8")], std.bytes.of_str(text), head, req.keep_alive, ctx)
 }
 
-priv fn handle_pair(fd: std.os.Fd, peer_ip: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn handle_pair(fd: std.os.Fd, mut io: ConnIo, peer_ip: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let auth = ctx.library.auth_state()
     if auth.mode != .Pairing {
-        return send_error(fd, 400, "unsupported_feature", "this server doesn't require pairing", req.keep_alive)
+        return send_error(fd, mut io, 400, "unsupported_feature", "this server doesn't require pairing", false, req.keep_alive, ctx)
     }
     let now_ns = std.sys.Clock.now()
     let allowed = ctx.pairing.with_mutex { mut p => p.allow(peer_ip, now_ns) }
     if !allowed {
-        return send_error(fd, 429, "pairing_locked", "too many pairing attempts from this address", req.keep_alive)
+        return send_error(fd, mut io, 429, "pairing_locked", "too many pairing attempts from this address", false, req.keep_alive, ctx)
     }
-    let (client_name, app_name, platform) = parse_pair_body(req.body)
-    let preq = ctx.pairing.with_mutex { mut p => p.create_pairing(client_name, app_name, platform, now_ns) }
+    let .Some((client_name, app_name, platform)) = parse_pair_body(req.body) else {
+        return send_error(fd, mut io, 400, "bad_request", "pairing request must be a JSON object", false, req.keep_alive, ctx)
+    }
+    let preq_res = try { ctx.pairing.with_mutex { mut p => p.create_pairing(client_name, app_name, platform, now_ns)? } }
+    let .Ok(preq) = preq_res else {
+        return send_error(fd, mut io, 500, "internal_error", "can't generate pairing code", false, req.keep_alive, ctx)
+    }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"pairingId\":")
     push_json_str(mut out, preq.pairing_id)
     out.push_str(",\"expiresIn\":")
     out.push_u64(preq.expires_in_secs)
     out.push_byte('}')
-    send_response(fd, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive)
+    send_response(fd, mut io, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive, ctx)
 }
 
-priv fn handle_pair_confirm(fd: std.os.Fd, peer_ip: str, pairing_id: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn handle_pair_confirm(fd: std.os.Fd, mut io: ConnIo, peer_ip: str, pairing_id: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, PlatformSys } {
+    let auth = ctx.library.auth_state()
+    if auth.mode != .Pairing {
+        return send_error(fd, mut io, 400, "unsupported_feature", "this server doesn't require pairing", false, req.keep_alive, ctx)
+    }
     let now_ns = std.sys.Clock.now()
     let allowed = ctx.pairing.with_mutex { mut p => p.allow(peer_ip, now_ns) }
     if !allowed {
-        return send_error(fd, 429, "pairing_locked", "too many pairing attempts from this address", req.keep_alive)
+        return send_error(fd, mut io, 429, "pairing_locked", "too many pairing attempts from this address", false, req.keep_alive, ctx)
     }
-    let code = parse_confirm_code(req.body)
+    let .Some(code) = parse_confirm_code(req.body) else {
+        return send_error(fd, mut io, 400, "bad_request", "confirm request must be a JSON object with a code", false, req.keep_alive, ctx)
+    }
     let outcome = ctx.pairing.with_mutex { mut p => p.confirm(pairing_id, code, now_ns) }
     let preq = match move outcome {
         .Accepted(r) => r
-        .NotFound => return send_error(fd, 404, "not_found", "no such pairing", req.keep_alive)
-        .Expired => return send_error(fd, 410, "pairing_expired", "the pairing code expired", req.keep_alive)
-        .WrongCode => return send_error(fd, 403, "pairing_code_wrong", "wrong pairing code", req.keep_alive)
-        .Locked => return send_error(fd, 403, "pairing_locked", "too many wrong codes for this pairing", req.keep_alive)
+        .NotFound => return send_error(fd, mut io, 404, "not_found", "no such pairing", false, req.keep_alive, ctx)
+        .Expired => return send_error(fd, mut io, 410, "pairing_expired", "the pairing code expired", false, req.keep_alive, ctx)
+        .WrongCode => return send_error(fd, mut io, 403, "pairing_code_wrong", "wrong pairing code", false, req.keep_alive, ctx)
+        .Locked => return send_error(fd, mut io, 403, "pairing_locked", "too many wrong codes for this pairing", false, req.keep_alive, ctx)
     }
-    let token = random_base64url(32)
-    let client_id = new_uuid_v4()
+    let token = random_base64url(32) catch {
+        _ => return send_error(fd, mut io, 500, "internal_error", "can't generate device token", false, req.keep_alive, ctx)
+    }
+    let client_id = new_uuid_v4() catch {
+        _ => return send_error(fd, mut io, 500, "internal_error", "can't generate client id", false, req.keep_alive, ctx)
+    }
     let now_ms = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
     let device = PairedDevice {
         client_id: client_id.clone()
@@ -766,7 +979,7 @@ priv fn handle_pair_confirm(fd: std.os.Fd, peer_ip: str, pairing_id: str, req: P
         revoked: false
     }
     let server_id = ctx.library.add_paired_device(move device) catch {
-        _ => return send_error(fd, 500, "internal_error", "can't save the pairing", req.keep_alive)
+        _ => return send_error(fd, mut io, 500, "internal_error", "can't save the pairing", false, req.keep_alive, ctx)
     }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"clientId\":")
@@ -776,27 +989,30 @@ priv fn handle_pair_confirm(fd: std.os.Fd, peer_ip: str, pairing_id: str, req: P
     out.push_str(",\"serverId\":")
     push_json_str(mut out, server_id)
     out.push_byte('}')
-    send_response(fd, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive)
+    send_response(fd, mut io, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive, ctx)
 }
 
-priv fn handle_content_url(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn handle_content_url(fd: std.os.Fd, mut io: ConnIo, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let auth = ctx.library.auth_state()
     let client_opt = match check_auth(auth, req.headers) {
         .Allowed(c) => c
-        .Denied { code, message } => return send_error(fd, 401, code, message, req.keep_alive)
+        .Denied { code, message } => return send_error(fd, mut io, 401, code, message, head, req.keep_alive, ctx)
     }
     if !ctx.library.has_item(id) {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
     }
-    let (client_id, key) = match (client_opt, auth.signing_key) {
-        (.Some(c), .Some(k)) => (c, k)
-        _ => {
-            let out = std.bytes.Bytes.new()
-            out.push_str("{\"url\":")
-            push_json_str(mut out, "/v1/items/$id/content")
-            out.push_byte('}')
-            return send_response(fd, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive)
-        }
+    if auth.mode != .Pairing {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"url\":")
+        push_json_str(mut out, "/v1/items/$id/content")
+        out.push_byte('}')
+        return send_response(fd, mut io, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), head, req.keep_alive, ctx)
+    }
+    let .Some(client_id) = client_opt else {
+        return send_error(fd, mut io, 401, "not_paired", "this device isn't paired", head, req.keep_alive, ctx)
+    }
+    let .Some(key) = auth.signing_key else {
+        return send_error(fd, mut io, 500, "internal_error", "pairing signing key is unavailable", head, req.keep_alive, ctx)
     }
     let gen_opt: Option<u64> = .None
     for d in auth.devices {
@@ -806,7 +1022,7 @@ priv fn handle_content_url(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: Http
         }
     }
     let .Some(gen) = gen_opt else {
-        return send_error(fd, 401, "not_paired", "this device isn't paired", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "this device isn't paired", head, req.keep_alive, ctx)
     }
     let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
     let expires = now_s + SIGNED_URL_LIFETIME_SECS
@@ -819,16 +1035,16 @@ priv fn handle_content_url(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: Http
     out.push_str(",\"expiresIn\":")
     out.push_u64(SIGNED_URL_LIFETIME_SECS)
     out.push_byte('}')
-    send_response(fd, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), false, req.keep_alive)
+    send_response(fd, mut io, 200, [("Content-Type", "application/json")], std.bytes.Bytes.into_vec(move out), head, req.keep_alive, ctx)
 }
 
-priv fn handle_signed_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, PlatformSys } {
-    let .Some((item, folder)) = ctx.library.lookup_item(id) else {
-        return send_error(fd, 404, "not_found", "no such item", req.keep_alive)
-    }
+priv fn handle_signed_content(fd: std.os.Fd, mut io: ConnIo, id: str, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, PlatformSys } {
     let auth = ctx.library.auth_state()
     if auth.mode != .Pairing {
-        return serve_content(fd, folder, item, req, ctx, head, .None)
+        let .Some((item, folder)) = ctx.library.lookup_item(id) else {
+            return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
+        }
+        return serve_content(fd, mut io, folder, item, req, ctx, head, .None)
     }
     let params: Map<str, str> = Map.new()
     for pair in req.query.split("&") {
@@ -837,31 +1053,31 @@ priv fn handle_signed_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: H
         }
     }
     let .Some(client) = params.lookup("client") else {
-        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "the URL isn't signed", head, req.keep_alive, ctx)
     }
     let .Some(gen_s) = params.lookup("gen") else {
-        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "the URL isn't signed", head, req.keep_alive, ctx)
     }
     let .Some(exp_s) = params.lookup("exp") else {
-        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "the URL isn't signed", head, req.keep_alive, ctx)
     }
     let .Some(sig_s) = params.lookup("sig") else {
-        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "the URL isn't signed", head, req.keep_alive, ctx)
     }
     let gen_opt: Option<u64> = try std.num.parse_u64(gen_s)
     let exp_opt: Option<u64> = try std.num.parse_u64(exp_s)
     let (.Some(gen), .Some(exp)) = (gen_opt, exp_opt) else {
-        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "the URL isn't signed", head, req.keep_alive, ctx)
     }
     let .Some(key) = auth.signing_key else {
-        return send_error(fd, 401, "not_paired", "the URL isn't signed", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "the URL isn't signed", head, req.keep_alive, ctx)
     }
     let sig_dec: Option<Vec<u8>> = try std.enc.base64_decode_vec(sig_s, .UrlNoPad)
     let .Some(sig_bytes) = sig_dec else {
-        return send_error(fd, 401, "not_paired", "bad signature", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "bad signature", head, req.keep_alive, ctx)
     }
     if !verify_content_url_sig(key, id, client, gen, exp, sig_bytes) {
-        return send_error(fd, 401, "not_paired", "bad signature", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "bad signature", head, req.keep_alive, ctx)
     }
     let matched_dev: Option<PairedDevice> = .None
     for d in auth.devices {
@@ -871,26 +1087,40 @@ priv fn handle_signed_content(fd: std.os.Fd, id: str, req: ParsedHttpReq, ctx: H
         }
     }
     let .Some(dev) = matched_dev else {
-        return send_error(fd, 401, "not_paired", "this device isn't paired", req.keep_alive)
+        return send_error(fd, mut io, 401, "not_paired", "this device isn't paired", head, req.keep_alive, ctx)
     }
     if dev.revoked || dev.generation != gen {
-        return send_error(fd, 401, "token_revoked", "this device was revoked", req.keep_alive)
+        return send_error(fd, mut io, 401, "token_revoked", "this device was revoked", head, req.keep_alive, ctx)
     }
     let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
     if exp < now_s {
-        return send_error(fd, 401, "url_expired", "the URL expired", req.keep_alive)
+        return send_error(fd, mut io, 401, "url_expired", "the URL expired", head, req.keep_alive, ctx)
     }
-    serve_content(fd, folder, item, req, ctx, head, .Some(client))
+    let .Some((item, folder)) = ctx.library.lookup_item(id) else {
+        return send_error(fd, mut io, 404, "not_found", "no such item", head, req.keep_alive, ctx)
+    }
+    serve_content(fd, mut io, folder, item, req, ctx, head, .Some(client))
 }
 
-priv fn handle_events(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext) needs { std.sys.Net, std.sys.Clock } {
+priv fn handle_events(fd: std.os.Fd, mut io: ConnIo, req: ParsedHttpReq, ctx: HttpContext, head: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let auth = ctx.library.auth_state()
     let client = match check_auth(auth, req.headers) {
         .Allowed(c) => c
         .Denied { code, message } => {
-            let _ = send_error(fd, 401, code, message, false)
-            return
+            return send_error(fd, mut io, 401, code, message, head, if head { req.keep_alive } else { false }, ctx)
         }
+    }
+    if head {
+        let head_str = if req.keep_alive {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        }
+        let tid = io.conn_id
+        if !send_cancellable(fd, mut io, std.bytes.of_str(head_str), ctx, tid, WRITE_TIMEOUT_NS) {
+            return false
+        }
+        return req.keep_alive
     }
     let stream_id = ctx.transfers.with_mutex { mut r => r.register(client.clone(), false) }
     defer {
@@ -898,35 +1128,57 @@ priv fn handle_events(fd: std.os.Fd, req: ParsedHttpReq, ctx: HttpContext) needs
         ctx.transfers.with_mutex { mut r => r.unregister(stream_id, now_ns) }
     }
     if !still_paired(ctx, client) {
-        let _ = send_error(fd, 401, "token_revoked", "this device was revoked", false)
-        return
+        let (code, msg) = if client.is_none() {
+            ("not_paired", "this server requires pairing")
+        } else {
+            ("token_revoked", "this device was revoked")
+        }
+        let _ = send_error(fd, mut io, 401, code, msg, false, false, ctx)
+        return false
     }
     let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-    if !send_cancellable(fd, std.bytes.of_str(sse_head), ctx, stream_id, WRITE_TIMEOUT_NS) { return }
+    if !send_cancellable(fd, mut io, std.bytes.of_str(sse_head), ctx, stream_id, WRITE_TIMEOUT_NS) { return false }
 
     let cursor = ctx.library.event_cursor()
     let last_ping = std.sys.Clock.now()
+    let probe = std.bytes.Bytes.with_capacity(16)
+
     loop {
         let cancelled = ctx.transfers.with_mutex { r => r.is_cancelled(stream_id) }
         if cancelled { break }
         let (next_cur, lagged, events) = ctx.library.poll_events(cursor)
         cursor = next_cur
         if lagged {
-            if !send_cancellable(fd, std.bytes.of_str("event: shared-folders-changed\ndata: {}\n\n"), ctx, stream_id, WRITE_TIMEOUT_NS) { break }
+            if !send_cancellable(fd, mut io, std.bytes.of_str("event: shared-folders-changed\ndata: {}\n\n"), ctx, stream_id, WRITE_TIMEOUT_NS) { break }
             last_ping = std.sys.Clock.now()
         }
         for ev in events {
             let frame = format_sse_event(ev)
-            if !send_cancellable(fd, std.bytes.of_str(frame), ctx, stream_id, WRITE_TIMEOUT_NS) { return }
+            if !send_cancellable(fd, mut io, std.bytes.of_str(frame), ctx, stream_id, WRITE_TIMEOUT_NS) { return false }
             last_ping = std.sys.Clock.now()
         }
         let now_ns = std.sys.Clock.now()
         if now_ns >= last_ping && (now_ns - last_ping) >= SSE_KEEPALIVE_NS {
-            if !send_cancellable(fd, std.bytes.of_str(": keep-alive\n\n"), ctx, stream_id, WRITE_TIMEOUT_NS) { break }
+            if !send_cancellable(fd, mut io, std.bytes.of_str(": keep-alive\n\n"), ctx, stream_id, WRITE_TIMEOUT_NS) { break }
             last_ping = now_ns
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+        // Wait for peer disconnect (EOF/hangup) or next event check tick using connection poller
+        if io.wait_ready(fd, false, 50_000_000) is .Some(ev) {
+            if ev.hangup || ev.error {
+                break
+            }
+            probe.clear()
+            match try std.sys.Net.recv_upto(fd, mut probe, 16) {
+                .Ok(n) => {
+                    if n == 0 { break }
+                }
+                .Err(ioe) => {
+                    if ioe.kind != .WouldBlock { break }
+                }
+            }
+        }
     }
+    false
 }
 
 priv fn format_sse_event(ev: ServerEvent) -> str {
@@ -953,17 +1205,22 @@ priv fn format_sse_event(ev: ServerEvent) -> str {
     out.to_str() ?? ""
 }
 
-priv fn parse_pair_body(body: [u8]) -> (str, str, str) {
+priv fn parse_pair_body(body: [u8]) -> Option<(str, str, str)> {
     let c = std.json.Cursor.new(body)
-    let name = c.str_or("clientName", "") catch { _ => "" }
-    let app = c.str_or("app", "") catch { _ => "" }
-    let plat = c.str_or("platform", "") catch { _ => "" }
-    (name, app, plat)
+    let kind = c.kind() catch { _ => return .None }
+    if kind != .Object { return .None }
+    let name = c.str_or("clientName", "") catch { _ => return .None }
+    let app = c.str_or("app", "") catch { _ => return .None }
+    let plat = c.str_or("platform", "") catch { _ => return .None }
+    .Some((name, app, plat))
 }
 
-priv fn parse_confirm_code(body: [u8]) -> str {
+priv fn parse_confirm_code(body: [u8]) -> Option<str> {
     let c = std.json.Cursor.new(body)
-    c.str_or("code", "") catch { _ => "" }
+    let kind = c.kind() catch { _ => return .None }
+    if kind != .Object { return .None }
+    let code = c.str_or("code", "") catch { _ => return .None }
+    .Some(code)
 }
 
 priv fn error_json_bytes(code: str, message: str) -> Vec<u8> {
@@ -976,28 +1233,44 @@ priv fn error_json_bytes(code: str, message: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn send_error(fd: std.os.Fd, status: u16, code: str, message: str, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let body = error_json_bytes(code, message)
-    send_response(fd, status, [("Content-Type", "application/json")], body, false, keep_alive)
+priv fn send_method_not_allowed(
+    fd: std.os.Fd,
+    mut io: ConnIo,
+    allow: str,
+    message: str,
+    head: bool,
+    keep_alive: bool,
+    ctx: HttpContext,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let body = error_json_bytes("method_not_allowed", message)
+    send_response(fd, mut io, 405, [("Allow", allow.clone()), ("Content-Type", "application/json")], body, head, keep_alive, ctx)
 }
 
-priv fn send_response(fd: std.os.Fd, status: u16, headers: [(str, str)], body: [u8], head: bool, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
-    send_response_with_len(fd, status, headers, body.len(), body, head, keep_alive)
+priv fn send_error(fd: std.os.Fd, mut io: ConnIo, status: u16, code: str, message: str, head: bool, keep_alive: bool, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let body = error_json_bytes(code, message)
+    send_response(fd, mut io, status, [("Content-Type", "application/json")], body, head, keep_alive, ctx)
+}
+
+priv fn send_response(fd: std.os.Fd, mut io: ConnIo, status: u16, headers: [(str, str)], body: [u8], head: bool, keep_alive: bool, ctx: HttpContext) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    send_response_with_len(fd, mut io, status, headers, body.len(), body, head, keep_alive, ctx)
 }
 
 priv fn send_response_with_len(
     fd: std.os.Fd,
+    mut io: ConnIo,
     status: u16,
     headers: [(str, str)],
     content_len: u64,
     body: [u8],
     head: bool,
     keep_alive: bool,
-) -> bool needs { std.sys.Net, std.sys.Clock } {
+    ctx: HttpContext,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let head_bytes = format_response_head(status, headers, content_len, keep_alive)
-    if !send_nonblocking(fd, head_bytes, WRITE_TIMEOUT_NS) { return false }
+    let tid = io.conn_id
+    if !send_cancellable(fd, mut io, head_bytes, ctx, tid, WRITE_TIMEOUT_NS) { return false }
     if !head && !body.is_empty() {
-        if !send_nonblocking(fd, body, WRITE_TIMEOUT_NS) { return false }
+        if !send_cancellable(fd, mut io, body, ctx, tid, WRITE_TIMEOUT_NS) { return false }
     }
     keep_alive
 }
@@ -1016,6 +1289,7 @@ priv fn format_response_head(status: u16, headers: [(str, str)], content_len: u6
         416 => "Range Not Satisfiable"
         429 => "Too Many Requests"
         500 => "Internal Server Error"
+        501 => "Not Implemented"
         503 => "Service Unavailable"
         _ => "OK"
     }

@@ -190,8 +190,16 @@ pub fn describe_folder(f: minimoon.SharedFolderStatus) -> FolderSummary {
     if summary.main_text.is_empty() {
         summary.main_text = format_files(f.files)
         summary.main_tone = .Normal
-        if f.unreadable > 0 {
-            summary.sub_text = .Some("${format_number(f.unreadable)} unreadable")
+        if f.temporary_failures > 0 || f.unreadable > 0 {
+            let parts: Vec<str> = []
+            if f.temporary_failures > 0 {
+                let noun = if f.temporary_failures == 1 { "temporary failure" } else { "temporary failures" }
+                parts.push("${format_number(f.temporary_failures)} $noun")
+            }
+            if f.unreadable > 0 {
+                parts.push("${format_number(f.unreadable)} unreadable")
+            }
+            summary.sub_text = .Some(std.text.join(parts, " · "))
             summary.sub_tone = .Warn
         } else if f.removable {
             summary.sub_text = .Some("External drive")

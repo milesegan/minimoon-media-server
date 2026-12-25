@@ -57,6 +57,13 @@ test "describe_folder reflects indexing, offline, removable, and unreadable stat
     assert s1.sub_text == .Some("2 unreadable")
     assert s1.sub_tone == .Warn
 
+    // Both temporary failures and unreadable files surfaced
+    f.temporary_failures = 3
+    let s1b = describe_folder(f)
+    assert s1b.sub_text == .Some("3 temporary failures · 2 unreadable")
+    assert s1b.sub_tone == .Warn
+    f.temporary_failures = 0
+
     // Active reading scan
     f.activity = .Reading { done: 25, total: 100 }
     let s2 = describe_folder(f)
@@ -97,6 +104,86 @@ test "AppState tracks pairing expiry and toast timeout" {
 
     s.prune_expired(t0 + 301_000_000_000)
     assert s.pairings.is_empty()
+
+    // First paired device auto-dismisses its matching pairing card even when known_device_ids was empty
+    let s2 = AppState {}
+    s2.add_pairing_requests([minimoon.PairingRequest {
+        pairing_id: "p-first"
+        code: "654321"
+        client_name: "Living Room Apple TV"
+        app: "Matinee"
+        platform: "tvos"
+        expires_in_secs: 300
+    }], t0)
+    assert s2.pairings.len() == 1
+    let snap = AppSnapshot {
+        auth: .Pairing
+        devices: [
+            minimoon.PairedDevice {
+                client_id: "dev-first"
+                client_name: "Living Room Apple TV"
+                app: "Matinee"
+                platform: "tvos"
+                token_hash: "h"
+                generation: 1
+                paired_at: 1700000000000
+                revoked: false
+            },
+        ]
+    }
+    s2.apply_snapshot(move snap, t0 + 1_000_000_000, 1700000001)
+    assert s2.pairings.is_empty()
+
+    // An unrelated pending pairing card with the same name as an already-paired device must NOT be
+    // dismissed when a different device finishes pairing
+    s2.add_pairing_requests([
+        minimoon.PairingRequest {
+            pairing_id: "p-re-pair"
+            code: "111222"
+            client_name: "Living Room Apple TV"
+            app: "Matinee"
+            platform: "tvos"
+            expires_in_secs: 300
+        },
+        minimoon.PairingRequest {
+            pairing_id: "p-phone"
+            code: "333444"
+            client_name: "Miles's iPhone"
+            app: "MiniMoon"
+            platform: "ios"
+            expires_in_secs: 300
+        },
+    ], t0 + 2_000_000_000)
+    assert s2.pairings.len() == 2
+
+    let snap2 = AppSnapshot {
+        auth: .Pairing
+        devices: [
+            minimoon.PairedDevice {
+                client_id: "dev-first"
+                client_name: "Living Room Apple TV"
+                app: "Matinee"
+                platform: "tvos"
+                token_hash: "h"
+                generation: 1
+                paired_at: 1700000000000
+                revoked: false
+            },
+            minimoon.PairedDevice {
+                client_id: "dev-second"
+                client_name: "Miles's iPhone"
+                app: "MiniMoon"
+                platform: "ios"
+                token_hash: "h2"
+                generation: 1
+                paired_at: 1700000002000
+                revoked: false
+            },
+        ]
+    }
+    s2.apply_snapshot(move snap2, t0 + 3_000_000_000, 1700000003)
+    assert s2.pairings.len() == 1
+    assert s2.pairings[0].pairing_id == "p-re-pair"
 }
 
 test "headless UI renders polished desktop view with vector icons, actions drawer, and overlays" {

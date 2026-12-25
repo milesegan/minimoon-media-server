@@ -65,7 +65,7 @@ pub fn read_audio_lyrics(path: str) -> Option<str> needs { std.sys.Fs } fails { 
         max_allocation_size: 32 * 1024 * 1024
     }
     let parts = read_audio_parts(path, data, opts)?
-    audio_tag_lyrics(parts.tag)
+    audio_tag_lyrics(parts.tag, parts.native_text)
 }
 
 priv fn read_audio_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ReadError } {
@@ -108,45 +108,53 @@ priv fn read_audio_parts(path: str, data: [u8], options: audio_metadata.ParseOpt
         }
         .Flac => {
             let f = audio_metadata.flac.read(data, options) catch { e => fail .Unreadable("$e") }
-            let native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let vc_native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let vc_rating: Option<u32> = if f.vorbis_comments_tag is .Some(vc) { vorbis_raw_rating(vc.items) } else { .None }
+            let id3_rating: Option<u32> = if f.id3v2_tag is .Some(id3) { id3_popm_rating(id3) } else { .None }
+            let id3_utext = if f.id3v2_tag is .Some(id3) { id3_user_text_values(id3) } else { [] }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, .None)
+            let eff = effective_tag_type(tf)
+            let native = if eff == .Id3v2 { move id3_utext } else { move vc_native }
+            parts_from_tagged(tf, move native, id3_rating, vc_rating)
         }
         .Vorbis => {
             let f = audio_metadata.ogg.read_vorbis(data, options) catch { e => fail .Unreadable("$e") }
             let native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let vc_rating: Option<u32> = if f.vorbis_comments_tag is .Some(vc) { vorbis_raw_rating(vc.items) } else { .None }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, .None)
+            parts_from_tagged(tf, move native, .None, vc_rating)
         }
         .Opus => {
             let f = audio_metadata.ogg.read_opus(data, options) catch { e => fail .Unreadable("$e") }
             let native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let vc_rating: Option<u32> = if f.vorbis_comments_tag is .Some(vc) { vorbis_raw_rating(vc.items) } else { .None }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, .None)
+            parts_from_tagged(tf, move native, .None, vc_rating)
         }
         .Speex => {
             let f = audio_metadata.ogg.read_speex(data, options) catch { e => fail .Unreadable("$e") }
             let native = if f.vorbis_comments_tag is .Some(vc) { vc.items.clone() } else { [] }
+            let vc_rating: Option<u32> = if f.vorbis_comments_tag is .Some(vc) { vorbis_raw_rating(vc.items) } else { .None }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, .None)
+            parts_from_tagged(tf, move native, .None, vc_rating)
         }
         .Ape => {
             let f = audio_metadata.ape.read(data, options) catch { e => fail .Unreadable("$e") }
             let native = if f.ape_tag is .Some(ape) { ape_text_values(ape) } else { [] }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, .None)
+            parts_from_tagged(tf, move native, .None, .None)
         }
         .WavPack => {
             let f = audio_metadata.wavpack.read(data, options) catch { e => fail .Unreadable("$e") }
             let native = if f.ape_tag is .Some(ape) { ape_text_values(ape) } else { [] }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, .None)
+            parts_from_tagged(tf, move native, .None, .None)
         }
         .Mpc => {
             let f = audio_metadata.mpc.read(data, options) catch { e => fail .Unreadable("$e") }
             let native = if f.ape_tag is .Some(ape) { ape_text_values(ape) } else { [] }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, .None)
+            parts_from_tagged(tf, move native, .None, .None)
         }
         .Mpeg => {
             let f = audio_metadata.mpeg.read(data, options) catch { e => fail .Unreadable("$e") }
@@ -156,28 +164,29 @@ priv fn read_audio_parts(path: str, data: [u8], options: audio_metadata.ParseOpt
             let tf = f.to_tagged_file()
             let eff = effective_tag_type(tf)
             let native = if eff == .Id3v2 { move id3_utext } else if eff == .Ape { move ape_text } else { [] }
-            parts_from_tagged(tf, move native, rating)
+            parts_from_tagged(tf, move native, rating, .None)
         }
         .Wav => {
             let f = audio_metadata.wav.read(data, options) catch { e => fail .Unreadable("$e") }
             let rating: Option<u32> = if f.id3v2_tag is .Some(id3) { id3_popm_rating(id3) } else { .None }
+            let riff_rating: Option<u32> = if f.riff_info_tag is .Some(ri) { riff_raw_rating(ri.items) } else { .None }
             let native = if f.id3v2_tag is .Some(id3) { id3_user_text_values(id3) } else { [] }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, rating)
+            parts_from_tagged(tf, move native, rating, riff_rating)
         }
         .Aiff => {
             let f = audio_metadata.aiff.read(data, options) catch { e => fail .Unreadable("$e") }
             let rating: Option<u32> = if f.id3v2_tag is .Some(id3) { id3_popm_rating(id3) } else { .None }
             let native = if f.id3v2_tag is .Some(id3) { id3_user_text_values(id3) } else { [] }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, rating)
+            parts_from_tagged(tf, move native, rating, .None)
         }
         .Aac => {
             let f = audio_metadata.aac.read(data, options) catch { e => fail .Unreadable("$e") }
             let rating: Option<u32> = if f.id3v2_tag is .Some(id3) { id3_popm_rating(id3) } else { .None }
             let native = if f.id3v2_tag is .Some(id3) { id3_user_text_values(id3) } else { [] }
             let tf = f.to_tagged_file()
-            parts_from_tagged(tf, move native, rating)
+            parts_from_tagged(tf, move native, rating, .None)
         }
     }
 }
@@ -193,7 +202,12 @@ priv fn effective_tag_type(tf: audio_metadata.TaggedFile) -> audio_metadata.TagT
     primary
 }
 
-priv fn parts_from_tagged(tf: audio_metadata.TaggedFile, move native_text: Vec<(str, str)>, id3_rating: Option<u32>) -> AudioParts {
+priv fn parts_from_tagged(
+    tf: audio_metadata.TaggedFile,
+    move native_text: Vec<(str, str)>,
+    id3_rating: Option<u32>,
+    native_rating: Option<u32>,
+) -> AudioParts {
     let eff = effective_tag_type(tf)
     let chosen: audio_metadata.Tag = audio_metadata.Tag.new(tf.file_type.primary_tag_type())
     for i in 0..tf.tags.len() {
@@ -204,6 +218,8 @@ priv fn parts_from_tagged(tf: audio_metadata.TaggedFile, move native_text: Vec<(
     }
     let rating = if chosen.tag_type == .Id3v2 {
         id3_rating
+    } else if native_rating.is_some() {
+        native_rating
     } else {
         tag_u32(chosen, .Popularimeter)
     }
@@ -215,6 +231,38 @@ priv fn parts_from_tagged(tf: audio_metadata.TaggedFile, move native_text: Vec<(
     }
 }
 
+priv fn parse_bounded_u32(s: str) -> Option<u32> {
+    let n = std.num.parse_u64(s.trim()) catch { _ => return .None }
+    if n > std.u32.MAX.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+/// Extracts raw Vorbis Comment `RATING` (0–255 per MMP v1 §5) directly from native items,
+/// since `audio_metadata.Tag` converts it into `"|<stars>|0"` popularimeter text.
+priv fn vorbis_raw_rating(items: [(str, str)]) -> Option<u32> {
+    for i in 0..items.len() {
+        let k = items[i].0
+        if eq_ascii_ci(k, "RATING") || ascii_upper(k).starts_with("RATING:") {
+            if parse_bounded_u32(items[i].1) is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts raw WAV RIFF INFO `IRTD` rating directly from native items.
+priv fn riff_raw_rating(items: [(str, str)]) -> Option<u32> {
+    for i in 0..items.len() {
+        if eq_ascii_ci(items[i].0, "IRTD") {
+            if parse_bounded_u32(items[i].1) is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
 priv fn mp4_ilst_rating(ilst: audio_metadata.mp4.Ilst) -> Option<u32> {
     for atom in ilst.atoms {
         if atom.ident is .Fourcc { bytes } {
@@ -222,9 +270,8 @@ priv fn mp4_ilst_rating(ilst: audio_metadata.mp4.Ilst) -> Option<u32> {
                 for val in atom.values {
                     match val {
                         .Utf8 { value } | .Utf16 { value } => {
-                            let parsed: Option<u64> = try std.num.parse_u64(value.trim())
-                            if parsed is .Some(n) {
-                                return .Some(n.to_u32())
+                            if parse_bounded_u32(value) is .Some(n) {
+                                return .Some(n)
                             }
                         }
                         .UnsignedInteger { value } => return .Some(value)
@@ -291,19 +338,29 @@ priv fn tag_str(tag: audio_metadata.Tag, key: audio_metadata.ItemKey) -> Option<
 
 priv fn tag_u32(tag: audio_metadata.Tag, key: audio_metadata.ItemKey) -> Option<u32> {
     let s = tag_str(tag, key)?
-    let n = std.num.parse_u64(s) catch { _ => return .None }
-    .Some(n.to_u32())
+    parse_bounded_u32(s)
 }
 
 priv fn tag_flag(tag: audio_metadata.Tag, key: audio_metadata.ItemKey) -> bool {
     if tag_u32(tag, key) is .Some(v) { v != 0 } else { false }
 }
 
-priv fn audio_tag_lyrics(tag: audio_metadata.Tag) -> Option<str> {
+priv fn audio_tag_lyrics(tag: audio_metadata.Tag, native: [(str, str)]) -> Option<str> {
     if tag_str(tag, .Lyrics) is .Some(l) {
         return .Some(l)
     }
-    tag_str(tag, .UnsyncLyrics)
+    if tag_str(tag, .UnsyncLyrics) is .Some(l) {
+        return .Some(l)
+    }
+    for i in 0..native.len() {
+        let k = native[i].0
+        if eq_ascii_ci(k, "UNSYNCEDLYRICS") || eq_ascii_ci(k, "UNSYNCHEDLYRICS") || eq_ascii_ci(k, "LYRICS") {
+            if nonblank_str(native[i].1) is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
 }
 
 priv fn read_sort_field(tag: audio_metadata.Tag, native: [(str, str)], key: audio_metadata.ItemKey, alias1: str, alias2: str) -> Option<str> {
@@ -372,7 +429,7 @@ priv fn parts_into_read(parts: AudioParts) -> AudioRead {
             date_year
             rating: parts.rating
             compilation: tag_flag(tag, .FlagCompilation)
-            has_lyrics: audio_tag_lyrics(tag).is_some()
+            has_lyrics: audio_tag_lyrics(tag, parts.native_text).is_some()
             has_embedded_art: !tag.pictures.is_empty()
         }
     }

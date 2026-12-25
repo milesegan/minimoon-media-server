@@ -4,10 +4,13 @@ priv const ITEM_TAG: u8 = 0
 priv const FOLDER_TAG: u8 = 1
 
 /// Generates a random RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
-pub fn new_uuid_v4() -> str needs { std.sys.Random } {
-    let fallback: Vec<u8> = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    let raw: Vec<u8> = std.sys.Random.bytes(16) catch { _ => fallback.clone() }
-    let bytes: Vec<u8> = if raw.len() >= 16 { move raw } else { move fallback }
+pub fn new_uuid_v4() -> str needs { std.sys.Random } fails { ServerError } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(16) catch {
+        e => fail ServerError.new("random bytes unavailable: $e")
+    }
+    if bytes.len() < 16 {
+        fail ServerError.new("random bytes short read")
+    }
     bytes[6] = (bytes[6] & 0x0Fu8) | 0x40u8
     bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
     format_uuid_bytes(bytes)

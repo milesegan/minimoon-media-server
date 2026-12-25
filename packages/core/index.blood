@@ -80,17 +80,33 @@ pub linear struct IndexStore {
     priv path: str
 }
 
+priv enum VerifyError {
+    Rebuildable(str)
+    Fatal(str)
+}
+
+priv fn is_rebuildable_db_err(e: bsqlite.Error) -> bool {
+    match e {
+        .Corrupt | .InvalidHeader | .Truncated | .Mismatch | .Sql { .. } => true
+        _ => false
+    }
+}
+
 pub fn IndexStore.open(path: str) -> IndexStore needs { std.sys.Fs } fails { ServerError } {
     let existing = try { verify_or_create_index(path)? }
     match move existing {
         .Ok(()) => IndexStore { path: path.clone() }
-        .Err(_) => {
+        .Err(.Fatal(msg)) => fail ServerError.new(msg)
+        .Err(.Rebuildable(_)) => {
             // Rebuild index if corrupt or different schema version (spec §8).
             let _ = try { std.sys.Fs.remove(path)? }
             let _ = try { std.sys.Fs.remove("$path-wal")? }
             let _ = try { std.sys.Fs.remove("$path-shm")? }
             let _ = try { std.sys.Fs.remove("$path-journal")? }
-            verify_or_create_index(path)?
+            verify_or_create_index(path) catch {
+                VerifyError.Rebuildable(msg) => fail ServerError.new(msg)
+                VerifyError.Fatal(msg) => fail ServerError.new(msg)
+            }
             IndexStore { path: path.clone() }
         }
     }
@@ -100,31 +116,59 @@ pub fn IndexStore.path(store: IndexStore) -> str {
     store.path.clone()
 }
 
-priv fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ServerError } {
-    let db = bsqlite.Database.open_rw(path) catch { e => fail ServerError.new("can't open index at $path: $e") }
-    let _ = try db.exec("PRAGMA journal_mode=WAL")
+priv const SQLITE_BUSY_TIMEOUT_NS: i64 = 5_000_000_000i64
+
+priv fn open_db_rw(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    db.set_busy_timeout(std.time.Duration { ns: SQLITE_BUSY_TIMEOUT_NS })
     let _ = try db.exec("PRAGMA synchronous=NORMAL")
     db
 }
 
-priv fn verify_or_create_index(path: str) needs { std.sys.Fs } fails { ServerError } {
+priv fn open_db_ro(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ServerError } {
+    let db = bsqlite.Database.open(path) catch { e => fail ServerError.new("can't open index at $path: $e") }
+    db.set_busy_timeout(std.time.Duration { ns: SQLITE_BUSY_TIMEOUT_NS })
+    db
+}
+
+priv fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ServerError } {
+    open_db_rw(path) catch { e => fail ServerError.new("can't open index at $path: $e") }
+}
+
+priv fn verify_or_create_index(path: str) needs { std.sys.Fs } fails { VerifyError } {
     if (try std.path.parent(path)) is .Ok(dir) {
         if !dir.is_empty() {
-            std.sys.Fs.make_dir_all(dir) catch { e => fail ServerError.new("can't create $dir: ${io_error_message(e)}") }
+            std.sys.Fs.make_dir_all(dir) catch { e => fail .Fatal("can't create $dir: ${io_error_message(e)}") }
         }
     }
-    let db = open_db(path)?
+    let db = open_db_rw(path) catch {
+        e => {
+            if is_rebuildable_db_err(e) { fail .Rebuildable("can't open index at $path: $e") }
+            fail .Fatal("can't open index at $path: $e")
+        }
+    }
     defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'info'") catch { e => fail ServerError.new("index query failed: $e") }
+    let _ = try db.exec("PRAGMA journal_mode=WAL")
+    let rows = db.query("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'info'") catch {
+        e => {
+            if is_rebuildable_db_err(e) { fail .Rebuildable("index query failed: $e") }
+            fail .Fatal("index query failed: $e")
+        }
+    }
     let has_info: bool = if rows.cell(0, 0) is .Some(v) { (v.as_i64() ?? 0) > 0 } else { false }
     if has_info {
-        let vrows = db.query("SELECT value FROM info WHERE key = 'schema_version'") catch { e => fail ServerError.new("schema query failed: $e") }
+        let vrows = db.query("SELECT value FROM info WHERE key = 'schema_version'") catch {
+            e => {
+                if is_rebuildable_db_err(e) { fail .Rebuildable("schema query failed: $e") }
+                fail .Fatal("schema query failed: $e")
+            }
+        }
         let ver: Option<str> = if vrows.cell(0, 0) is .Some(v) { v.as_str() } else { .None }
         if ver != .Some(INDEX_SCHEMA_VERSION) {
-            fail ServerError.new("index schema version mismatch")
+            fail .Rebuildable("index schema version mismatch")
         }
     } else {
-        create_index_schema(mut db)?
+        create_index_schema(mut db) catch { e => fail .Fatal(e.message) }
     }
 }
 
@@ -137,7 +181,7 @@ priv fn create_index_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails
 
 /// Loads all folder snapshots with slim `FileEntry` records (omits `meta` JSON from RAM).
 pub fn IndexStore.load(store: IndexStore) -> Map<str, Snapshot> needs { std.sys.Fs } fails { ServerError } {
-    let db = open_db(store.path)?
+    let db = open_db_ro(store.path)?
     defer bsqlite.Database.close(move db)
     let snapshots: Map<str, Snapshot> = Map.new()
     let frows = db.query("SELECT folder FROM snapshots") catch { e => fail ServerError.new("load snapshots failed: $e") }
@@ -180,7 +224,7 @@ pub fn IndexStore.load(store: IndexStore) -> Map<str, Snapshot> needs { std.sys.
 
 /// Loads `path -> meta` JSON strings for one folder (transiently during index rebuilds).
 pub fn load_folder_meta_from_path(db_path: str, folder: str) -> Map<str, str> needs { std.sys.Fs } fails { ServerError } {
-    let db = open_db(db_path)?
+    let db = open_db_ro(db_path)?
     defer bsqlite.Database.close(move db)
     let out: Map<str, str> = Map.new()
     let rows = db.query_params(
@@ -203,7 +247,7 @@ pub fn IndexStore.load_meta_for_folder(store: IndexStore, folder: str) -> Map<st
 
 /// Loads one file's cached `meta` JSON (used on rare transient read failures to preserve prior tags).
 pub fn IndexStore.load_item_meta(store: IndexStore, folder: str, path: str) -> Option<str> needs { std.sys.Fs } fails { ServerError } {
-    let db = open_db(store.path)?
+    let db = open_db_ro(store.path)?
     defer bsqlite.Database.close(move db)
     let rows = db.query_params(
         "SELECT meta FROM files WHERE folder = ?1 AND path = ?2",

@@ -531,7 +531,7 @@ priv fn draw_folder_row(state: AppState, ix: u64, f: minimoon.SharedFolderStatus
                 h: .Hug
                 pad: ui.Insets { left: 56.0, top: 0.0, right: 14.0, bottom: 11.0 }
             }) { mut v =>
-                draw_slim_bar("f-prog-bar", 510.0, frac, color_accent_fill(), mut v)
+                draw_slim_bar("f-prog-bar", 0.0, frac, color_accent_fill(), mut v)
             }
         }
 
@@ -746,16 +746,32 @@ priv fn draw_footer(mut v: ui.View<Msg>) {
 }
 
 /// Thin 4pt rounded progress track (matches folders.css / pairing.css).
+/// Positive `track_w` renders a fixed-width bar; `track_w <= 0` fills its parent proportionally via a 2-column grid.
 priv fn draw_slim_bar(key: str, track_w: f32, fraction: f32, fill_color: ui.Color, mut v: ui.View<Msg>) {
     let clamped = if fraction < 0.0f32 { 0.0f32 } else if fraction > 1.0f32 { 1.0f32 } else { fraction }
     let track_st = v.style(ui.Style { bg: .Some(color_track()), corners: .Capsule, clip_children: true })
-    let fill_st = v.style(ui.Style { bg: .Some(fill_color), corners: .Capsule })
-    let fill_pt = track_w * clamped
-    let box_w: ui.Sizing = if track_w <= 160.0f32 { .Fixed { pt: track_w } } else { .Fill }
-    v.row(key, ui.Box { w: box_w, h: .Fixed { pt: 4.0 }, style: track_st }) { mut v =>
-        if fill_pt >= 2.0f32 {
-            v.rect("fill", ui.Box { w: .Fixed { pt: fill_pt }, h: .Fill, style: fill_st })
+    let fill_opacity: f32 = if clamped > 0.0f32 { 1.0f32 } else { 0.0f32 }
+    let fill_st = v.style(ui.Style { bg: .Some(fill_color), corners: .Capsule, opacity: fill_opacity })
+    if track_w > 0.0f32 {
+        let fill_pt = track_w * clamped
+        v.row(key, ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: 4.0 }, style: track_st }) { mut v =>
+            if fill_pt >= 2.0f32 {
+                v.rect("fill", ui.Box { w: .Fixed { pt: fill_pt }, h: .Fill, style: fill_st })
+            }
         }
+        return
+    }
+    let rest = 1.0f32 - clamped
+    let cols: [ui.GridTrack; 2] = if clamped <= 0.0f32 {
+        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+    } else if rest <= 0.0f32 {
+        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+    } else {
+        [.Fr { n: clamped }, .Fr { n: rest }]
+    }
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track_st }, cols) { mut v =>
+        v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: fill_st }) { mut _v => () }
+        v.spacer("rest", .Fill, .Fixed { pt: 4.0 })
     }
 }
 

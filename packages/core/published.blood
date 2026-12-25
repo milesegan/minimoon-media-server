@@ -182,7 +182,7 @@ pub fn build_published_from_db(
     s: Settings,
     inputs: [FolderPublishInput],
     db_path: str,
-) -> Published needs { std.sys.Fs, PlatformSys } {
+) -> Published needs { std.sys.Fs, PlatformSys } fails { ServerError } {
     let pub_folders: Vec<PublishedFolder> = []
     let offline: Vec<str> = []
     let total_items_est: u64 = 0
@@ -262,7 +262,7 @@ pub fn build_published_from_db(
         let inp = inputs[fi]
         if inp.files.is_empty() { continue }
         let fid = inp.settings.id
-        let meta_map = load_folder_meta_from_path(db_path, fid) catch { _ => Map.new() }
+        let meta_map = load_folder_meta_from_path(db_path, fid)?
 
         let sorted: Vec<(str, FileEntry)> = Vec.with_capacity(inp.files.len())
         for pair in inp.files {

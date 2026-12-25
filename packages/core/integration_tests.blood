@@ -393,6 +393,224 @@ test "live HTTP pairing flow, signed content URLs, and device revocation" {
 
             let r_rev_sig = http_request(port, "GET", signed_path, [], [])?
             assert r_rev_sig.status == 401
+
+            // /v1/c/<nonexistent> must check auth BEFORE item existence (401, not 404 oracle)
+            let r_oracle = http_request(port, "GET", "/v1/c/does-not-exist", [], [])?
+            assert r_oracle.status == 401
+
+            // /v1/pair/confirm (16 bytes) must not trap with unsigned underflow
+            let r_pair_edge = http_request(port, "POST", "/v1/pair/confirm", [], [])?
+            assert r_pair_edge.status == 404
+
+            // Turning pairing off rejects confirmation of an existing pending pairing
+            let r_p2 = http_request(port, "POST", "/v1/pair", [], std.bytes.of_str("{\"clientName\":\"Test\",\"app\":\"MiniMoon\",\"platform\":\"ios\"}"))?
+            assert r_p2.status == 200
+            let p2_id = std.json.Cursor.new(r_p2.body).field("pairingId")?.as_str()?
+            handle.set_auth_mode(.None)?
+            let r_conf_off = http_request(port, "POST", "/v1/pair/$p2_id/confirm", [], std.bytes.of_str("{\"code\":\"000000\"}"))?
+            assert r_conf_off.status == 400
+        }
+    }
+}
+
+test "HTTP HEAD sends no body, framing errors are rejected, art/lyrics If-None-Match:* returns 404 when absent, and pairing toggle closes open SSE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-edge-data-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+        let media_dir = std.r#test.TempDir.with_prefix("mmp-edge-media-")?
+        defer { let _ = try std.r#test.TempDir.close(move media_dir) }
+
+        let flac_bytes = std.sys.Fs.read("tests/fixtures/sinewave.flac")?
+        std.sys.Fs.write(std.path.join(media_dir.path(), "tone.flac"), flac_bytes)?
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+        let _ = handle.library().add_shared_folder(media_dir.path(), .Some("Music"))?
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+
+            let port = handle.wait_until_listening(5_000_000_000).unwrap_or(0)
+            assert port > 0
+            wait_until_indexed(handle, 1)
+
+            let pub_snap = handle.library().published()
+            let item_id_s = ""
+            for id in pub_snap.items.keys_view() {
+                item_id_s = id.clone()
+            }
+            assert !item_id_s.is_empty()
+
+            // 1. HEAD on /content-url, /v1/index, and 404 route must send zero body bytes
+            let r_h_url = http_request(port, "HEAD", "/v1/items/$item_id_s/content-url", [], [])?
+            assert r_h_url.status == 200
+            assert r_h_url.body.is_empty()
+
+            let r_h_idx = http_request(port, "HEAD", "/v1/index", [], [])?
+            assert r_h_idx.status == 200
+            assert r_h_idx.body.is_empty()
+
+            let r_h_404 = http_request(port, "HEAD", "/v1/no-such-route", [], [])?
+            assert r_h_404.status == 404
+            assert r_h_404.body.is_empty()
+
+            // 405 includes RFC 9110 Allow header, and HEAD /v1/events answers 200 with no body
+            let r_405 = http_request(port, "DELETE", "/v1/server", [], [])?
+            assert r_405.status == 405
+            assert r_405.header("allow") == .Some("GET, HEAD")
+
+            let r_405_pair = http_request(port, "GET", "/v1/pair", [], [])?
+            assert r_405_pair.status == 405
+            assert r_405_pair.header("allow") == .Some("POST")
+
+            let r_h_ev = http_request(port, "HEAD", "/v1/events", [], [])?
+            assert r_h_ev.status == 200
+            assert r_h_ev.body.is_empty()
+
+            // 2. Transfer-Encoding and malformed Content-Length must be rejected
+            let r_te = http_request(port, "POST", "/v1/pair", [("Transfer-Encoding", "chunked")], [])?
+            assert r_te.status == 501
+
+            let r_bad_cl = http_request(port, "GET", "/v1/server", [("Content-Length", "not-a-number")], [])?
+            assert r_bad_cl.status == 400
+
+            // 3. If-None-Match: * on track with no embedded art/lyrics must return 404 (not 304)
+            let r_no_art = http_request(port, "GET", "/v1/items/$item_id_s/art", [("If-None-Match", "*")], [])?
+            assert r_no_art.status == 404
+
+            let r_no_lyr = http_request(port, "GET", "/v1/items/$item_id_s/lyrics", [("If-None-Match", "*")], [])?
+            assert r_no_lyr.status == 404
+
+            // 4. Enabling pairing mode closes an open unauthenticated /v1/events SSE stream
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+            let sse_fd = std.sys.Net.connect(addr, .None)?
+            defer { std.sys.Net.close_quiet(move sse_fd) }
+            let _ = std.sys.Net.send(sse_fd, std.bytes.of_str("GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))?
+            let sse_buf = std.bytes.Bytes.new()
+            let n_head = std.sys.Net.recv_upto(sse_fd, mut sse_buf, 4096)?
+            assert n_head > 0
+            assert std.text.from_utf8_lossy(sse_buf.view_of()).starts_with("HTTP/1.1 200")
+
+            handle.set_auth_mode(.Pairing)?
+            // Peer socket must see EOF promptly once pairing is turned on
+            let tail = std.bytes.Bytes.new()
+            let n_eof = std.sys.Net.recv_upto(sse_fd, mut tail, 4096)?
+            assert n_eof == 0
+
+            // `still_paired(.None)` must return false when pairing mode is active
+            assert !handle.library().still_paired(.None)
+        }
+    }
+}
+
+test "SSE streams live shared-folders-changed events and unavailable folders stay offline with 503" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-sse-data-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+        let media_dir = std.r#test.TempDir.with_prefix("mmp-sse-media-")?
+        defer { let _ = try std.r#test.TempDir.close(move media_dir) }
+
+        let flac_bytes = std.sys.Fs.read("tests/fixtures/sinewave.flac")?
+        std.sys.Fs.write(media_dir.join("song.flac")?, flac_bytes)?
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+        let fid = handle.library().add_shared_folder(media_dir.path(), .Some("Tunes"))?
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+
+            let port = handle.wait_until_listening(5_000_000_000).unwrap_or(0)
+            assert port > 0
+            wait_until_indexed(handle, 1)
+
+            // Open SSE client and trigger a folder rename -> must receive `shared-folders-changed`
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+            let sse_fd = std.sys.Net.connect(addr, .None)?
+            defer { std.sys.Net.close_quiet(move sse_fd) }
+            let _ = std.sys.Net.send(sse_fd, std.bytes.of_str("GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))?
+            let sse_buf = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(sse_fd, mut sse_buf, 4096)?
+            assert std.text.from_utf8_lossy(sse_buf.view_of()).starts_with("HTTP/1.1 200")
+
+            handle.library().rename_shared_folder(fid, "Renamed Tunes")?
+            let ev_buf = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(sse_fd, mut ev_buf, 4096)?
+            let ev_txt = std.text.from_utf8_lossy(ev_buf.view_of())
+            assert ev_txt.contains("event: shared-folders-changed")
+
+            // Remove folder directory on disk and trigger rescan -> folder stays in `offline` and content returns 503
+            let item_id_s = ""
+            for id in handle.library().published().items.keys_view() {
+                item_id_s = id.clone()
+            }
+            assert !item_id_s.is_empty()
+            std.sys.Fs.remove_tree(media_dir.path())?
+            handle.library().rescan(.Some(fid.clone()))
+
+            // Wait until folder is marked unavailable
+            let went_offline = false
+            for _ in 0..100u64 {
+                let info = handle.library().server_info()
+                if !info.folders.is_empty() && !info.folders[0].available {
+                    went_offline = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+            }
+            assert went_offline
+
+            let r_idx = http_request(port, "GET", "/v1/index", [], [])?
+            assert r_idx.status == 200
+            let idx_txt = std.text.from_utf8_slice(r_idx.body)?
+            assert idx_txt.contains("\"offline\":[\"$fid\"]")
+            assert idx_txt.contains("song.flac") // last snapshot preserved
+
+            let r_503 = http_request(port, "GET", "/v1/items/$item_id_s/content", [], [])?
+            assert r_503.status == 503
         }
     }
 }

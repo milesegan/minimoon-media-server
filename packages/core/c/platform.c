@@ -82,6 +82,7 @@ static int is_hidden_comp(const char *s, size_t len) {
 int32_t mmp_open_inside(const uint8_t *root, size_t root_len,
                         const uint8_t *rel, size_t rel_len) {
     if (!root || root_len == 0 || !rel || rel_len == 0) return -ENOENT;
+    if (memchr(root, '\0', root_len) != NULL || memchr(rel, '\0', rel_len) != NULL) return -EINVAL;
     char *root_c = (char *)malloc(root_len + 1);
     if (!root_c) return -ENOMEM;
     memcpy(root_c, root, root_len);
@@ -132,6 +133,107 @@ int32_t mmp_open_inside(const uint8_t *root, size_t root_len,
     }
     close(dir_fd);
     return -ENOENT;
+}
+
+int32_t mmp_write_file_atomic_0600(const uint8_t *path, size_t path_len,
+                                   const uint8_t *data, size_t data_len) {
+    if (!path || path_len == 0) return -EINVAL;
+    if (memchr(path, '\0', path_len) != NULL) return -EINVAL;
+    if (data_len > 0 && !data) return -EINVAL;
+
+    char *path_c = (char *)malloc(path_len + 1);
+    if (!path_c) return -ENOMEM;
+    memcpy(path_c, path, path_len);
+    path_c[path_len] = '\0';
+
+    // Create sibling temp file with strict 0600 permissions before writing any secret bytes
+    // Allow 48 bytes for ".<pid>.<seq>" (two 20-digit unsigned longs + 2 dots + NUL)
+    size_t tmpl_len = path_len + 48;
+    char *tmp_path = (char *)malloc(tmpl_len + 1);
+    if (!tmp_path) {
+        free(path_c);
+        return -ENOMEM;
+    }
+    int fd = -1;
+    // Generate unique filename and open with O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode 0600
+    unsigned long pid = (unsigned long)getpid();
+    static unsigned long seq = 0;
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned long n = __sync_add_and_fetch(&seq, 1);
+        int needed = snprintf(tmp_path, tmpl_len + 1, "%s.%lu.%lu", path_c, pid, n);
+        if (needed < 0 || (size_t)needed > tmpl_len) {
+            free(tmp_path);
+            free(path_c);
+            return -ENAMETOOLONG;
+        }
+        fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, (mode_t)0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            int saved = errno;
+            free(tmp_path);
+            free(path_c);
+            return -saved;
+        }
+    }
+    if (fd < 0) {
+        free(tmp_path);
+        free(path_c);
+        return -EEXIST;
+    }
+
+    size_t written = 0;
+    while (written < data_len) {
+        ssize_t n = write(fd, data + written, data_len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            close(fd);
+            unlink(tmp_path);
+            free(tmp_path);
+            free(path_c);
+            return -saved;
+        }
+        written += (size_t)n;
+    }
+
+    if (fsync(fd) != 0) {
+        int saved = errno;
+        close(fd);
+        unlink(tmp_path);
+        free(tmp_path);
+        free(path_c);
+        return -saved;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+        unlink(tmp_path);
+        free(tmp_path);
+        free(path_c);
+        return -saved;
+    }
+    if (rename(tmp_path, path_c) != 0) {
+        int saved = errno;
+        unlink(tmp_path);
+        free(tmp_path);
+        free(path_c);
+        return -saved;
+    }
+    free(tmp_path);
+    free(path_c);
+    return 0;
+}
+
+int32_t mmp_chmod_0600(const uint8_t *path, size_t path_len) {
+    if (!path || path_len == 0) return -EINVAL;
+    if (memchr(path, '\0', path_len) != NULL) return -EINVAL;
+    char *path_c = (char *)malloc(path_len + 1);
+    if (!path_c) return -ENOMEM;
+    memcpy(path_c, path, path_len);
+    path_c[path_len] = '\0';
+    int rc = chmod(path_c, 0600);
+    int saved = errno;
+    free(path_c);
+    return rc == 0 ? 0 : -saved;
 }
 
 int64_t mmp_pread_fd(int32_t fd, uint64_t offset, uint8_t *out, size_t out_len) {
@@ -444,6 +546,8 @@ typedef struct MmpFsWatcher {
     MmpFsEventNode *tail;
     size_t queued;
     uint64_t latest_id;
+    int overflowed;
+    size_t overflow_root_idx;
 } MmpFsWatcher;
 
 static void fse_stop_perform(void *info) {
@@ -465,7 +569,9 @@ static void fse_cb(ConstFSEventStreamRef streamRef,
     for (size_t i = 0; i < numEvents; i++) {
         FSEventStreamEventFlags flag = eventFlags[i];
         FSEventStreamEventId eid = eventIds[i];
-        if (eid > w->latest_id) w->latest_id = eid;
+        int valid_eid = !(flag & kFSEventStreamEventFlagHistoryDone) &&
+                        (eid != kFSEventStreamEventIdSinceNow);
+        if (valid_eid && eid > w->latest_id) w->latest_id = eid;
 
         uint8_t kind = 1;
         if (flag & kFSEventStreamEventFlagHistoryDone) {
@@ -480,20 +586,31 @@ static void fse_cb(ConstFSEventStreamRef streamRef,
             kind = 2;
         }
 
+        if (w->overflowed) {
+            continue;
+        }
         if (w->queued >= 32768) {
-            // Avoid unbounded queue growth
+            // Queue cap reached: trigger synthetic Rescan of all roots on next poll
+            w->overflowed = 1;
+            w->overflow_root_idx = 0;
             continue;
         }
         const char *p = paths[i] ? paths[i] : "";
         size_t plen = strlen(p);
         MmpFsEventNode *node = (MmpFsEventNode *)malloc(sizeof(MmpFsEventNode));
-        if (!node) continue;
+        if (!node) {
+            w->overflowed = 1;
+            w->overflow_root_idx = 0;
+            continue;
+        }
         node->kind = kind;
-        node->id = eid;
+        node->id = valid_eid ? eid : 0;
         node->path_len = plen;
         node->path = (char *)malloc(plen + 1);
         if (!node->path) {
             free(node);
+            w->overflowed = 1;
+            w->overflow_root_idx = 0;
             continue;
         }
         memcpy(node->path, p, plen + 1);
@@ -616,6 +733,8 @@ uint64_t mmp_fsevents_start(const uint8_t *paths_nul, size_t paths_len, uint64_t
     w->since_id = since_id;
     w->roots = (char **)calloc(count, sizeof(char *));
     if (!w->roots) {
+        pthread_cond_destroy(&w->ready_cv);
+        pthread_mutex_destroy(&w->mu);
         free(w);
         return 0;
     }
@@ -627,6 +746,14 @@ uint64_t mmp_fsevents_start(const uint8_t *paths_nul, size_t paths_len, uint64_t
         if (end > pos) {
             size_t len = end - pos;
             w->roots[idx] = (char *)malloc(len + 1);
+            if (!w->roots[idx]) {
+                for (size_t i = 0; i < idx; i++) free(w->roots[i]);
+                free(w->roots);
+                pthread_cond_destroy(&w->ready_cv);
+                pthread_mutex_destroy(&w->mu);
+                free(w);
+                return 0;
+            }
             memcpy(w->roots[idx], paths_nul + pos, len);
             w->roots[idx][len] = '\0';
             idx++;
@@ -672,46 +799,90 @@ int64_t mmp_fsevents_poll(uint64_t handle, uint8_t *out, size_t out_len) {
     MmpFsWatcher *w = (MmpFsWatcher *)(uintptr_t)handle;
 
     pthread_mutex_lock(&w->mu);
-    if (!w->head) {
+    if (!w->head && !w->overflowed) {
         pthread_mutex_unlock(&w->mu);
         return 0;
     }
-    uint64_t latest = w->latest_id;
     size_t pos = 8;
-    for (int b = 0; b < 8; b++) {
-        out[b] = (uint8_t)((latest >> (b * 8)) & 0xFF);
+    uint64_t popped_latest = 0;
+
+    if (w->overflowed) {
+        // Discard partial queued nodes; we are issuing full-root Rescan events instead.
+        while (w->head) {
+            MmpFsEventNode *drop = w->head;
+            w->head = drop->next;
+            free(drop->path);
+            free(drop);
+        }
+        w->tail = NULL;
+        w->queued = 0;
+
+        while (w->overflow_root_idx < w->root_count) {
+            const char *rp = w->roots[w->overflow_root_idx];
+            size_t rlen = rp ? strlen(rp) : 0;
+            size_t need = 1 + 4 + rlen;
+            if (pos + need > out_len) {
+                if (pos == 8) {
+                    // Single root path too large for buffer; skip so we don't stall
+                    w->overflow_root_idx++;
+                }
+                break;
+            }
+            out[pos++] = 3; // Rescan
+            uint32_t plen = (uint32_t)rlen;
+            out[pos++] = (uint8_t)(plen & 0xFF);
+            out[pos++] = (uint8_t)((plen >> 8) & 0xFF);
+            out[pos++] = (uint8_t)((plen >> 16) & 0xFF);
+            out[pos++] = (uint8_t)((plen >> 24) & 0xFF);
+            if (plen > 0) {
+                memcpy(out + pos, rp, plen);
+                pos += plen;
+            }
+            w->overflow_root_idx++;
+        }
+        if (w->overflow_root_idx >= w->root_count) {
+            w->overflowed = 0;
+            w->overflow_root_idx = 0;
+            popped_latest = w->latest_id;
+        }
+    } else {
+        while (w->head) {
+            MmpFsEventNode *node = w->head;
+            size_t need = 1 + 4 + node->path_len;
+            if (pos + need > out_len) {
+                if (pos == 8) {
+                    // Single path too large for buffer; drop it so we don't stall
+                    if (node->id > popped_latest) popped_latest = node->id;
+                    w->head = node->next;
+                    if (!w->head) w->tail = NULL;
+                    w->queued--;
+                    free(node->path);
+                    free(node);
+                }
+                break;
+            }
+            w->head = node->next;
+            if (!w->head) w->tail = NULL;
+            w->queued--;
+            if (node->id > popped_latest) popped_latest = node->id;
+
+            out[pos++] = node->kind;
+            uint32_t plen = (uint32_t)node->path_len;
+            out[pos++] = (uint8_t)(plen & 0xFF);
+            out[pos++] = (uint8_t)((plen >> 8) & 0xFF);
+            out[pos++] = (uint8_t)((plen >> 16) & 0xFF);
+            out[pos++] = (uint8_t)((plen >> 24) & 0xFF);
+            if (plen > 0) {
+                memcpy(out + pos, node->path, plen);
+                pos += plen;
+            }
+            free(node->path);
+            free(node);
+        }
     }
 
-    while (w->head) {
-        MmpFsEventNode *node = w->head;
-        size_t need = 1 + 4 + node->path_len;
-        if (pos + need > out_len) {
-            if (pos == 8) {
-                // Single path too large for buffer; drop it so we don't stall
-                w->head = node->next;
-                if (!w->head) w->tail = NULL;
-                w->queued--;
-                free(node->path);
-                free(node);
-            }
-            break;
-        }
-        w->head = node->next;
-        if (!w->head) w->tail = NULL;
-        w->queued--;
-
-        out[pos++] = node->kind;
-        uint32_t plen = (uint32_t)node->path_len;
-        out[pos++] = (uint8_t)(plen & 0xFF);
-        out[pos++] = (uint8_t)((plen >> 8) & 0xFF);
-        out[pos++] = (uint8_t)((plen >> 16) & 0xFF);
-        out[pos++] = (uint8_t)((plen >> 24) & 0xFF);
-        if (plen > 0) {
-            memcpy(out + pos, node->path, plen);
-            pos += plen;
-        }
-        free(node->path);
-        free(node);
+    for (int b = 0; b < 8; b++) {
+        out[b] = (uint8_t)((popped_latest >> (b * 8)) & 0xFF);
     }
     pthread_mutex_unlock(&w->mu);
     return (int64_t)pos;

@@ -60,7 +60,7 @@ pub fn PairingStore.create_pairing(
     app: str,
     platform: str,
     now_ns: u64,
-) -> PairingRequest needs { std.sys.Random } {
+) -> PairingRequest needs { std.sys.Random } fails { ServerError } {
     // Prune expired entries
     let expired: Vec<str> = []
     for k in p.pending.keys_view() {
@@ -72,8 +72,8 @@ pub fn PairingStore.create_pairing(
     }
     for k in expired { let _ = p.pending.remove(k) }
 
-    let pairing_id = random_base64url(16)
-    let code = random_six_digits()
+    let pairing_id = random_base64url(16)?
+    let code = random_six_digits()?
     let req = PairingRequest {
         pairing_id: pairing_id.clone()
         code
@@ -141,22 +141,31 @@ pub fn PairingStore.confirm(mut p: PairingStore, pairing_id: str, code: str, now
     .Accepted(entry.request)
 }
 
-pub fn random_base64url(n: u64) -> str needs { std.sys.Random } {
-    let bytes = std.sys.Random.bytes(n) catch { _ => Vec.new() }
+pub fn random_base64url(n: u64) -> str needs { std.sys.Random } fails { ServerError } {
+    let bytes = std.sys.Random.bytes(n) catch {
+        e => fail ServerError.new("random bytes unavailable: $e")
+    }
+    if bytes.len() < n {
+        fail ServerError.new("random bytes short read")
+    }
     std.enc.base64_str(bytes, .UrlNoPad)
 }
 
-pub fn random_six_digits() -> str needs { std.sys.Random } {
-    let fallback: Vec<u8> = [0u8, 0, 0, 0]
-    let raw: Vec<u8> = std.sys.Random.bytes(4) catch { _ => fallback }
-    let v: u32 = if raw.len() >= 4 { std.bytes.load_u32_be(raw, 0) } else { 0 }
+pub fn random_six_digits() -> str needs { std.sys.Random } fails { ServerError } {
+    let raw: Vec<u8> = std.sys.Random.bytes(4) catch {
+        e => fail ServerError.new("random bytes unavailable: $e")
+    }
+    if raw.len() < 4 {
+        fail ServerError.new("random bytes short read")
+    }
+    let v: u32 = std.bytes.load_u32_be(raw, 0)
     let code = (v.to_u64()) % 1_000_000u64
     let s = "$code"
     let out = std.bytes.Bytes.with_capacity(6)
     let pad = if s.len() < 6 { 6 - s.len() } else { 0 }
     for _ in 0..pad { out.push_byte('0') }
     out.push_str(s)
-    out.to_str() ?? "000000"
+    out.to_str() catch { _ => fail ServerError.new("invalid pairing code encoding") }
 }
 
 /// SHA-256 hex digest of a bearer token (what `settings.json` stores).
@@ -166,8 +175,8 @@ pub fn token_hash(token: str) -> str {
 }
 
 /// Generates a 32-byte random URL-signing key, base64url encoded.
-pub fn new_signing_key() -> str needs { std.sys.Random } {
-    random_base64url(32)
+pub fn new_signing_key() -> str needs { std.sys.Random } fails { ServerError } {
+    random_base64url(32)?
 }
 
 /// Computes HMAC-SHA256 over `item\nclient\ngeneration\nexpires`.

@@ -5,6 +5,7 @@ namespace minimoon
 pub const ART_RESIZER_VERSION: u32 = 1
 pub const ART_MAX_SIZE: u32 = 4096
 priv const ART_CACHE_LIMIT: u64 = 1024 * 1024 * 1024 // 1 GiB
+priv const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024 // 64 MiB safety cap
 
 /// Parses `maxSize=N` from a raw query string (1..=4096).
 pub fn parse_max_size(query: str) -> Result<Option<u32>, str> {
@@ -64,6 +65,7 @@ pub fn fit_dimensions(w: u32, h: u32, max_size: u32) -> (u32, u32) {
 }
 
 /// Reads from or writes into the resized-image cache in `cache_dir`.
+/// Returns `(jpeg_bytes, wrote_new_file)` so callers can throttle `trim_art_cache` strictly on actual writes.
 pub fn load_or_resize_art(
     cache_dir: str,
     item_id_s: str,
@@ -72,13 +74,17 @@ pub fn load_or_resize_art(
     source_path: str,
     is_image: bool,
     reader: Option<ReaderKind>,
-) -> Option<Vec<u8>> needs { std.sys.Fs } {
+) -> Option<(Vec<u8>, bool)> needs { std.sys.Fs } {
     let key = art_cache_key(item_id_s, etag, max_size)
     let cached_path = std.path.join(cache_dir, "$key.jpg")
     if (try std.sys.Fs.read(cached_path)) is .Ok(bytes) {
-        return .Some(bytes)
+        return .Some((bytes, false))
     }
     let raw: Vec<u8> = if is_image {
+        let st = std.sys.Fs.stat(source_path) catch { _ => return .None }
+        if st.kind != .File || st.len > MAX_IMAGE_FILE_BYTES {
+            return .None
+        }
         std.sys.Fs.read(source_path) catch { _ => return .None }
     } else {
         let pic_opt = read_art(source_path, reader) catch { _ => return .None }
@@ -87,13 +93,11 @@ pub fn load_or_resize_art(
     }
     let jpeg = resize_art_to_jpeg(raw, max_size)?
     let _ = try std.sys.Fs.make_dir_all(cache_dir)
-    if (try std.sys.Fs.write_atomic(cached_path, jpeg)) is .Ok(_) {
-        trim_art_cache(cache_dir)
-    }
-    .Some(jpeg)
+    let wrote = (try std.sys.Fs.write_atomic(cached_path, jpeg)).is_ok()
+    .Some((jpeg, wrote))
 }
 
-priv fn trim_art_cache(cache_dir: str) needs { std.sys.Fs } {
+pub fn trim_art_cache(cache_dir: str) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(cache_dir) catch { _ => return }
     let files: Vec<(i64, u64, str)> = []
     let total: u64 = 0

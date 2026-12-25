@@ -139,13 +139,23 @@ pub fn folder_names_label(folders: [minimoon.SharedFolderStatus]) -> str {
 /// Summary lines printed after initial indexing finishes.
 pub fn summary_lines(folders: [minimoon.SharedFolderStatus]) -> Vec<str> {
     let files: u64 = 0
+    let temporary: u64 = 0
     let unreadable: u64 = 0
     for f in folders {
         files += f.files
+        temporary += f.temporary_failures
         unreadable += f.unreadable
     }
-    let suffix = if unreadable > 0 {
-        " (${format_count(unreadable)} with unreadable metadata)"
+    let issues: Vec<str> = []
+    if temporary > 0 {
+        let noun = if temporary == 1 { "temporary failure" } else { "temporary failures" }
+        issues.push("${format_count(temporary)} $noun")
+    }
+    if unreadable > 0 {
+        issues.push("${format_count(unreadable)} with unreadable metadata")
+    }
+    let suffix = if !issues.is_empty() {
+        " (${std.text.join(issues, ", ")})"
     } else {
         ""
     }
@@ -296,6 +306,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Po
         server_opts.bind_ip = b
     }
     server_opts.advertise = !opts.no_bonjour
+    server_opts.verbose = opts.verbose
 
     let (handle, runner) = minimoon.MediaServer.create(server_opts) catch {
         e => {

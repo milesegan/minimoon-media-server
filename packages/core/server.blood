@@ -14,6 +14,8 @@ pub struct ServerOptions {
     pub advertise: bool = true
     /// How long to hold the idle-sleep assertion after the last stream finishes (10 min default).
     pub sleep_grace_ns: u64 = 600_000_000_000u64
+    /// Log HTTP requests and folder scans to stderr.
+    pub verbose: bool = false
 }
 
 pub fn ServerOptions.new(move library: LibraryOptions) -> ServerOptions {
@@ -69,7 +71,11 @@ pub linear struct ServerRunner {
 }
 
 pub fn MediaServer.create(options: ServerOptions) -> (ServerHandle, ServerRunner) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PlatformSys } fails { ServerError } {
-    let (lib_handle, lib_runner) = Library.create(options.library)?
+    let lib_opts = options.library.clone()
+    if options.verbose {
+        lib_opts.verbose = true
+    }
+    let (lib_handle, lib_runner) = Library.create(lib_opts)?
     let reg = TransferRegistry.new(options.sleep_grace_ns)
     reg.sleep.set_keep_awake(lib_handle.settings().keep_awake)
     let transfers = std.sync.Shared.new_mutex(move reg)
@@ -157,6 +163,10 @@ pub fn ServerHandle.set_name(h: ServerHandle, name: Option<str>) needs { std.sys
 
 pub fn ServerHandle.set_auth_mode(h: ServerHandle, mode: AuthMode) needs { std.sys.Fs, std.sys.Random, PlatformSys } fails { ServerError } {
     h.library.set_auth_mode(mode)?
+    if mode == .Pairing {
+        // Close existing unauthenticated SSE streams and downloads immediately (MMP v1 §4)
+        h.transfers.with_mutex { mut r => r.cancel_unauthenticated() }
+    }
 }
 
 pub fn ServerHandle.paired_devices(h: ServerHandle) -> Vec<PairedDevice> {
@@ -168,12 +178,12 @@ pub fn ServerHandle.paired_devices(h: ServerHandle) -> Vec<PairedDevice> {
     out
 }
 
-pub fn ServerHandle.revoke_device(h: ServerHandle, client_id: str) needs { std.sys.Fs } fails { ServerError } {
+pub fn ServerHandle.revoke_device(h: ServerHandle, client_id: str) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
     h.library.revoke_device(client_id)?
     let _ = h.transfers.with_mutex { mut r => r.cancel_client(client_id) }
 }
 
-pub fn ServerHandle.set_keep_awake(h: ServerHandle, on: bool) needs { std.sys.Fs } fails { ServerError } {
+pub fn ServerHandle.set_keep_awake(h: ServerHandle, on: bool) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
     h.library.set_keep_awake(on)?
     h.transfers.with_mutex { mut r => r.sleep.set_keep_awake(on) }
 }
@@ -207,7 +217,7 @@ pub fn ServerHandle.shutdown(h: ServerHandle) {
 
 /// Runs all server subsystems (Library, HTTP listener, Bonjour advertiser, sleep assertion)
 /// in a structured concurrency `scope` until `ServerHandle.shutdown()` is called.
-pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, mdns_sd.MdnsNet, PlatformSys } {
+pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, mdns_sd.MdnsNet, PlatformSys } {
     let ServerRunner { lib_runner, library, control, transfers, pairing, options } = move runner
     defer {
         LibraryHandle.release(move library)
@@ -220,8 +230,8 @@ pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.N
     let send_lib = lib_ch.try_send(move lib_runner)
     match move send_lib {
         .Ok(()) => ()
-        .Err(.Full { item }) => close_lib_runner(move item)
-        .Err(.Closed { item }) => close_lib_runner(move item)
+        .Err(.Full { item }) => LibraryRunner.close(move item)
+        .Err(.Closed { item }) => LibraryRunner.close(move item)
     }
     let mdns_ch: std.sync.Channel<LibraryHandle> = std.sync.Channel.new(1)
     let do_advertise = options.advertise
@@ -237,6 +247,7 @@ pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.N
     let port = options.port
     let art_cache_dir = std.path.join(options.library.data_dir, "art-cache")
     let software_version = options.software_version.clone()
+    let verbose = options.verbose
 
     scope {
         // 1. Library driver task
@@ -270,6 +281,7 @@ pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.N
             pairing: pairing.share()
             art_cache_dir
             software_version
+            verbose
         }
         run_http_loop(control.share(), move http_ctx, bind_ip, port)
 
@@ -278,26 +290,17 @@ pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.N
         let _ = std.tasks.Task.join_ok(move t_lib)
     }
     std.sync.Channel.close_drain(move mdns_ch) { move lh => LibraryHandle.release(move lh) }
-    std.sync.Channel.close_drain(move lib_ch) { move lr => close_lib_runner(move lr) }
+    std.sync.Channel.close_drain(move lib_ch) { move lr => LibraryRunner.close(move lr) }
 }
 
 pub fn ServerRunner.close(move r: ServerRunner) needs { std.sys.Fs, PlatformSys } {
     let ServerRunner { lib_runner, library, control, transfers, pairing, options } = move r
     let _ = options
-    close_lib_runner(move lib_runner)
+    LibraryRunner.close(move lib_runner)
     LibraryHandle.release(move library)
     std.sync.Shared.release_mutex(move control)
     std.sync.Shared.release_mutex(move transfers)
     std.sync.Shared.release_mutex(move pairing)
-}
-
-priv fn close_lib_runner(move lr: LibraryRunner) needs { std.sys.Fs, PlatformSys } {
-    let LibraryRunner { shared, store, watcher, watched_roots, vol_monitor } = move lr
-    let _ = watched_roots
-    FsWatcher.stop(move watcher)
-    VolumeMonitor.stop(move vol_monitor)
-    IndexStore.close(move store)
-    std.sync.Shared.release_mutex(move shared)
 }
 
 priv fn run_sleep_loop(
@@ -365,12 +368,19 @@ priv fn run_bonjour_loop(
     std.sync.Channel.close_drain(move runner_ch) { move r => mdns_sd.DaemonRunner.close(move r) }
 }
 
+priv const MAX_HTTP_WORKERS: u64 = 64
+
+priv struct PoolLoad {
+    active: u64 = 0
+    workers: u64 = 0
+}
+
 priv fn run_http_loop(
     move control: std.sync.Shared<std.sync.Mutex<ServerControl>>,
     move ctx: HttpContext,
     bind_ip: std.sys.Ipv4Addr,
     port: u16,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, PlatformSys } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, PlatformSys } {
     defer {
         std.sync.Shared.release_mutex(move control)
         HttpContext.release(move ctx)
@@ -404,13 +414,31 @@ priv fn run_http_loop(
             c.bind_error = .None
         }
 
-        let conn_ch: std.sync.Channel<(std.os.Fd, HttpContext)> = std.sync.Channel.new(32)
-        // Spawn a pool of HTTP worker tasks inside a scoped group; closing `conn_ch` joins them all cleanly
+        let accept_poller: Option<std.sys.Poller> = match try std.sys.Poll.open() {
+            .Ok(p0) => {
+                let p = p0
+                if (try std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Ok(()) {
+                    .Some(p)
+                } else {
+                    let _ = try std.sys.Poll.close(mut p)
+                    .None
+                }
+            }
+            .Err(_) => .None
+        }
+        let accept_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+        let conn_ch: std.sync.Channel<(std.os.Fd, HttpContext)> = std.sync.Channel.new(64)
+        let pool_load = std.sync.Shared.new_mutex(PoolLoad {})
+        // Elastic worker pool: `active` tracks queued+running connections and `workers` tracks spawned
+        // tasks, preserving `workers >= min(active, MAX_HTTP_WORKERS)` even under simultaneous bursts.
         scope {
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-            for _ in 0..8u64 {
+            for _ in 0..4u64 {
+                pool_load.with_mutex { mut l => l.workers += 1 }
                 let w = fork {
-                    http_worker_loop(conn_ch)
+                    let wl = pool_load.share()
+                    http_worker_loop(conn_ch, move wl)
                 }
                 workers.push_linear(move w)
             }
@@ -420,16 +448,40 @@ priv fn run_http_loop(
                 let acc = try { std.sys.Net.accept(listener)? }
                 match move acc {
                     .Ok(client_fd) => {
-                        let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                        // Reserve `active` BEFORE enqueuing so a fast worker cannot finish and
+                        // observe `active == 0` before the acceptor increments it.
+                        pool_load.with_mutex { mut l => l.active += 1 }
                         let conn_ctx = ctx.share()
                         let send_res = conn_ch.try_send((move client_fd, move conn_ctx))
                         match move send_res {
-                            .Ok(()) => ()
+                            .Ok(()) => {
+                                let need_spawn = pool_load.with_mutex { mut l =>
+                                    if l.active > l.workers && l.workers < MAX_HTTP_WORKERS {
+                                        l.workers += 1
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                if need_spawn {
+                                    let w = fork {
+                                        let wl = pool_load.share()
+                                        http_worker_loop(conn_ch, move wl)
+                                    }
+                                    workers.push_linear(move w)
+                                }
+                            }
                             .Err(.Full { item: (fd_drop, ctx_drop) }) => {
+                                pool_load.with_mutex { mut l =>
+                                    if l.active > 0 { l.active -= 1 }
+                                }
                                 std.sys.Net.close_quiet(move fd_drop)
                                 HttpContext.release(move ctx_drop)
                             }
                             .Err(.Closed { item: (fd_drop, ctx_drop) }) => {
+                                pool_load.with_mutex { mut l =>
+                                    if l.active > 0 { l.active -= 1 }
+                                }
                                 std.sys.Net.close_quiet(move fd_drop)
                                 HttpContext.release(move ctx_drop)
                             }
@@ -437,14 +489,22 @@ priv fn run_http_loop(
                     }
                     .Err(ioe) => {
                         if ioe.kind == .WouldBlock {
-                            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                            if std.mem.take(mut accept_poller) is .Some(p) {
+                                let _ = try std.sys.Poll.wait(mut p, mut accept_evs, .Some(100_000_000))
+                                accept_poller = .Some(move p)
+                            } else {
+                                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+                            }
                         } else {
                             std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
                         }
                     }
                 }
             }
-            // Release the listening socket immediately so the port is freed before workers finish draining
+            // Close poller and release the listening socket immediately before workers finish draining
+            if std.mem.take(mut accept_poller) is .Some(p) {
+                let _ = try std.sys.Poll.close(mut p)
+            }
             std.sys.Net.close_quiet(move listener)
             control.with_mutex { mut c => c.listening_port = .None }
             // Cancel open transfers and close the channel so all workers exit cleanly
@@ -452,6 +512,7 @@ priv fn run_http_loop(
             std.sync.Channel.close(conn_ch)
             workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
         }
+        std.sync.Shared.release_mutex(move pool_load)
         std.sync.Channel.close_drain(move conn_ch) { move item =>
             let (fd_drop, ctx_drop) = move item
             std.sys.Net.close_quiet(move fd_drop)
@@ -462,11 +523,18 @@ priv fn run_http_loop(
 
 priv fn http_worker_loop(
     conn_ch: std.sync.Channel<(std.os.Fd, HttpContext)>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, PlatformSys } {
+    move pool_load: std.sync.Shared<std.sync.Mutex<PoolLoad>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, PlatformSys } {
+    defer std.sync.Shared.release_mutex(move pool_load)
     loop {
         let got = try conn_ch.recv()
         match move got {
-            .Ok((cfd, cctx)) => handle_http_connection(move cfd, move cctx)
+            .Ok((cfd, cctx)) => {
+                handle_http_connection(move cfd, move cctx)
+                pool_load.with_mutex { mut l =>
+                    if l.active > 0 { l.active -= 1 }
+                }
+            }
             .Err(_) => break
         }
     }

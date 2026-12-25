@@ -93,13 +93,18 @@ priv fn walk_dir(dir: str, relative: str, mut visited: Set<str>, mut result: Sca
     }
 }
 
-/// Validates index path components: no empty, `.`, `..`, backslash, or hidden parts.
+/// Validates index path components: no empty, `.`, `..`, NUL, or hidden parts
+/// (backslashes are also forbidden on Windows).
 pub fn is_valid_relative_path(relative: str) -> bool {
     if relative.is_empty() { return false }
+    let reject_backslash = std.os.target() == .Windows
     let parts = relative.split("/")
     for part in parts {
-        if part.is_empty() || part == "." || part == ".." || is_hidden_name(part) || part.contains("\\") {
+        if part.is_empty() || part == "." || part == ".." || is_hidden_name(part) || (reject_backslash && part.contains("\\")) {
             return false
+        }
+        for i in 0..part.len() {
+            if part.byte(i) == 0 { return false }
         }
     }
     true
