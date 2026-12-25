@@ -2,7 +2,8 @@ namespace minimoon
 
 // Compact published HTTP view: stores gzipped index representations (decompressing on demand
 // only for clients without gzip), compact `ServedItem` entries without duplicate UUID/MIME
-// strings, and streams JSON directly into Bytes without retaining an ItemCache in RAM.
+// strings, and streams `meta` JSON straight from `index.sqlite` one folder at a time outside
+// the library mutex so neither `ItemCache` nor `meta` JSON strings remain in steady-state RAM.
 
 /// One index representation: gzipped bytes, original uncompressed length, and weak ETag (MMP v1 §5).
 @derive(Eq, Show)
@@ -70,6 +71,13 @@ pub struct Published {
     pub auth: AuthState = AuthState {}
 }
 
+/// Lightweight per-folder snapshot extracted under mutex for lock-free publishing.
+pub struct FolderPublishInput {
+    pub settings: SharedFolderSettings
+    pub available: bool
+    pub files: Vec<(str, FileEntry)>
+}
+
 pub fn auth_state_from_settings(s: Settings) -> AuthState {
     let key: Option<Vec<u8>> = if s.pairing.signing_key is .Some(k) {
         let dec: Option<Vec<u8>> = try std.enc.base64_decode_vec(k, .UrlNoPad)
@@ -106,7 +114,8 @@ pub fn Published.folder_at(p: Published, idx: u32) -> Option<PublishedFolder> {
 priv fn push_item_json_pair(
     folder: str,
     path: str,
-    record: FileRecord,
+    entry: FileEntry,
+    meta_opt: Option<str>,
     rev: u64,
     mut full: std.bytes.Bytes,
     mut files: std.bytes.Bytes,
@@ -114,7 +123,7 @@ priv fn push_item_json_pair(
     let id = item_id(folder, path)
     let (dir, name) = split_path(path)
     let ft = file_type(name)
-    let mtime = ns_to_ms(record.mtime_ns)
+    let mtime = ns_to_ms(entry.mtime_ns)
 
     full.push_str("{\"id\":")
     push_json_str(mut full, id)
@@ -133,12 +142,10 @@ priv fn push_item_json_pair(
         push_json_str(mut full, m)
     }
     full.push_str(",\"size\":")
-    full.push_u64(record.size)
+    full.push_u64(entry.size)
     full.push_str(",\"mtime\":")
-    full.push_i64(mtime)
-    full.push_str(",\"rev\":")
-    full.push_u64(rev)
-    if record.meta is .Some(meta) {
+    push_json_str_i64_rev(mut full, mtime, rev)
+    if meta_opt is .Some(meta) {
         let trimmed = meta.trim()
         if trimmed.len() >= 2 && trimmed.byte(0) == '{' && trimmed.byte(trimmed.len() - 1) == '}' {
             let inner = trimmed[1..trimmed.len() - 1].trim()
@@ -157,42 +164,40 @@ priv fn push_item_json_pair(
     files.push_str(",\"path\":")
     push_json_str(mut files, path)
     files.push_str(",\"size\":")
-    push_json_str_u64_pair(mut files, record.size, mtime, rev)
+    files.push_u64(entry.size)
+    files.push_str(",\"mtime\":")
+    push_json_str_i64_rev(mut files, mtime, rev)
+    files.push_byte('}')
 }
 
-priv fn push_json_str_u64_pair(mut out: std.bytes.Bytes, size: u64, mtime: i64, rev: u64) {
-    out.push_u64(size)
-    out.push_str(",\"mtime\":")
+priv fn push_json_str_i64_rev(mut out: std.bytes.Bytes, mtime: i64, rev: u64) {
     out.push_i64(mtime)
     out.push_str(",\"rev\":")
     out.push_u64(rev)
-    out.push_byte('}')
 }
 
-/// Builds `Published` directly from `Settings` and borrowed `FolderRuntime` snapshots
-/// without cloning any `Snapshot` or keeping an in-memory `ItemCache`.
-pub fn build_published_direct(s: Settings, folders: Map<str, FolderRuntime>) -> Published needs { PlatformSys } {
+/// Builds `Published` outside the library mutex, streaming per-folder `meta` JSON from
+/// `index.sqlite` one folder at a time and freeing each folder's map immediately.
+pub fn build_published_from_db(
+    s: Settings,
+    inputs: [FolderPublishInput],
+    db_path: str,
+) -> Published needs { std.sys.Fs, PlatformSys } {
     let pub_folders: Vec<PublishedFolder> = []
     let offline: Vec<str> = []
     let total_items_est: u64 = 0
 
-    for f in s.shared_folders {
-        let avail = if folders.get_view(f.id) is .Some(rt) {
-            if rt.snapshot is .Some(snap) {
-                total_items_est += snap.files.len()
-            }
-            rt.volume_ok && rt.snapshot.is_some()
-        } else {
-            false
-        }
-        if !avail {
-            offline.push(f.id.clone())
+    for i in 0..inputs.len() {
+        let inp = inputs[i]
+        total_items_est += inp.files.len()
+        if !inp.available {
+            offline.push(inp.settings.id.clone())
         }
         pub_folders.push(PublishedFolder {
-            id: f.id.clone()
-            name: f.name.clone()
-            available: avail
-            root: f.path.clone()
+            id: inp.settings.id.clone()
+            name: inp.settings.name.clone()
+            available: inp.available
+            root: inp.settings.path.clone()
         })
     }
 
@@ -202,16 +207,15 @@ pub fn build_published_direct(s: Settings, folders: Map<str, FolderRuntime>) -> 
     let folder_count: u64 = 0
 
     // Pass 1: emit folder tree entries in deterministic sorted order
-    for fi in 0..s.shared_folders.len() {
-        let f = s.shared_folders[fi]
-        let .Some(rt) = folders.get_view(f.id) else { continue }
-        let .Some(snap) = rt.snapshot else { continue }
-        if snap.files.is_empty() { continue }
+    for fi in 0..inputs.len() {
+        let inp = inputs[fi]
+        if inp.files.is_empty() { continue }
+        let fid = inp.settings.id
 
         let dir_set: Set<str> = Set.new()
         let _ = dir_set.insert("")
-        for p in snap.files.keys_view() {
-            let (dir, _) = split_path(p)
+        for pair in inp.files {
+            let (dir, _) = split_path(pair.0)
             let cur = dir
             while !cur.is_empty() && dir_set.insert(cur.clone()) {
                 let (parent, _) = split_path(cur)
@@ -226,17 +230,17 @@ pub fn build_published_direct(s: Settings, folders: Map<str, FolderRuntime>) -> 
             if folder_count > 0 { full_out.push_byte(',') }
             folder_count += 1
             full_out.push_str("{\"id\":")
-            push_json_str(mut full_out, folder_id(f.id, dir))
+            push_json_str(mut full_out, folder_id(fid, dir))
             full_out.push_str(",\"sharedFolderId\":")
-            push_json_str(mut full_out, f.id)
+            push_json_str(mut full_out, fid)
             if dir.is_empty() {
                 full_out.push_str(",\"name\":")
-                push_json_str(mut full_out, f.name)
+                push_json_str(mut full_out, inp.settings.name)
                 full_out.push_str(",\"path\":\"\"}")
             } else {
                 let (parent, dname) = split_path(dir)
                 full_out.push_str(",\"parentId\":")
-                push_json_str(mut full_out, folder_id(f.id, parent))
+                push_json_str(mut full_out, folder_id(fid, parent))
                 full_out.push_str(",\"name\":")
                 push_json_str(mut full_out, dname)
                 full_out.push_str(",\"path\":")
@@ -253,28 +257,32 @@ pub fn build_published_direct(s: Settings, folders: Map<str, FolderRuntime>) -> 
     let served: Map<str, ServedItem> = Map.new()
     let item_count: u64 = 0
 
-    // Pass 2: emit sorted items directly into both `full_out` and `files_out`
-    for fi in 0..s.shared_folders.len() {
-        let f = s.shared_folders[fi]
-        let .Some(rt) = folders.get_view(f.id) else { continue }
-        let .Some(snap) = rt.snapshot else { continue }
-        if snap.files.is_empty() { continue }
+    // Pass 2: load `meta` from SQLite one folder at a time, emit sorted items, drop `meta_map`
+    for fi in 0..inputs.len() {
+        let inp = inputs[fi]
+        if inp.files.is_empty() { continue }
+        let fid = inp.settings.id
+        let meta_map = load_folder_meta_from_path(db_path, fid) catch { _ => Map.new() }
 
-        let paths: Vec<str> = Vec.with_capacity(snap.files.len())
-        for k in snap.files.keys_view() { paths.push(k.clone()) }
-        paths.sort_by { a, b => std.bytes.cmp(a, b) }
+        let sorted: Vec<(str, FileEntry)> = Vec.with_capacity(inp.files.len())
+        for pair in inp.files {
+            sorted.push((pair.0.clone(), pair.1))
+        }
+        sorted.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
 
         let f_idx = fi.to_u32()
-        for p in paths {
-            let .Some(rec) = snap.files.get_view(p) else { continue }
-            let rev = s.rev(f.id, p)
+        for pair in sorted {
+            let p = pair.0
+            let entry = pair.1
+            let rev = s.rev(fid, p)
+            let meta_opt: Option<str> = meta_map.lookup(p)
             if item_count > 0 {
                 full_out.push_byte(',')
                 files_out.push_byte(',')
             }
             item_count += 1
-            push_item_json_pair(f.id, p, rec.clone(), rev, mut full_out, mut files_out)
-            served.insert(item_id(f.id, p), ServedItem {
+            push_item_json_pair(fid, p, entry, meta_opt, rev, mut full_out, mut files_out)
+            served.insert(item_id(fid, p), ServedItem {
                 folder_idx: f_idx
                 path: p.clone()
                 rev

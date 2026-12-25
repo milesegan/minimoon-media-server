@@ -126,7 +126,9 @@ test "sqlite index store round-trips snapshots and rebuilds on corruption" {
         assert loaded.len() == 1
         let snap = loaded.get(fid)?
         assert snap.files.len() == 1
-        assert snap.files.get("Album/01.flac")? == rec
+        assert snap.files.get("Album/01.flac")? == rec.to_entry()
+        assert store.load_item_meta(fid, "Album/01.flac")? == .Some("{\"duration\":10}")
+        assert store.load_meta_for_folder(fid)?.get("Album/01.flac")? == "{\"duration\":10}"
 
         store.reset_reader_versions()?
         let loaded2 = store.load()?

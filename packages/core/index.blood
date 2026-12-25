@@ -29,7 +29,17 @@ priv fn status_from_cols(status: i64, attempts: i64, retry_at_ms: i64) -> ReadSt
     }
 }
 
-/// One indexed file record.
+/// Compact in-memory file metadata retained in `Snapshot` (no heap-allocated `meta` JSON).
+@derive(Copy, Eq, Show)
+pub struct FileEntry {
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: Option<i64> = .None
+    pub reader_version: u32 = 0
+    pub status: ReadStatus = .Read
+}
+
+/// Full indexed file record persisted in `index.sqlite` (includes `meta` JSON).
 @derive(Eq, Show)
 pub struct FileRecord {
     pub size: u64
@@ -40,13 +50,23 @@ pub struct FileRecord {
     pub meta: Option<str> = .None
 }
 
-/// One shared folder's published files, keyed by relative path.
-@derive(Eq, Show)
-pub struct Snapshot {
-    pub files: Map<str, FileRecord> = Map.new()
+pub fn FileRecord.to_entry(r: FileRecord) -> FileEntry {
+    FileEntry {
+        size: r.size
+        mtime_ns: r.mtime_ns
+        ctime_ns: r.ctime_ns
+        reader_version: r.reader_version
+        status: r.status
+    }
 }
 
-/// A delta to apply to one folder's snapshot.
+/// One shared folder's published files, keyed by relative path (metadata JSON stays on disk in SQLite).
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub files: Map<str, FileEntry> = Map.new()
+}
+
+/// A delta to apply to one folder's snapshot in SQLite.
 @derive(Eq, Show)
 pub enum IndexChange {
     Upsert { path: str, record: FileRecord }
@@ -54,8 +74,8 @@ pub enum IndexChange {
 }
 
 /// SQLite-backed index store (`index.sqlite`) via `bsqlite`.
-/// Opens the database on demand per operation so SQLite's page cache (~20 MB on large
-/// libraries) is released immediately after startup load and infrequent scan writes.
+/// Opens the database on demand per operation so SQLite's page cache is released immediately
+/// after startup load, index rebuilds, and infrequent scan writes.
 pub linear struct IndexStore {
     priv path: str
 }
@@ -74,6 +94,10 @@ pub fn IndexStore.open(path: str) -> IndexStore needs { std.sys.Fs } fails { Ser
             IndexStore { path: path.clone() }
         }
     }
+}
+
+pub fn IndexStore.path(store: IndexStore) -> str {
+    store.path.clone()
 }
 
 priv fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ServerError } {
@@ -111,7 +135,8 @@ priv fn create_index_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails
     let _ = db.exec_params("INSERT INTO info (key, value) VALUES ('schema_version', ?1)", [bsqlite.OwnedVal.text(INDEX_SCHEMA_VERSION)]) catch { e => fail ServerError.new("insert schema_version failed: $e") }
 }
 
-pub fn IndexStore.load(mut store: IndexStore) -> Map<str, Snapshot> needs { std.sys.Fs } fails { ServerError } {
+/// Loads all folder snapshots with slim `FileEntry` records (omits `meta` JSON from RAM).
+pub fn IndexStore.load(store: IndexStore) -> Map<str, Snapshot> needs { std.sys.Fs } fails { ServerError } {
     let db = open_db(store.path)?
     defer bsqlite.Database.close(move db)
     let snapshots: Map<str, Snapshot> = Map.new()
@@ -123,7 +148,7 @@ pub fn IndexStore.load(mut store: IndexStore) -> Map<str, Snapshot> needs { std.
             }
         }
     }
-    let rows = db.query("SELECT folder, path, size, mtime_ns, reader_version, status, attempts, retry_at, meta, ctime_ns FROM files") catch { e => fail ServerError.new("load files failed: $e") }
+    let rows = db.query("SELECT folder, path, size, mtime_ns, reader_version, status, attempts, retry_at, ctime_ns FROM files") catch { e => fail ServerError.new("load files failed: $e") }
     for r in 0..rows.len() {
         let .Some(fv) = rows.cell(r, 0) else { continue }
         let .Some(fid) = fv.as_str() else { continue }
@@ -137,22 +162,55 @@ pub fn IndexStore.load(mut store: IndexStore) -> Map<str, Snapshot> needs { std.
         let st_i = if rows.cell(r, 5) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
         let att_i = if rows.cell(r, 6) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
         let ret_i = if rows.cell(r, 7) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
-        let meta: Option<str> = if rows.cell(r, 8) is .Some(v) { v.as_str() } else { .None }
-        let ctime_ns: Option<i64> = if rows.cell(r, 9) is .Some(v) { v.as_i64() } else { .None }
-        let rec = FileRecord {
+        let ctime_ns: Option<i64> = if rows.cell(r, 8) is .Some(v) { v.as_i64() } else { .None }
+        let entry = FileEntry {
             size
             mtime_ns
             ctime_ns
             reader_version
             status: status_from_cols(st_i, att_i, ret_i)
-            meta
         }
         if snapshots.remove(fid) is .Some(snap) {
-            snap.files.insert(path, move rec)
+            snap.files.insert(path, entry)
             snapshots.insert(fid, move snap)
         }
     }
     snapshots
+}
+
+/// Loads `path -> meta` JSON strings for one folder (transiently during index rebuilds).
+pub fn load_folder_meta_from_path(db_path: str, folder: str) -> Map<str, str> needs { std.sys.Fs } fails { ServerError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    let out: Map<str, str> = Map.new()
+    let rows = db.query_params(
+        "SELECT path, meta FROM files WHERE folder = ?1 AND meta IS NOT NULL",
+        [bsqlite.OwnedVal.text(folder)],
+    ) catch { e => fail ServerError.new("load folder meta failed: $e") }
+    for r in 0..rows.len() {
+        let .Some(pv) = rows.cell(r, 0) else { continue }
+        let .Some(path) = pv.as_str() else { continue }
+        let .Some(mv) = rows.cell(r, 1) else { continue }
+        let .Some(meta) = mv.as_str() else { continue }
+        out.insert(path, meta)
+    }
+    out
+}
+
+pub fn IndexStore.load_meta_for_folder(store: IndexStore, folder: str) -> Map<str, str> needs { std.sys.Fs } fails { ServerError } {
+    load_folder_meta_from_path(store.path, folder)?
+}
+
+/// Loads one file's cached `meta` JSON (used on rare transient read failures to preserve prior tags).
+pub fn IndexStore.load_item_meta(store: IndexStore, folder: str, path: str) -> Option<str> needs { std.sys.Fs } fails { ServerError } {
+    let db = open_db(store.path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT meta FROM files WHERE folder = ?1 AND path = ?2",
+        [bsqlite.OwnedVal.text(folder), bsqlite.OwnedVal.text(path)],
+    ) catch { e => fail ServerError.new("load item meta failed: $e") }
+    if rows.len() == 0 { return .None }
+    if rows.cell(0, 0) is .Some(v) { v.as_str() } else { .None }
 }
 
 pub fn IndexStore.apply(mut store: IndexStore, folder: str, changes: [IndexChange], scanned_at_ms: i64) needs { std.sys.Fs } fails { ServerError } {

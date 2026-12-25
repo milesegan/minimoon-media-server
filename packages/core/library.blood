@@ -221,7 +221,9 @@ pub fn Library.create(options: LibraryOptions) -> (LibraryHandle, LibraryRunner)
         }
     }
 
-    let pub_view = build_published_direct(settings, folders)
+    let db_path = std.path.join(options.data_dir, "index.sqlite")
+    let pub_inputs = collect_publish_inputs(settings, folders)
+    let pub_view = build_published_from_db(settings, pub_inputs, db_path)
     let state = LibraryShared {
         options: options.clone()
         settings
@@ -478,7 +480,7 @@ pub fn LibraryHandle.add_shared_folder(h: LibraryHandle, path: str, name: Option
     }
     let vol = VolumeIdentity.of(canonical)?
     let now_ns = std.sys.Clock.now()
-    h.shared.with_mutex { mut s =>
+    let result_id = h.shared.with_mutex { mut s =>
         for f in s.settings.shared_folders {
             let existing = std.sys.Fs.resolve(f.path) catch { _ => continue }
             if existing == canonical {
@@ -510,9 +512,11 @@ pub fn LibraryHandle.add_shared_folder(h: LibraryHandle, path: str, name: Option
         }
         s.folders.insert(id.clone(), move rt)
         s.settings.save(s.options.data_dir)?
-        publish_locked(mut s)
+        s.publish_due = true
         id
     }
+    publish_now(h.shared)
+    result_id
 }
 
 pub fn LibraryHandle.remove_shared_folder(h: LibraryHandle, id: str) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
@@ -534,8 +538,9 @@ pub fn LibraryHandle.remove_shared_folder(h: LibraryHandle, id: str) needs { std
         let _ = s.folders.remove(id)
         s.removed_folders.push(id.clone())
         s.settings.save(s.options.data_dir)?
-        publish_locked(mut s)
+        s.publish_due = true
     }
+    publish_now(h.shared)
 }
 
 pub fn LibraryHandle.rename_shared_folder(h: LibraryHandle, id: str, name: str) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
@@ -549,8 +554,9 @@ pub fn LibraryHandle.rename_shared_folder(h: LibraryHandle, id: str, name: str) 
         }
         s.settings.shared_folders[idx].name = trimmed
         s.settings.save(s.options.data_dir)?
-        publish_locked(mut s)
+        s.publish_due = true
     }
+    publish_now(h.shared)
 }
 
 pub fn LibraryHandle.rescan(h: LibraryHandle, folder: Option<str>) needs { std.sys.Clock } {
@@ -813,7 +819,7 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
         // 5. Run one background batch of outdated / retryable metadata reads
         let bg_batch = shared.with_mutex { mut s =>
             let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-            let picked: Option<(str, str, Vec<(str, FileRecord, ReaderKind)>)> = .None
+            let picked: Option<(str, str, Vec<(str, FileEntry, ReaderKind)>)> = .None
             for f in s.settings.shared_folders {
                 if picked.is_some() { break }
                 if s.folders.remove(f.id) is .Some(rt) {
@@ -822,7 +828,7 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
                             let counting = rt.outdated == 0
                             let complete = true
                             let outdated: u64 = 0
-                            let wanted: Vec<(str, FileRecord, ReaderKind)> = []
+                            let wanted: Vec<(str, FileEntry, ReaderKind)> = []
                             let keys = snap.files.keys_view()
                             for k in keys {
                                 if wanted.len() >= BACKGROUND_BATCH && !counting {
@@ -860,7 +866,7 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
         }
 
         if bg_batch is .Some((fid, root, items)) {
-            let results: Vec<(str, FileRecord, FileRecord, bool)> = []
+            let results: Vec<(str, FileRecord, FileEntry, bool)> = []
             for item in items {
                 let stop_now = shared.with_mutex { s => s.stop }
                 if stop_now { break }
@@ -868,9 +874,14 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
                 let full_path = std.path.join(root, rel)
                 let res = try { read_metadata(full_path, .Some(rk))? }
                 let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                let new_rec = make_record_after_read(orig.size, orig.mtime_ns, orig.ctime_ns, .Some(rk), .Some(orig.clone()), res, now_ms)
+                let prev_meta: Option<str> = if res is .Err(.Temporary(_)) {
+                    store.load_item_meta(fid, rel) catch { _ => .None }
+                } else {
+                    .None
+                }
+                let new_rec = make_record_after_read(orig.size, orig.mtime_ns, orig.ctime_ns, .Some(rk), .Some(orig), prev_meta, res, now_ms)
                 let was_outdated = !(orig.status is .Temporary { .. })
-                results.push((rel.clone(), new_rec, orig.clone(), was_outdated))
+                results.push((rel.clone(), new_rec, orig, was_outdated))
             }
             let changes: Vec<IndexChange> = []
             shared.with_mutex { mut s =>
@@ -883,9 +894,10 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
                     if std.mem.take(mut rt.snapshot) is .Some(snap) {
                         for r in results {
                             let (rel, new_rec, orig, _) = r
+                            let new_entry = new_rec.to_entry()
                             if snap.files.get_view(rel) is .Some(cur) {
-                                if cur == orig && cur != new_rec {
-                                    snap.files.insert(rel.clone(), new_rec.clone())
+                                if cur == orig {
+                                    snap.files.insert(rel.clone(), new_entry)
                                     changes.push(.Upsert { path: rel.clone(), record: new_rec.clone() })
                                 }
                             }
@@ -903,11 +915,12 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
             }
         }
 
-        // 6. Publish pending changes & persist FSEvents event id when settled
+        // 6. Publish pending changes outside the mutex & persist FSEvents event id when settled
+        let need_pub = shared.with_mutex { s => s.publish_due }
+        if need_pub {
+            publish_now(shared)
+        }
         shared.with_mutex { mut s =>
-            if s.publish_due {
-                publish_locked(mut s)
-            }
             let now4 = std.sys.Clock.now()
             if s.event_id_candidate is .Some(cand) {
                 let need_save = s.settings.fsevents_event_id != .Some(cand)
@@ -1046,7 +1059,7 @@ priv fn run_folder_scan(
             let full_path = std.path.join(folder_cfg.path, f.path)
             let res = try { read_metadata(full_path, ft.reader)? }
             let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-            make_record_after_read(f.size, f.mtime_ns, f.ctime_ns, ft.reader, .None, res, now_ms)
+            make_record_after_read(f.size, f.mtime_ns, f.ctime_ns, ft.reader, .None, .None, res, now_ms)
         }
         read_results.insert(f.path.clone(), move rec)
         done += 1
@@ -1071,8 +1084,9 @@ priv fn run_folder_scan(
     for k in read_results.keys_view() { rkeys.push(k.clone()) }
     for p in rkeys {
         if read_results.remove(p) is .Some(owned_rec) {
-            changes.push(.Upsert { path: p.clone(), record: owned_rec.clone() })
-            new_snap.files.insert(p.clone(), move owned_rec)
+            let entry = owned_rec.to_entry()
+            changes.push(.Upsert { path: p.clone(), record: move owned_rec })
+            new_snap.files.insert(p.clone(), entry)
         }
     }
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
@@ -1128,7 +1142,8 @@ priv fn make_record_after_read(
     mtime_ns: i64,
     ctime_ns: Option<i64>,
     reader: Option<ReaderKind>,
-    unchanged: Option<FileRecord>,
+    unchanged: Option<FileEntry>,
+    prev_meta_opt: Option<str>,
     res: Result<Option<str>, ReadError>,
     now_ms: i64,
 ) -> FileRecord {
@@ -1151,14 +1166,14 @@ priv fn make_record_after_read(
             meta: .None
         }
         .Err(.Temporary(_)) => {
-            let (prev_att, prev_meta, prev_ver): (u32, Option<str>, u32) = if unchanged is .Some(prev) {
+            let (prev_att, prev_ver): (u32, u32) = if unchanged is .Some(prev) {
                 let pa = match prev.status {
                     .Temporary { attempts, .. } => attempts
                     _ => 0
                 }
-                (pa, prev.meta.clone(), prev.reader_version)
+                (pa, prev.reader_version)
             } else {
-                (0, .None, ver)
+                (0, ver)
             }
             let att = prev_att + 1
             if att >= MAX_READ_ATTEMPTS {
@@ -1168,7 +1183,7 @@ priv fn make_record_after_read(
                     ctime_ns
                     reader_version: ver
                     status: .Unreadable
-                    meta: prev_meta
+                    meta: prev_meta_opt.clone()
                 }
             } else {
                 let wait = FIRST_RETRY_MS
@@ -1179,26 +1194,62 @@ priv fn make_record_after_read(
                     ctime_ns
                     reader_version: prev_ver
                     status: .Temporary { attempts: att, retry_at_ms: now_ms + wait }
-                    meta: prev_meta
+                    meta: prev_meta_opt.clone()
                 }
             }
         }
     }
 }
 
-priv fn publish_locked(mut s: LibraryShared) needs { PlatformSys } {
-    s.publish_due = false
-    let new_pub = build_published_direct(s.settings, s.folders)
-    let evs = compute_events(s.published, new_pub)
-    s.published = move new_pub
-    for ev in evs {
-        s.event_seq += 1
-        if s.events.len() >= 256 {
-            let trimmed: Vec<(u64, ServerEvent)> = []
-            for i in 1..s.events.len() { trimmed.push(s.events[i].clone()) }
-            s.events = move trimmed
+priv fn collect_publish_inputs(s: Settings, folders: Map<str, FolderRuntime>) -> Vec<FolderPublishInput> {
+    let out: Vec<FolderPublishInput> = []
+    for f in s.shared_folders {
+        if folders.get_view(f.id) is .Some(rt) {
+            let files: Vec<(str, FileEntry)> = []
+            if rt.snapshot is .Some(snap) {
+                for k in snap.files.keys_view() {
+                    if snap.files.get_view(k) is .Some(e) {
+                        files.push((k.clone(), e.to_owned()))
+                    }
+                }
+            }
+            out.push(FolderPublishInput {
+                settings: f.clone()
+                available: rt.volume_ok && rt.snapshot.is_some()
+                files
+            })
+        } else {
+            out.push(FolderPublishInput {
+                settings: f.clone()
+                available: false
+                files: []
+            })
         }
-        s.events.push((s.event_seq, ev.clone()))
+    }
+    out
+}
+
+/// Rebuilds `Published` completely outside the `LibraryShared` mutex (streaming `meta` from
+/// `index.sqlite` one folder at a time), then atomically swaps it in under the lock.
+priv fn publish_now(shared: std.sync.Shared<std.sync.Mutex<LibraryShared>>) needs { std.sys.Fs, PlatformSys } {
+    let (settings, inputs, db_path) = shared.with_mutex { mut s =>
+        s.publish_due = false
+        let inp = collect_publish_inputs(s.settings, s.folders)
+        (s.settings.clone(), move inp, std.path.join(s.options.data_dir, "index.sqlite"))
+    }
+    let new_pub = build_published_from_db(settings, inputs, db_path)
+    shared.with_mutex { mut s =>
+        let evs = compute_events(s.published, new_pub)
+        s.published = move new_pub
+        for ev in evs {
+            s.event_seq += 1
+            if s.events.len() >= 256 {
+                let trimmed: Vec<(u64, ServerEvent)> = []
+                for i in 1..s.events.len() { trimmed.push(s.events[i].clone()) }
+                s.events = move trimmed
+            }
+            s.events.push((s.event_seq, ev.clone()))
+        }
     }
 }
 
