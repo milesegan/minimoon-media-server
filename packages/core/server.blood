@@ -46,8 +46,9 @@ pub fn format_ipv4(ip: std.sys.Ipv4Addr) -> str {
 
 priv struct ServerControl {
     paused: bool = false
+    pause_epoch: u64 = 0
     listening_port: Option<u16> = .None
-    bind_error: Option<str> = .None
+    bind_error: Option<BindError> = .None
     stop: bool = false
 }
 
@@ -67,27 +68,40 @@ pub linear struct ServerRunner {
     priv control: std.sync.Shared<std.sync.Mutex<ServerControl>>
     priv transfers: std.sync.Shared<std.sync.Mutex<TransferRegistry>>
     priv pairing: std.sync.Shared<std.sync.Mutex<PairingStore>>
+    priv initial_listener: Option<std.os.Fd>
     priv options: ServerOptions
 }
 
-pub fn MediaServer.create(options: ServerOptions) -> (ServerHandle, ServerRunner) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, PlatformSys } fails { ServerError } {
+pub fn MediaServer.create(options: ServerOptions) -> (ServerHandle, ServerRunner) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, PlatformSys } fails { ServerError } {
+    // Reserve the port before touching a potentially shared index or starting workers.
+    let (listener, bound_port) = bind_listener(options.bind_ip, options.port)?
     let lib_opts = options.library.clone()
     if options.verbose {
         lib_opts.verbose = true
     }
-    let (lib_handle, lib_runner) = Library.create(lib_opts)?
+    let (lib_handle, lib_runner) = match move (try Library.create(lib_opts)) {
+        .Ok((lh, lr)) => (move lh, move lr)
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
     let reg = TransferRegistry.new(options.sleep_grace_ns)
     reg.sleep.set_keep_awake(lib_handle.settings().keep_awake)
     let transfers = std.sync.Shared.new_mutex(move reg)
     let pairing = std.sync.Shared.new_mutex(PairingStore.new())
-    let control = std.sync.Shared.new_mutex(ServerControl {})
+    let control = std.sync.Shared.new_mutex(ServerControl {
+        listening_port: .Some(bound_port)
+    })
+    let eff_opts = options.clone()
+    eff_opts.port = bound_port
 
     let handle = ServerHandle {
         library: lib_handle.share()
         control: control.share()
         transfers: transfers.share()
         pairing: pairing.share()
-        options: options.clone()
+        options: eff_opts.clone()
     }
     let runner = ServerRunner {
         lib_runner
@@ -95,7 +109,8 @@ pub fn MediaServer.create(options: ServerOptions) -> (ServerHandle, ServerRunner
         control
         transfers
         pairing
-        options: options.clone()
+        initial_listener: .Some(move listener)
+        options: eff_opts
     }
     (handle, runner)
 }
@@ -132,7 +147,14 @@ pub fn ServerHandle.is_paused(h: ServerHandle) -> bool {
 }
 
 pub fn ServerHandle.set_paused(h: ServerHandle, paused: bool) {
-    h.control.with_mutex { mut c => c.paused = paused }
+    h.control.with_mutex { mut c =>
+        c.paused = paused
+        if paused {
+            c.pause_epoch += 1
+        } else {
+            c.bind_error = .None
+        }
+    }
     if paused {
         h.transfers.with_mutex { mut r => r.cancel_all() }
     }
@@ -143,6 +165,16 @@ pub fn ServerHandle.local_port(h: ServerHandle) -> Option<u16> {
 }
 
 pub fn ServerHandle.bind_error(h: ServerHandle) -> Option<str> {
+    h.control.with_mutex { c =>
+        if c.bind_error is .Some(be) {
+            .Some("can't listen on port ${be.port}: ${be.detail}")
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn ServerHandle.bind_error_info(h: ServerHandle) -> Option<BindError> {
     h.control.with_mutex { c => c.bind_error.clone() }
 }
 
@@ -218,7 +250,7 @@ pub fn ServerHandle.shutdown(h: ServerHandle) {
 /// Runs all server subsystems (Library, HTTP listener, Bonjour advertiser, sleep assertion)
 /// in a structured concurrency `scope` until `ServerHandle.shutdown()` is called.
 pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, mdns_sd.MdnsNet, PlatformSys } {
-    let ServerRunner { lib_runner, library, control, transfers, pairing, options } = move runner
+    let ServerRunner { lib_runner, library, control, transfers, pairing, initial_listener, options } = move runner
     defer {
         LibraryHandle.release(move library)
         std.sync.Shared.release_mutex(move control)
@@ -283,7 +315,7 @@ pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.N
             software_version
             verbose
         }
-        run_http_loop(control.share(), move http_ctx, bind_ip, port)
+        run_http_loop(control.share(), move http_ctx, bind_ip, port, move initial_listener)
 
         let _ = std.tasks.Task.join_ok(move t_mdns)
         let _ = std.tasks.Task.join_ok(move t_sleep)
@@ -293,9 +325,13 @@ pub fn ServerRunner.run(move runner: ServerRunner) needs { std.sys.Fs, std.sys.N
     std.sync.Channel.close_drain(move lib_ch) { move lr => LibraryRunner.close(move lr) }
 }
 
-pub fn ServerRunner.close(move r: ServerRunner) needs { std.sys.Fs, PlatformSys } {
-    let ServerRunner { lib_runner, library, control, transfers, pairing, options } = move r
+pub fn ServerRunner.close(move r: ServerRunner) needs { std.sys.Fs, std.sys.Net, PlatformSys } {
+    let ServerRunner { lib_runner, library, control, transfers, pairing, initial_listener, options } = move r
     let _ = options
+    match move initial_listener {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => ()
+    }
     LibraryRunner.close(move lib_runner)
     LibraryHandle.release(move library)
     std.sync.Shared.release_mutex(move control)
@@ -380,35 +416,60 @@ priv fn run_http_loop(
     move ctx: HttpContext,
     bind_ip: std.sys.Ipv4Addr,
     port: u16,
+    move initial_listener: Option<std.os.Fd>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, PlatformSys } {
+    let init_fd = move initial_listener
     defer {
+        match move init_fd {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => ()
+        }
         std.sync.Shared.release_mutex(move control)
         HttpContext.release(move ctx)
     }
     let active_port = port
     loop {
-        let (stop, paused) = control.with_mutex { c => (c.stop, c.paused) }
+        let (stop, paused, loop_epoch) = control.with_mutex { c => (c.stop, c.paused, c.pause_epoch) }
         if stop { break }
         if paused {
+            match move std.mem.take(mut init_fd) {
+                .Some(fd) => std.sys.Net.close_quiet(move fd)
+                .None => ()
+            }
             control.with_mutex { mut c => c.listening_port = .None }
             std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
             continue
         }
-        let listener_res = try bind_with_retry(bind_ip, active_port)
-        let listener = match move listener_res {
-            .Ok(fd) => fd
-            .Err(e) => {
-                control.with_mutex { mut c =>
-                    c.listening_port = .None
-                    c.bind_error = .Some(e.message)
+        let (listener, bound_port) = match move std.mem.take(mut init_fd) {
+            .Some(fd) => {
+                let bp = std.sys.Net.local_port(fd) catch { _ => active_port }
+                (move fd, bp)
+            }
+            .None => {
+                let listener_res = try bind_listener(bind_ip, active_port)
+                match move listener_res {
+                    .Ok((fd, bp)) => (move fd, bp)
+                    .Err(e) => {
+                        let be = e.bind_error ?? BindError {
+                            port: active_port
+                            kind: .Other
+                            detail: e.message.clone()
+                        }
+                        control.with_mutex { mut c =>
+                            c.listening_port = .None
+                            c.bind_error = .Some(be)
+                            // Stay paused after a failed resume bind so the UI can present a clean Retry.
+                            c.paused = true
+                        }
+                        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+                        continue
+                    }
                 }
-                std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
-                continue
             }
         }
-        let bound_port = std.sys.Net.local_port(listener) catch { _ => active_port }
         active_port = bound_port
         let _ = try std.sys.Net.set_nonblocking(listener, true)
+        ctx.transfers.with_mutex { mut r => r.resume_accepting() }
         control.with_mutex { mut c =>
             c.listening_port = .Some(bound_port)
             c.bind_error = .None
@@ -443,8 +504,8 @@ priv fn run_http_loop(
                 workers.push_linear(move w)
             }
             loop {
-                let (st2, p2) = control.with_mutex { c => (c.stop, c.paused) }
-                if st2 || p2 { break }
+                let (st2, p2, ep2) = control.with_mutex { c => (c.stop, c.paused, c.pause_epoch) }
+                if st2 || p2 || ep2 != loop_epoch { break }
                 let acc = try { std.sys.Net.accept(listener)? }
                 match move acc {
                     .Ok(client_fd) => {
@@ -540,20 +601,43 @@ priv fn http_worker_loop(
     }
 }
 
-priv fn bind_with_retry(ip: std.sys.Ipv4Addr, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { ServerError } {
+priv fn classify_bind_error(ioe: std.sys.IoError) -> BindErrorKind {
+    match ioe.kind {
+        .Denied => .PermissionDenied
+        .Other { code } => {
+            // macOS EADDRINUSE = 48, Linux EADDRINUSE = 98
+            if code == 48 || code == 98 {
+                .AddrInUse
+            } else {
+                .Other
+            }
+        }
+        _ => .Other
+    }
+}
+
+priv fn bind_listener(ip: std.sys.Ipv4Addr, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net, std.sys.Clock } fails { ServerError } {
     let addr = std.sys.SocketAddr.V4 { ip, port }
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
     let attempts: u64 = 0
     loop {
         let res = try { std.sys.Net.listen(addr, opts)? }
         match move res {
-            .Ok(fd) => return fd
+            .Ok(fd) => {
+                let bp = std.sys.Net.local_port(fd) catch { _ => port }
+                return (move fd, bp)
+            }
             .Err(ioe) => {
-                if attempts < 20 {
+                let kind = classify_bind_error(ioe)
+                if kind == .AddrInUse && attempts < 20 {
                     attempts += 1
                     std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
                 } else {
-                    fail ServerError.new("can't listen on port $port: ${io_error_message(ioe)}")
+                    fail ServerError.from_bind(BindError {
+                        port
+                        kind
+                        detail: io_error_message(ioe)
+                    })
                 }
             }
         }

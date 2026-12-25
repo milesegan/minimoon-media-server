@@ -275,12 +275,34 @@ pub fn io_error_message(err: std.sys.IoError) -> str {
     }
 }
 
+/// Structured classification for TCP listener bind failures.
+@derive(Copy, Eq, Show)
+pub enum BindErrorKind {
+    AddrInUse
+    PermissionDenied
+    Other
+}
+
+/// Context on a failed TCP bind, distinct from I/O errors opening the library.
+@derive(Eq, Show)
+pub struct BindError {
+    pub port: u16
+    pub kind: BindErrorKind
+    pub detail: str
+}
+
 /// Generic server error type used by high-level APIs.
 @derive(Eq, Show)
 pub struct ServerError {
     pub message: str
+    pub bind_error: Option<BindError> = .None
 }
 
 pub fn ServerError.new(message: str) -> ServerError {
     ServerError { message: message.clone() }
+}
+
+pub fn ServerError.from_bind(be: BindError) -> ServerError {
+    let msg = "can't listen on port ${be.port}: ${be.detail}"
+    ServerError { message: msg, bind_error: .Some(be.clone()) }
 }

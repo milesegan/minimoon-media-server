@@ -1,297 +1,254 @@
 namespace minimoon.app
 
-// Polished design tokens, Apple-squircle surfaces, gradients, and typography
-// matching MiniMoon's dark palette from tokens.css.
+// Adaptive dark and light palette, typography, and control styles matching MiniMoon's
+// twilight/dawn desktop redesign.
 
-// Core dark surfaces
-pub fn color_bg() -> ui.Color { ui.Color.from_rgb(0x17171cu32, 1.0) }
-pub fn color_card() -> ui.Color { ui.Color.from_rgb(0x222228u32, 1.0) }
-pub fn color_field_bg() -> ui.Color { ui.Color.from_rgb(0x1b1b20u32, 1.0) }
-pub fn color_border() -> ui.Color { ui.Color.from_rgb(0x34343cu32, 1.0) }
-pub fn color_control_border() -> ui.Color { ui.Color.from_rgb(0x44444cu32, 1.0) }
-pub fn color_divider() -> ui.Color { ui.Color.from_rgb(0x2e2e36u32, 1.0) }
-pub fn color_track() -> ui.Color { ui.Color.from_rgb(0x34343cu32, 1.0) }
-pub fn color_hover() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 0.07) }
-pub fn color_pressed() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 0.12) }
-
-// Header band (icon navy + cream)
-pub fn color_navy_top() -> ui.Color { ui.Color.from_rgb(0x2c317au32, 1.0) }
-pub fn color_navy_bottom() -> ui.Color { ui.Color.from_rgb(0x212560u32, 1.0) }
-pub fn color_navy_state() -> ui.Color { ui.Color.from_rgb(0xd0d2f0u32, 1.0) }
-pub fn color_navy_label() -> ui.Color { ui.Color.from_rgb(0xc3c6eau32, 1.0) }
-pub fn color_navy_rule() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.14) }
-pub fn color_moon() -> ui.Color { ui.Color.from_rgb(0xf1e3a3u32, 1.0) }
-pub fn color_moon_hover() -> ui.Color { ui.Color.from_rgb(0xf6ecbfu32, 1.0) }
-pub fn color_moon_pressed() -> ui.Color { ui.Color.from_rgb(0xe6d690u32, 1.0) }
-pub fn color_moon_ink() -> ui.Color { ui.Color.from_rgb(0x1f2259u32, 1.0) }
-
-// Text & neutral chips
-pub fn color_text() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 1.0) }
-pub fn color_muted() -> ui.Color { ui.Color.from_rgb(0xa3a3adu32, 1.0) }
-pub fn color_subtle() -> ui.Color { ui.Color.from_rgb(0x7c7c88u32, 1.0) }
-pub fn color_chip_bg() -> ui.Color { ui.Color.from_rgb(0x2e2e36u32, 1.0) }
-pub fn color_chip_text() -> ui.Color { ui.Color.from_rgb(0xc4c4ccu32, 1.0) }
-pub fn color_offline_text() -> ui.Color { ui.Color.from_rgb(0xc4c4ccu32, 1.0) }
-
-// Indigo accents & pairing tiles
-pub fn color_accent() -> ui.Color { ui.Color.from_rgb(0xb5baffu32, 1.0) }
-pub fn color_accent_fill() -> ui.Color { ui.Color.from_rgb(0x6c73e0u32, 1.0) }
-pub fn color_accent_tint() -> ui.Color { ui.Color.from_rgb(0x2f3160u32, 1.0) }
-pub fn color_primary() -> ui.Color { ui.Color.from_rgb(0x5960d4u32, 1.0) }
-pub fn color_primary_hover() -> ui.Color { ui.Color.from_rgb(0x6c73e0u32, 1.0) }
-pub fn color_primary_pressed() -> ui.Color { ui.Color.from_rgb(0x4b52c2u32, 1.0) }
-pub fn color_code_text() -> ui.Color { ui.Color.from_rgb(0xe4e6ffu32, 1.0) }
-
-// Semantic states
-pub fn color_live() -> ui.Color { ui.Color.from_rgb(0x5fd083u32, 1.0) }
-pub fn color_live_halo() -> ui.Color { ui.Color.from_rgb(0x5fd083u32, 0.24) }
-pub fn color_amber() -> ui.Color { ui.Color.from_rgb(0xf0b13cu32, 1.0) }
-pub fn color_amber_bg() -> ui.Color { ui.Color.from_rgb(0x2e2617u32, 1.0) }
-pub fn color_amber_border() -> ui.Color { ui.Color.from_rgb(0x54431fu32, 1.0) }
-pub fn color_down() -> ui.Color { ui.Color.from_rgb(0xff8a80u32, 1.0) }
-pub fn color_danger() -> ui.Color { ui.Color.from_rgb(0xff9b92u32, 1.0) }
-pub fn color_danger_bg() -> ui.Color { ui.Color.from_rgb(0x3a1f21u32, 1.0) }
-pub fn color_danger_border() -> ui.Color { ui.Color.from_rgb(0x5e2b2cu32, 1.0) }
-pub fn color_danger_hover() -> ui.Color { ui.Color.from_rgb(0x4d2629u32, 1.0) }
-
-// Overlays & high-contrast dark-mode toasts (from toast.css)
-pub fn color_overlay_scrim() -> ui.Color { ui.Color.from_rgb(0x0b0b0fu32, 0.62) }
-pub fn color_toast_info_bg() -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, 1.0) }
-pub fn color_toast_info_text() -> ui.Color { ui.Color.from_rgb(0x17171cu32, 1.0) }
-pub fn color_toast_err_bg() -> ui.Color { ui.Color.from_rgb(0xb3261eu32, 1.0) }
-pub fn color_toast_err_text() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 1.0) }
-
-// Typography scale matching band.css / sections.css / folders.css / pairing.css
-pub fn font_band_title() -> ui.Font {
-    ui.Font { size_pt: 19.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+pub struct Palette {
+    pub dark: bool
+    pub bg: ui.Color
+    pub card: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub secondary: ui.Color
+    pub muted_sky: ui.Color
+    pub accent: ui.Color
+    pub indicator: ui.Color
+    pub control_off: ui.Color
+    pub mint: ui.Color
+    pub gold: ui.Color
+    pub timer_ring: ui.Color
+    pub pairing_bg: ui.Color
+    pub danger: ui.Color
+    pub danger_solid: ui.Color
+    pub zenith: ui.Color
+    pub sky_mid: ui.Color
+    pub sky_horizon: ui.Color
+    pub ridge_far: ui.Color
+    pub ridge_mid: ui.Color
+    pub ridge_near: ui.Color
+    pub star: ui.Color
+    pub moon_glow: ui.Color
+    pub moon_fill: ui.Color
+    pub hover_bg: ui.Color
+    pub press_bg: ui.Color
+    pub scrim: ui.Color
 }
 
-pub fn font_section_title() -> ui.Font {
-    ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+pub fn Palette.for_dark(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            dark: true
+            bg: ui.Color.from_rgb(0x0d0d20u32, 1.0)
+            card: ui.Color.from_rgb(0x1e202au32, 1.0)
+            border: ui.Color.from_rgb(0x393951u32, 1.0)
+            text: ui.Color.from_rgb(0xf7f6ffu32, 1.0)
+            secondary: ui.Color.from_rgb(0xbcbddcu32, 1.0)
+            muted_sky: ui.Color.from_rgb(0xd4ceffu32, 1.0)
+            accent: ui.Color.from_rgb(0xbab5ffu32, 1.0)
+            indicator: ui.Color.from_rgb(0x7474ffu32, 1.0)
+            control_off: ui.Color.from_rgb(0x343446u32, 1.0)
+            mint: ui.Color.from_rgb(0x56e5aeu32, 1.0)
+            gold: ui.Color.from_rgb(0xffde71u32, 1.0)
+            timer_ring: ui.Color.from_rgb(0xffdb63u32, 1.0)
+            pairing_bg: ui.Color.from_rgb(0x332b30u32, 1.0)
+            danger: ui.Color.from_rgb(0xff9b9bu32, 1.0)
+            danger_solid: ui.Color.from_rgb(0xd64a50u32, 1.0)
+            zenith: ui.Color.from_rgb(0x100e2bu32, 1.0)
+            sky_mid: ui.Color.from_rgb(0x312563u32, 1.0)
+            sky_horizon: ui.Color.from_rgb(0x9477ceu32, 1.0)
+            ridge_far: ui.Color.from_rgb(0x9367dau32, 1.0)
+            ridge_mid: ui.Color.from_rgb(0x473783u32, 1.0)
+            ridge_near: ui.Color.from_rgb(0x231d50u32, 1.0)
+            star: ui.Color.from_rgb(0xced7ffu32, 0.9)
+            moon_glow: ui.Color.from_rgb(0xffb16au32, 1.0)
+            moon_fill: ui.Color.from_rgb(0xfff6d2u32, 1.0)
+            hover_bg: ui.Color.from_rgb(0xf7f6ffu32, 0.08)
+            press_bg: ui.Color.from_rgb(0xf7f6ffu32, 0.14)
+            scrim: ui.Color.from_rgb(0x070712u32, 0.65)
+        }
+    } else {
+        Palette {
+            dark: false
+            bg: ui.Color.from_rgb(0xfdfbfcu32, 1.0)
+            card: ui.Color.from_rgb(0xffffffu32, 1.0)
+            border: ui.Color.from_rgb(0xdedbe6u32, 1.0)
+            text: ui.Color.from_rgb(0x171033u32, 1.0)
+            secondary: ui.Color.from_rgb(0x514e6bu32, 1.0)
+            muted_sky: ui.Color.from_rgb(0x25184fu32, 1.0)
+            accent: ui.Color.from_rgb(0x4932bbu32, 1.0)
+            indicator: ui.Color.from_rgb(0x503affu32, 1.0)
+            control_off: ui.Color.from_rgb(0xd4d1dbu32, 1.0)
+            mint: ui.Color.from_rgb(0x008d66u32, 1.0)
+            gold: ui.Color.from_rgb(0x985800u32, 1.0)
+            timer_ring: ui.Color.from_rgb(0xed8b00u32, 1.0)
+            pairing_bg: ui.Color.from_rgb(0xfff4dcu32, 1.0)
+            danger: ui.Color.from_rgb(0xb63944u32, 1.0)
+            danger_solid: ui.Color.from_rgb(0xd64a50u32, 1.0)
+            zenith: ui.Color.from_rgb(0x8eaaffu32, 1.0)
+            sky_mid: ui.Color.from_rgb(0xead6efu32, 1.0)
+            sky_horizon: ui.Color.from_rgb(0xffebd2u32, 1.0)
+            ridge_far: ui.Color.from_rgb(0xb3a0e7u32, 1.0)
+            ridge_mid: ui.Color.from_rgb(0xc2afebu32, 1.0)
+            ridge_near: ui.Color.from_rgb(0xc9b6ecu32, 1.0)
+            star: ui.Color.from_rgb(0xffffffu32, 0.9)
+            moon_glow: ui.Color.from_rgb(0xfff4ceu32, 1.0)
+            moon_fill: ui.Color.from_rgb(0xfff6d2u32, 1.0)
+            hover_bg: ui.Color.from_rgb(0x171033u32, 0.06)
+            press_bg: ui.Color.from_rgb(0x171033u32, 0.12)
+            scrim: ui.Color.from_rgb(0x171033u32, 0.38)
+        }
+    }
 }
 
-pub fn font_pairing_title() -> ui.Font {
-    ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+pub fn Palette.ui_theme(p: Palette) -> ui.tokens.Theme {
+    if p.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
 }
 
-pub fn font_row_title() -> ui.Font {
-    ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+pub fn with_alpha(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a }
 }
 
-pub fn font_figure_value() -> ui.Font {
-    ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+// Typography scale matching the redesigned desktop UI
+pub fn font_hero_title() -> ui.Font {
+    ui.Font { size_pt: 29.0, face: ui.FACE_BOLD, explicit_face: true }
 }
 
-pub fn font_figure_muted() -> ui.Font {
-    ui.Font { size_pt: 13.5, face: ui.FACE_MEDIUM, explicit_face: true }
+pub fn font_hero_status() -> ui.Font {
+    ui.Font { size_pt: 14.5, face: ui.FACE_REGULAR, explicit_face: true }
 }
 
-pub fn font_body() -> ui.Font {
+pub fn font_metric_label() -> ui.Font {
     ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, explicit_face: true }
 }
 
-pub fn font_body_medium() -> ui.Font {
-    ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true }
+pub fn font_metric_value() -> ui.Font {
+    ui.Font { size_pt: 16.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
 }
 
-pub fn font_status_main() -> ui.Font {
-    ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true, align: ui.TextAlign.Right }
+pub fn font_section_caps() -> ui.Font {
+    ui.Font { size_pt: 12.0, face: ui.FACE_BOLD, explicit_face: true }
 }
 
-pub fn font_status_sub() -> ui.Font {
-    ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR, explicit_face: true, align: ui.TextAlign.Right }
+pub fn font_panel_title() -> ui.Font {
+    ui.Font { size_pt: 18.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
 }
 
-pub fn font_small() -> ui.Font {
-    ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR, explicit_face: true }
+pub fn font_row_title() -> ui.Font {
+    ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
 }
 
-pub fn font_small_medium() -> ui.Font {
-    ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true }
+pub fn font_row_detail() -> ui.Font {
+    ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, explicit_face: true }
 }
 
-pub fn font_pill() -> ui.Font {
-    ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+pub fn font_status_right() -> ui.Font {
+    ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR, explicit_face: true, align: ui.TextAlign.Right }
 }
 
-pub fn font_address() -> ui.Font {
-    ui.Font { size_pt: 13.0, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+pub fn font_body() -> ui.Font {
+    ui.Font { size_pt: 13.5, face: ui.FACE_REGULAR, explicit_face: true }
 }
 
-pub fn font_mono_small() -> ui.Font {
-    ui.Font { size_pt: 11.5, face: ui.FACE_MONO, explicit_face: true }
+pub fn font_btn() -> ui.Font {
+    ui.Font { size_pt: 13.5, face: ui.FACE_MEDIUM, explicit_face: true }
 }
 
-pub fn font_code_digit() -> ui.Font {
-    ui.Font { size_pt: 23.0, face: ui.FACE_TABULAR_MONO, explicit_face: true, align: ui.TextAlign.Center }
+pub fn font_btn_quiet() -> ui.Font {
+    ui.Font { size_pt: 13.5, face: ui.FACE_REGULAR, explicit_face: true }
 }
 
-// Surface & control styles
-pub fn style_card() -> ui.Style {
+pub fn font_code() -> ui.Font {
+    ui.Font { size_pt: 24.0, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+}
+
+pub fn font_timer() -> ui.Font {
+    ui.Font { size_pt: 14.5, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+}
+
+pub fn font_version() -> ui.Font {
+    ui.Font { size_pt: 12.5, face: ui.FACE_REGULAR, explicit_face: true }
+}
+
+// Reusable surface & button styles
+pub fn style_panel(p: Palette) -> ui.Style {
     ui.Style {
-        bg: .Some(color_card())
-        border: .Some(color_border())
+        bg: .Some(p.card)
+        border: .Some(p.border)
         border_w: 1.0
-        radius: 12.0
-        corners: .Squircle
-    }
-}
-
-pub fn style_band() -> ui.Style {
-    ui.Style {
-        gradient: .Some(ui.Gradient {
-            from: color_navy_top()
-            to: color_navy_bottom()
-            vertical: true
-            rim_alpha: 0.14
-        })
         radius: 14.0
         corners: .Squircle
-        shadow_blur: 14.0
-        shadow_dy: 4.0
-        shadow_alpha: 0.28
     }
 }
 
-pub fn style_primary_btn() -> ui.Style {
+pub fn style_sky_pill_btn(p: Palette) -> ui.Style {
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
     ui.Style {
-        pad: ui.Insets.xy(14.0, 7.0)
-        bg: .Some(color_primary())
-        hover_bg: .Some(color_primary_hover())
-        pressed_bg: .Some(color_primary_pressed())
-        color: .Some(color_text())
+        pad: ui.Insets.xy(13.0, 7.0)
+        bg: .Some(with_alpha(white, if p.dark { 0.15 } else { 0.48 }))
+        hover_bg: .Some(with_alpha(white, if p.dark { 0.25 } else { 0.66 }))
+        pressed_bg: .Some(with_alpha(white, if p.dark { 0.34 } else { 0.80 }))
+        border: .Some(with_alpha(white, if p.dark { 0.36 } else { 0.85 }))
+        border_w: 1.0
+        color: .Some(p.text)
         radius: 8.0
         corners: .Squircle
-        font: font_body_medium()
+        font: font_btn()
         text_trim: .Cap
     }
 }
 
-pub fn style_secondary_btn() -> ui.Style {
+pub fn style_tint_btn(color: ui.Color) -> ui.Style {
     ui.Style {
         pad: ui.Insets.xy(11.0, 6.0)
-        bg: .Some(ui.Color.from_rgb(0x2a2a32u32, 1.0))
-        hover_bg: .Some(ui.Color.from_rgb(0x34343eu32, 1.0))
-        pressed_bg: .Some(ui.Color.from_rgb(0x24242cu32, 1.0))
-        border: .Some(color_control_border())
-        border_w: 1.0
-        color: .Some(color_text())
+        bg: .Some(with_alpha(color, 0.10))
+        hover_bg: .Some(with_alpha(color, 0.18))
+        pressed_bg: .Some(with_alpha(color, 0.26))
+        color: .Some(color)
         radius: 7.0
         corners: .Squircle
-        font: font_small_medium()
+        font: font_btn()
         text_trim: .Cap
     }
 }
 
-/// Accent text button (used for "Add folder…" in the section header).
-pub fn style_accent_text_btn() -> ui.Style {
+pub fn style_ghost_btn(color: ui.Color, bold: bool) -> ui.Style {
     ui.Style {
-        pad: ui.Insets.xy(8.0, 4.0)
+        pad: ui.Insets.xy(6.0, 5.0)
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(color_accent_tint())
-        pressed_bg: .Some(color_pressed())
-        color: .Some(color_accent())
-        radius: 6.0
-        corners: .Squircle
-        font: font_small_medium()
-        text_trim: .Cap
-    }
-}
-
-/// Quiet muted text button (used in the footer and subtle row actions).
-pub fn style_quiet_text_btn() -> ui.Style {
-    ui.Style {
-        pad: ui.Insets.xy(7.0, 4.0)
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(color_hover())
-        pressed_bg: .Some(color_pressed())
-        color: .Some(color_muted())
-        hover_color: .Some(color_text())
-        radius: 6.0
-        corners: .Squircle
-        font: font_small()
-        text_trim: .Cap
-    }
-}
-
-/// Quiet action button that turns danger-tinted on hover (e.g. Revoke / Stop Sharing).
-pub fn style_quiet_danger_btn() -> ui.Style {
-    ui.Style {
-        pad: ui.Insets.xy(8.0, 5.0)
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(color_danger_bg())
-        pressed_bg: .Some(color_danger_hover())
-        color: .Some(color_muted())
-        hover_color: .Some(color_danger())
-        radius: 6.0
-        corners: .Squircle
-        font: font_small_medium()
-        text_trim: .Cap
-    }
-}
-
-pub fn style_danger_btn() -> ui.Style {
-    ui.Style {
-        pad: ui.Insets.xy(12.0, 6.0)
-        bg: .Some(color_danger_bg())
-        hover_bg: .Some(color_danger_hover())
-        pressed_bg: .Some(color_danger_bg())
-        border: .Some(color_danger_border())
-        border_w: 1.0
-        color: .Some(color_danger())
+        hover_bg: .Some(with_alpha(color, 0.09))
+        pressed_bg: .Some(with_alpha(color, 0.16))
+        color: .Some(color)
         radius: 7.0
         corners: .Squircle
-        font: font_small_medium()
+        font: if bold { font_btn() } else { font_btn_quiet() }
         text_trim: .Cap
     }
 }
 
-/// Translucent button inside the navy header band ("Pause Sharing").
-pub fn style_band_pause_btn() -> ui.Style {
+pub fn style_retry_btn() -> ui.Style {
     ui.Style {
-        pad: ui.Insets.xy(14.0, 7.0)
-        bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.12))
-        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.18))
-        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.24))
-        border: .Some(ui.Color.from_rgb(0xffffffu32, 0.24))
-        hover_border: .Some(ui.Color.from_rgb(0xffffffu32, 0.36))
-        border_w: 1.0
+        pad: ui.Insets.xy(16.0, 7.0)
+        bg: .Some(ui.Color.from_rgb(0x5954cau32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x6c66dcu32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x4945aeu32, 1.0))
         color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
         radius: 8.0
         corners: .Squircle
-        font: font_body_medium()
+        font: font_btn()
         text_trim: .Cap
     }
 }
 
-/// High-contrast cream button inside the navy header band when paused ("Resume Sharing").
-pub fn style_band_resume_btn() -> ui.Style {
+pub fn style_field(p: Palette) -> ui.Style {
     ui.Style {
-        pad: ui.Insets.xy(14.0, 7.0)
-        bg: .Some(color_moon())
-        hover_bg: .Some(color_moon_hover())
-        pressed_bg: .Some(color_moon_pressed())
-        border: .Some(color_moon())
-        hover_border: .Some(color_moon_hover())
+        pad: ui.Insets.xy(9.0, 6.0)
+        bg: .Some(p.bg)
+        border: .Some(p.border)
+        hover_border: .Some(with_alpha(p.accent, 0.6))
+        pressed_border: .Some(p.accent)
         border_w: 1.0
-        color: .Some(color_moon_ink())
-        radius: 8.0
-        corners: .Squircle
-        font: font_body_medium()
-        text_trim: .Cap
-    }
-}
-
-pub fn style_field() -> ui.Style {
-    ui.Style {
-        pad: ui.Insets.xy(10.0, 6.0)
-        bg: .Some(color_field_bg())
-        border: .Some(color_control_border())
-        hover_border: .Some(ui.Color.from_rgb(0x5a5a68u32, 1.0))
-        pressed_border: .Some(color_accent_fill())
-        border_w: 1.0
-        color: .Some(color_text())
-        radius: 7.0
+        color: .Some(p.text)
+        radius: 6.0
         corners: .Squircle
         font: font_body()
     }

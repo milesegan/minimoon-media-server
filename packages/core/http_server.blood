@@ -13,6 +13,7 @@ priv const WRITE_TIMEOUT_NS: u64 = 30_000_000_000u64 // 30s write stall timeout
 priv struct OpenTransfer {
     client_id: Option<str>
     is_download: bool
+    counted_in_sleep: bool
     cancelled: bool = false
 }
 
@@ -20,6 +21,7 @@ priv struct OpenTransfer {
 pub struct TransferRegistry {
     priv next_id: u64 = 0
     priv active: Map<u64, OpenTransfer> = Map.new()
+    priv draining: bool = false
     priv art_writes: u64 = 0
     pub sleep: SleepState = SleepState {}
 }
@@ -28,11 +30,17 @@ pub fn TransferRegistry.new(grace_ns: u64) -> TransferRegistry {
     TransferRegistry { sleep: SleepState.new(grace_ns) }
 }
 
+pub fn TransferRegistry.resume_accepting(mut r: TransferRegistry) {
+    r.draining = false
+}
+
 pub fn TransferRegistry.register(mut r: TransferRegistry, client_id: Option<str>, is_download: bool) -> u64 {
     r.next_id += 1
     let id = r.next_id
-    r.active.insert(id, OpenTransfer { client_id: client_id.clone(), is_download, cancelled: false })
-    if is_download {
+    let cancelled = r.draining
+    let counted_in_sleep = is_download && !cancelled
+    r.active.insert(id, OpenTransfer { client_id: client_id.clone(), is_download, counted_in_sleep, cancelled })
+    if counted_in_sleep {
         r.sleep.started()
     }
     id
@@ -40,7 +48,7 @@ pub fn TransferRegistry.register(mut r: TransferRegistry, client_id: Option<str>
 
 pub fn TransferRegistry.unregister(mut r: TransferRegistry, id: u64, now_ns: u64) {
     if r.active.remove(id) is .Some(t) {
-        if t.is_download {
+        if t.counted_in_sleep {
             r.sleep.finished(now_ns)
         }
     }
@@ -85,6 +93,7 @@ pub fn TransferRegistry.bump_art_write(mut r: TransferRegistry) -> bool {
 }
 
 pub fn TransferRegistry.cancel_all(mut r: TransferRegistry) {
+    r.draining = true
     let ids: Vec<u64> = []
     for k in r.active.keys_view() { ids.push(k) }
     for id in ids {
@@ -171,8 +180,10 @@ priv fn ConnIo.wait_ready(
             let _ = try std.sys.Poll.modify_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, interest)
             io.want_write = want_write
         }
-        let _ = try std.sys.Poll.wait(mut p, mut io.evs, .Some(timeout_ns))
+        io.evs.clear()
+        let wres = try std.sys.Poll.wait(mut p, mut io.evs, .Some(timeout_ns))
         io.poller = .Some(move p)
+        if wres.is_err() { return .None }
         return if io.evs.is_empty() { .None } else { .Some(io.evs[0]) }
     }
     match try std.sys.Poll.open() {
@@ -180,8 +191,10 @@ priv fn ConnIo.wait_ready(
             let p = p0
             if (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, interest)) is .Ok(()) {
                 io.want_write = want_write
-                let _ = try std.sys.Poll.wait(mut p, mut io.evs, .Some(timeout_ns))
+                io.evs.clear()
+                let wres = try std.sys.Poll.wait(mut p, mut io.evs, .Some(timeout_ns))
                 io.poller = .Some(move p)
+                if wres.is_err() { return .None }
                 return if io.evs.is_empty() { .None } else { .Some(io.evs[0]) }
             }
             let _ = try std.sys.Poll.close(mut p)
@@ -538,11 +551,14 @@ priv fn handle_server_info(fd: std.os.Fd, mut io: ConnIo, req: ParsedHttpReq, ct
             out.push_str(if f.available { "true" } else { "false" })
             out.push_byte('}')
         }
-        out.push_str("],\"index\":{\"etag\":")
-        push_json_str(mut out, info.full_etag)
-        out.push_str(",\"filesEtag\":")
-        push_json_str(mut out, info.files_etag)
-        out.push_byte('}')
+        out.push_byte(']')
+        if info.index_ready {
+            out.push_str(",\"index\":{\"etag\":")
+            push_json_str(mut out, info.full_etag)
+            out.push_str(",\"filesEtag\":")
+            push_json_str(mut out, info.files_etag)
+            out.push_byte('}')
+        }
     }
     out.push_byte('}')
     let body = std.bytes.Bytes.into_vec(move out)
@@ -571,6 +587,9 @@ priv fn handle_index(fd: std.os.Fd, mut io: ConnIo, req: ParsedHttpReq, ctx: Htt
     }
     let want_gz = accepts_gzip(req.headers.lookup("accept-encoding"))
     match ctx.library.fetch_index(files_only, want_gz, head, req.headers.lookup("if-none-match")) {
+        .Unavailable => {
+            send_error(fd, mut io, 503, "index_unavailable", "index is being rebuilt", head, req.keep_alive, ctx)
+        }
         .NotModified(etag) => {
             send_response(fd, mut io, 304, [("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")], [], true, req.keep_alive, ctx)
         }
@@ -625,6 +644,25 @@ priv fn handle_index(fd: std.os.Fd, mut io: ConnIo, req: ParsedHttpReq, ctx: Htt
                     ctx,
                 )
             }
+        }
+        .PlainStream { etag, plain_len, gzip } => {
+            let head_bytes = format_response_head(
+                200,
+                [("Content-Type", "application/json"), ("ETag", etag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache")],
+                plain_len,
+                req.keep_alive,
+            )
+            let tid = io.conn_id
+            if !send_cancellable(fd, mut io, head_bytes, ctx, tid, WRITE_TIMEOUT_NS) {
+                return false
+            }
+            if head || plain_len == 0 {
+                return req.keep_alive
+            }
+            let ok = stream_gzip_plain_chunks(gzip, plain_len, 65536) { chunk =>
+                send_cancellable(fd, mut io, chunk, ctx, tid, WRITE_TIMEOUT_NS)
+            }
+            if ok { req.keep_alive } else { false }
         }
     }
 }
@@ -1205,13 +1243,51 @@ priv fn format_sse_event(ev: ServerEvent) -> str {
     out.to_str() ?? ""
 }
 
+/// Strips ASCII control characters (`< 0x20` or `0x7f`), trims whitespace, and caps length to
+/// 128 UTF-8 bytes so untrusted LAN pairing metadata cannot inject terminal escapes or bloat UI.
+priv fn sanitize_pair_field(raw: str) -> str {
+    let clean = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), 128))
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            i += 1
+            continue
+        }
+        // Copy one complete UTF-8 sequence if it fits within the 128-byte cap
+        let clen: u64 = if (b & 0x80u8) == 0 {
+            1
+        } else if (b & 0xE0u8) == 0xC0u8 {
+            2
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            3
+        } else {
+            4
+        }
+        if i + clen > raw.len() || clean.len() + clen > 128 {
+            break
+        }
+        for j in 0..clen {
+            clean.push_byte(raw.byte(i + j))
+        }
+        i += clen
+    }
+    (clean.to_str() ?? "").trim()
+}
+
 priv fn parse_pair_body(body: [u8]) -> Option<(str, str, str)> {
     let c = std.json.Cursor.new(body)
     let kind = c.kind() catch { _ => return .None }
     if kind != .Object { return .None }
-    let name = c.str_or("clientName", "") catch { _ => return .None }
-    let app = c.str_or("app", "") catch { _ => return .None }
-    let plat = c.str_or("platform", "") catch { _ => return .None }
+    let raw_name = c.field("clientName") catch { _ => return .None }
+    let raw_app = c.field("app") catch { _ => return .None }
+    let raw_plat = c.field("platform") catch { _ => return .None }
+    let name = sanitize_pair_field(raw_name.as_str() catch { _ => return .None })
+    let app = sanitize_pair_field(raw_app.as_str() catch { _ => return .None })
+    let plat = sanitize_pair_field(raw_plat.as_str() catch { _ => return .None })
+    if name.is_empty() || app.is_empty() || plat.is_empty() {
+        return .None
+    }
     .Some((name, app, plat))
 }
 
@@ -1219,7 +1295,11 @@ priv fn parse_confirm_code(body: [u8]) -> Option<str> {
     let c = std.json.Cursor.new(body)
     let kind = c.kind() catch { _ => return .None }
     if kind != .Object { return .None }
-    let code = c.str_or("code", "") catch { _ => return .None }
+    let cf = c.field("code") catch { _ => return .None }
+    let code = (cf.as_str() catch { _ => return .None }).trim()
+    if code.is_empty() {
+        return .None
+    }
     .Some(code)
 }
 

@@ -41,6 +41,30 @@ uint32_t mmp_term_width(void) {
 }
 
 // ---------------------------------------------------------------------------
+// System appearance (macOS dark mode detection)
+// ---------------------------------------------------------------------------
+
+int32_t mmp_is_dark_mode(void) {
+#ifdef __APPLE__
+    CFTypeRef val = CFPreferencesCopyAppValue(
+        CFSTR("AppleInterfaceStyle"), kCFPreferencesCurrentApplication);
+    if (!val) {
+        return 0;
+    }
+    int32_t dark = 0;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        if (CFStringCompare((CFStringRef)val, CFSTR("Dark"), kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
+            dark = 1;
+        }
+    }
+    CFRelease(val);
+    return dark;
+#else
+    return 1;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Hostname
 // ---------------------------------------------------------------------------
 
@@ -629,12 +653,29 @@ static void fse_cb(ConstFSEventStreamRef streamRef,
 static void *fse_thread_main(void *arg) {
     MmpFsWatcher *w = (MmpFsWatcher *)arg;
     CFMutableArrayRef arr = CFArrayCreateMutable(NULL, (CFIndex)w->root_count, &kCFTypeArrayCallBacks);
+    if (!arr) {
+        pthread_mutex_lock(&w->mu);
+        w->started = 1;
+        w->ok = 0;
+        pthread_cond_signal(&w->ready_cv);
+        pthread_mutex_unlock(&w->mu);
+        return NULL;
+    }
     for (size_t i = 0; i < w->root_count; i++) {
         CFStringRef s = CFStringCreateWithCString(NULL, w->roots[i], kCFStringEncodingUTF8);
         if (s) {
             CFArrayAppendValue(arr, s);
             CFRelease(s);
         }
+    }
+    if (CFArrayGetCount(arr) == 0) {
+        CFRelease(arr);
+        pthread_mutex_lock(&w->mu);
+        w->started = 1;
+        w->ok = 0;
+        pthread_cond_signal(&w->ready_cv);
+        pthread_mutex_unlock(&w->mu);
+        return NULL;
     }
 
     FSEventStreamContext ctx;

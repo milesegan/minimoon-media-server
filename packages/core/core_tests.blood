@@ -590,3 +590,50 @@ test "relative_watched_path handles macOS FSEvents trailing slashes and rejects 
     assert relative_watched_path("/Users/miles/Music", "/Users/miles/Music/.DS_Store").is_none()
     assert relative_watched_path("/Users/miles/Music", "/Users/miles/Music2/song.flac").is_none()
 }
+
+test "stream_gzip_plain_chunks inflates large bodies in bounded 64 KiB chunks" {
+    let raw_b = std.bytes.Bytes.with_capacity(360_000)
+    for _ in 0..30_000u64 {
+        raw_b.push_str("index entry ")
+    }
+    let raw = std.bytes.Bytes.into_vec(move raw_b)
+    let rep = Representation.new(raw)
+    let received: Vec<u8> = Vec.with_capacity(raw.len())
+    let chunks: u64 = 0
+    let max_chunk: u64 = 0
+    let ok = stream_gzip_plain_chunks(rep.gzip, rep.plain_len, 65536) { ch =>
+        chunks += 1
+        if ch.len() > max_chunk { max_chunk = ch.len() }
+        received.push_bytes(ch)
+        true
+    }
+    assert ok
+    assert chunks >= 5
+    assert max_chunk <= 65536
+    assert received == raw
+}
+
+test "TransferRegistry releases SleepState.streaming when active downloads are cancelled" {
+    let reg = TransferRegistry.new(1000)
+    let id1 = reg.register(.Some("client-a"), true)
+    let id2 = reg.register(.None, true)
+    let id3 = reg.register(.Some("client-b"), true)
+    assert reg.sleep.wants_awake(0)
+
+    let _ = reg.cancel_client("client-a")
+    reg.cancel_unauthenticated()
+    reg.cancel_all()
+
+    // Registering while draining must NOT increment sleep.streaming
+    let id4 = reg.register(.Some("client-c"), true)
+    assert reg.is_cancelled(id4)
+
+    reg.unregister(id1, 100)
+    reg.unregister(id2, 100)
+    reg.unregister(id3, 100)
+    reg.unregister(id4, 100)
+
+    // After grace period elapses, sleep assertion must be releasable (no leaked streaming count)
+    assert reg.sleep.wants_awake(500)
+    assert !reg.sleep.wants_awake(2000)
+}

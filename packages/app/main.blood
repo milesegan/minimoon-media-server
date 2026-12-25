@@ -1,34 +1,58 @@
 namespace minimoon.app
 
 // Native desktop UI application entrypoint for MiniMoon Media Server.
-// Runs the MediaServer in a scoped background task and renders the interactive
-// desktop window via Blood's `pkg/ui`, `pkg/ui/app`, and `pkg/ui/desktop`.
+// Runs MediaServer startup and serving on background tasks (keeping the UI event loop responsive
+// during port-conflict retries), sizes the window height to its measured content, and tracks
+// macOS Dark/Light appearance live.
 
-priv struct AppLaunchArgs {
-    data_dir: Option<str> = .None
-    port: Option<u16> = .None
+@derive(Eq, Show)
+pub struct AppLaunchArgs {
+    pub data_dir: Option<str> = .None
+    pub port: Option<u16> = .None
 }
 
-priv fn parse_launch_args(args: [str]) -> AppLaunchArgs {
+pub fn parse_launch_args(args: [str]) -> Result<AppLaunchArgs, str> {
     let out = AppLaunchArgs {}
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
         i += 1
-        if a == "--data-dir" && i < args.len() {
+        if a == "--data-dir" {
+            if i >= args.len() || args[i].is_empty() {
+                return .Err("--data-dir requires a directory path")
+            }
             out.data_dir = .Some(args[i].clone())
             i += 1
-        } else if a == "--port" && i < args.len() {
-            let parsed: Option<u64> = try std.num.parse_u64(args[i])
-            if parsed is .Some(p) {
-                if p <= 65535 {
-                    out.port = .Some(p.to_u16())
-                }
+        } else if a == "--port" {
+            if i >= args.len() {
+                return .Err("--port requires a port number (0-65535)")
             }
+            let parsed: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(p) = parsed else {
+                return .Err("invalid --port value: ${args[i]}")
+            }
+            if p > 65535 {
+                return .Err("--port out of range (0-65535): ${args[i]}")
+            }
+            out.port = .Some(p.to_u16())
             i += 1
+        } else {
+            return .Err("unknown option: $a")
         }
     }
-    out
+    .Ok(out)
+}
+
+priv linear enum StartResult {
+    Started(minimoon.ServerHandle)
+    Failed(FailureInfo)
+}
+
+priv fn release_start_result(move res: StartResult) {
+    match move res {
+        .Started(h) => minimoon.ServerHandle.release(move h)
+        .Failed(_) => ()
+    }
 }
 
 priv fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
@@ -54,27 +78,46 @@ priv fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
     res is .Ok(_)
 }
 
-priv fn wall_unix_secs() -> u64 needs { std.sys.Clock } {
-    let wall = std.sys.Clock.wall()
-    if wall.ns > 0 { (wall.ns / 1_000_000_000).to_u64() } else { 0 }
-}
-
 priv fn refresh_state(mut s: AppState, handle: minimoon.ServerHandle) needs { std.sys.Clock, minimoon.PlatformSys } {
     let now_ns = std.sys.Clock.now()
-    let now_secs = wall_unix_secs()
     let snap = snapshot_from_server(handle)
-    s.apply_snapshot(move snap, now_ns, now_secs)
+    s.apply_snapshot(move snap, now_ns)
     let (new_seq, reqs) = handle.poll_pairing_requests(s.pair_seq)
     s.pair_seq = new_seq
     s.add_pairing_requests(reqs, now_ns)
 }
+
+priv fn request_async_start(
+    srv_opts: minimoon.ServerOptions,
+    start_req_ch: std.sync.Channel<minimoon.ServerOptions>,
+    mut state: AppState,
+) {
+    if state.starting { return }
+    match start_req_ch.try_send(srv_opts.clone()) {
+        .Ok(()) => {
+            state.starting = true
+            state.details_open = false
+        }
+        .Err(_) => {
+            state.set_notice("Server startup is already in progress")
+        }
+    }
+}
+
+priv const POLL_INTERVAL_NS: u64 = 250_000_000u64
 
 priv fn run_desktop_app() -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
     minimoon.PlatformSys, mdns_sd.MdnsNet, ui.WindowHost, ui.desktop.Host
 } {
-    let launch = parse_launch_args(std.os.args())
+    let launch = match parse_launch_args(std.os.args()) {
+        .Ok(a) => a
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2
+        }
+    }
     let data_dir = match launch.data_dir {
         .Some(d) => d
         .None => minimoon.default_data_dir() catch {
@@ -90,136 +133,306 @@ priv fn run_desktop_app() -> u8 needs {
         srv_opts.port = p
     }
 
-    let created = try minimoon.MediaServer.create(srv_opts)
-    // If MediaServer creation fails (e.g. corrupt settings.json), still open the window
-    // and display the failure banner rather than silently exiting.
-    let init_state = AppState {
+    let state = AppState {
+        dark: minimoon.platform_is_dark_mode()
         now_ns: std.sys.Clock.now()
-        now_unix_secs: wall_unix_secs()
     }
-    init_state.snapshot.data_dir = data_dir.clone()
-    init_state.snapshot.default_name = minimoon.default_server_name()
+    state.snapshot.data_dir = data_dir.clone()
+    state.snapshot.default_name = minimoon.default_server_name()
 
-    match move created {
-        .Err(err) => {
-            init_state.phase = .Failed(err.message)
-            return ui.app.run("MiniMoon Media Server", 640.0, 760.0, move init_state, draw_app) { mut s, move msg, mut _cmds =>
-                match move msg {
-                    .ShowDataFolder => {
-                        ui.desktop.reveal_file(s.snapshot.data_dir) catch {
-                            e => s.show_toast("Couldn't reveal data folder: $e", .Error)
-                        }
-                    }
-                    .DismissToast => s.toast = .None
-                    _ => ()
+    let handle_slot: Option<minimoon.ServerHandle> = .None
+    let run_ch: std.sync.Channel<minimoon.ServerRunner> = std.sync.Channel.new(1)
+    let start_req_ch: std.sync.Channel<minimoon.ServerOptions> = std.sync.Channel.new(1)
+    let start_res_ch: std.sync.Channel<StartResult> = std.sync.Channel.new(1)
+    defer {
+        match move handle_slot {
+            .Some(h) => minimoon.ServerHandle.release(move h)
+            .None => ()
+        }
+        std.sync.Channel.close_drain(move start_res_ch) { move res => release_start_result(move res) }
+        std.sync.Channel.close_drain(move start_req_ch) { move _ => () }
+        std.sync.Channel.close_drain(move run_ch) { move r => minimoon.ServerRunner.close(move r) }
+    }
+
+    request_async_start(srv_opts.clone(), start_req_ch, mut state)
+
+    let code: u8 = 0
+    scope {
+        // Background server runner task
+        let t_srv = fork {
+            loop {
+                match move (try run_ch.recv()) {
+                    .Ok(r) => minimoon.ServerRunner.run(move r)
+                    .Err(_) => break
                 }
             }
         }
-        .Ok((handle, runner)) => {
-            defer { minimoon.ServerHandle.release(move handle) }
-
-            let run_ch: std.sync.Channel<minimoon.ServerRunner> = std.sync.Channel.new(1)
-            defer { std.sync.Channel.close_drain(move run_ch) { move r => minimoon.ServerRunner.close(move r) } }
-            match move run_ch.try_send(move runner) {
-                .Ok(()) => ()
-                .Err(.Full { item }) => minimoon.ServerRunner.close(move item)
-                .Err(.Closed { item }) => minimoon.ServerRunner.close(move item)
-            }
-
-            refresh_state(mut init_state, handle)
-
-            let code: u8 = 0
-            scope {
-                let t_srv = fork {
-                    if (try run_ch.recv()) is .Ok(r) {
-                        minimoon.ServerRunner.run(move r)
+        // Background starter task so TCP bind retries and SQLite open never stall the UI thread
+        let t_starter = fork {
+            loop {
+                match try start_req_ch.recv() {
+                    .Ok(opts) => {
+                        match move (try minimoon.MediaServer.create(opts)) {
+                            .Err(err) => {
+                                let fail_res = StartResult.Failed(FailureInfo {
+                                    message: err.message
+                                    bind_error: err.bind_error
+                                })
+                                match move start_res_ch.try_send(move fail_res) {
+                                    .Ok(()) => ()
+                                    .Err(.Full { item }) => release_start_result(move item)
+                                    .Err(.Closed { item }) => release_start_result(move item)
+                                }
+                            }
+                            .Ok((handle, runner)) => {
+                                match move run_ch.try_send(move runner) {
+                                    .Ok(()) => {
+                                        let ok_res = StartResult.Started(move handle)
+                                        match move start_res_ch.try_send(move ok_res) {
+                                            .Ok(()) => ()
+                                            .Err(.Full { item }) => release_start_result(move item)
+                                            .Err(.Closed { item }) => release_start_result(move item)
+                                        }
+                                    }
+                                    .Err(.Full { item }) => {
+                                        minimoon.ServerRunner.close(move item)
+                                        minimoon.ServerHandle.release(move handle)
+                                        let busy_res = StartResult.Failed(FailureInfo {
+                                            message: "Server task queue is busy"
+                                        })
+                                        match move start_res_ch.try_send(move busy_res) {
+                                            .Ok(()) => ()
+                                            .Err(.Full { item }) => release_start_result(move item)
+                                            .Err(.Closed { item }) => release_start_result(move item)
+                                        }
+                                    }
+                                    .Err(.Closed { item }) => {
+                                        minimoon.ServerRunner.close(move item)
+                                        minimoon.ServerHandle.release(move handle)
+                                    }
+                                }
+                            }
+                        }
                     }
+                    .Err(_) => break
                 }
-                defer {
-                    handle.shutdown()
-                    let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+        }
+        defer {
+            // Stop starter first, then drain any unread Started(handle) from start_res_ch so
+            // ServerRunner always receives shutdown() before joining t_srv (preventing deadlock
+            // if the window closes mid-startup).
+            std.sync.Channel.close(start_req_ch)
+            std.sync.Channel.close(run_ch)
+            let _ = std.tasks.Task.join_ok(move t_starter)
+            loop {
+                match move start_res_ch.try_recv() {
+                    .Ok(.Started(h)) => {
+                        h.shutdown()
+                        minimoon.ServerHandle.release(move h)
+                    }
+                    .Ok(.Failed(_)) => ()
+                    .Err(_) => break
                 }
+            }
+            if handle_slot is .Some(h) {
+                h.shutdown()
+            }
+            let _ = std.tasks.Task.join_ok(move t_srv)
+        }
 
-                let r = ui.app.Runner.open<ui.app.Main, Msg>()
-                defer r.close()
-                r.set_idle_wait_ms(400)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        r.set_idle_wait_ms(250)
 
-                let state = move init_state
-                let last_poll_ns: u64 = 0
-                let opened = false
+        let last_poll_ns: u64 = 0
+        let last_fitted_h: u32 = 0
+        let opened = false
+        while r.next(
+            mut state,
+            { s, mut sh =>
                 let win_spec = ui.app.WindowSpec {
                     kind: .Standard {
-                        initial_size: ui.app.Size { w: 640.0, h: 760.0 }
-                        min: .Some(ui.app.Size { w: 540.0, h: 480.0 })
+                        initial_size: ui.app.Size { w: DEFAULT_WINDOW_W, h: DEFAULT_WINDOW_H }
+                        min: .Some(ui.app.Size { w: MIN_WINDOW_W, h: MIN_WINDOW_H })
                     }
+                    theme: if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
                 }
-                while r.next(
-                    mut state,
-                    { _s, mut sh => sh.window_with(ui.app.MAIN, "MiniMoon Media Server", win_spec) },
-                    { _id, s, mut v => draw_app(s, mut v) },
-                    { mut s, move msg, mut cmds => handle_message(mut s, move msg, mut cmds, handle) },
-                ) {
-                    if !opened {
-                        if !r.is_open(ui.app.MAIN) {
-                            code = 2
-                            break
-                        }
-                        opened = true
+                sh.window_with(ui.app.MAIN, "MiniMoon Media Server", win_spec)
+            },
+            { _id, s, mut v => draw_app(s, mut v) },
+            { mut s, move msg, mut _cmds =>
+                handle_message(mut s, move msg, srv_opts.clone(), start_req_ch, mut handle_slot)
+            },
+        ) {
+            if !opened {
+                if !r.is_open(ui.app.MAIN) {
+                    code = 2
+                    break
+                }
+                opened = true
+            }
+
+            // Pick up completed background startup / retry attempts immediately
+            let start_changed = false
+            match move start_res_ch.try_recv() {
+                .Ok(.Started(handle)) => {
+                    state.starting = false
+                    state.failure = .None
+                    state.details_open = false
+                    refresh_state(mut state, handle)
+                    match move std.mem.replace(mut handle_slot, .Some(move handle)) {
+                        .Some(old) => minimoon.ServerHandle.release(move old)
+                        .None => ()
                     }
-                    let now_ns = std.sys.Clock.now()
-                    if now_ns >= last_poll_ns + 500_000_000u64 {
-                        last_poll_ns = now_ns
-                        let prev_snap = state.snapshot.clone()
-                        let prev_phase = state.phase.clone()
-                        let prev_pair_len = state.pairings.len()
-                        let had_toast = state.toast.is_some()
-                        refresh_state(mut state, handle)
-                        let changed = state.snapshot != prev_snap
-                            || state.phase != prev_phase
-                            || state.pairings.len() != prev_pair_len
-                            || !state.pairings.is_empty()
-                            || (had_toast && state.toast.is_none())
-                        if changed {
-                            r.invalidate(ui.app.MAIN)
+                    start_changed = true
+                }
+                .Ok(.Failed(info)) => {
+                    state.starting = false
+                    state.failure = .Some(info)
+                    state.details_open = false
+                    start_changed = true
+                }
+                .Err(_) => ()
+            }
+
+            // Fit window height to measured page content, capped to the display work area.
+            // Skip while the transient "Starting…" card is shown or on the frame a start result
+            // just arrived (before the new view has been drawn) to avoid a 640 -> 220 -> 600 bounce.
+            let skip_fit = start_changed || (!state.has_server && state.starting && state.failure.is_none())
+            let resized_window = false
+            if !skip_fit {
+                if r.find_slot(ui.app.MAIN) is .Some(slot_ix) {
+                    if r.take_slot(slot_ix) is .Some(slot) {
+                        if slot.session.scene.rect_of(page_content_id()) is .Some(page_rect) {
+                            if page_rect.h > 1.0f32 {
+                                let vis_h: Option<f32> = if slot.sh.window_display() is .Some(dm) {
+                                    let vr = dm.visible_rect()
+                                    if vr.h > 0.0f32 { .Some(vr.h) } else { .None }
+                                } else {
+                                    .None
+                                }
+                                let target_h = compute_fitted_window_height(page_rect.h, vis_h)
+                                if target_h != last_fitted_h {
+                                    let vp = slot.session.scene.vp()
+                                    let cur_w = if vp.w >= MIN_WINDOW_W { (vp.w + 0.5f32).to_u32() } else { DEFAULT_WINDOW_W.to_u32() }
+                                    let cur_h = (vp.h + 0.5f32).to_u32()
+                                    last_fitted_h = target_h
+                                    if target_h != cur_h {
+                                        let wf = cur_w.to_f64().to_f32()
+                                        let hf = target_h.to_f64().to_f32()
+                                        slot.sh.set_logical_size(cur_w, target_h)
+                                        apply_scene_resize(mut slot.session.scene, mut state, wf, hf)
+                                        slot.session.invalidate()
+                                        resized_window = true
+                                    }
+                                }
+                            }
                         }
+                        r.restore_slot(slot_ix, move slot)
                     }
                 }
             }
-            code
+            if resized_window {
+                r.wake_now()
+            }
+
+            let now_ns = std.sys.Clock.now()
+            let should_poll = start_changed || now_ns >= last_poll_ns + POLL_INTERVAL_NS
+            if should_poll {
+                last_poll_ns = now_ns
+                let prev_dark = state.dark
+                let prev_snap = state.snapshot.clone()
+                let prev_fail = state.failure.clone()
+                let prev_pair_len = state.pairings.len()
+                let was_copied = state.now_ns < state.copied_until_ns
+
+                state.dark = minimoon.platform_is_dark_mode()
+                state.now_ns = now_ns
+                if handle_slot is .Some(h) {
+                    refresh_state(mut state, h)
+                }
+
+                let is_copied = state.now_ns < state.copied_until_ns
+                let changed = start_changed
+                    || state.dark != prev_dark
+                    || state.snapshot != prev_snap
+                    || state.failure != prev_fail
+                    || state.pairings.len() != prev_pair_len
+                    || !state.pairings.is_empty()
+                    || was_copied != is_copied
+                if changed {
+                    r.invalidate(ui.app.MAIN)
+                }
+            }
         }
     }
+    code
 }
 
 priv fn handle_message(
     mut s: AppState,
     move msg: Msg,
-    mut cmds: ui.Cmds<Msg>,
-    handle: minimoon.ServerHandle,
+    srv_opts: minimoon.ServerOptions,
+    start_req_ch: std.sync.Channel<minimoon.ServerOptions>,
+    mut handle_slot: Option<minimoon.ServerHandle>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, minimoon.PlatformSys, ui.desktop.Host } {
     s.now_ns = std.sys.Clock.now()
-    s.now_unix_secs = wall_unix_secs()
 
     match move msg {
-        .Tick => {
-            refresh_state(mut s, handle)
-            cmds.after(std.time.Duration { ns: 500_000_000 }, .Tick)
+        .ToggleDetails => {
+            s.details_open = !s.details_open
+        }
+        .DismissNotice => {
+            s.notice = .None
+        }
+        .ToggleMenu(key) => {
+            if s.expanded_menu == .Some(key.clone()) {
+                s.expanded_menu = .None
+            } else {
+                s.expanded_menu = .Some(key)
+            }
+        }
+        .ShowDataFolder => {
+            s.expanded_menu = .None
+            let _ = ui.desktop.reveal_file(s.snapshot.data_dir) catch {
+                e => s.set_notice("Couldn't reveal data folder: $e")
+            }
+        }
+        .RetryStartOrResume => {
+            if s.starting { return }
+            s.notice = .None
+            if handle_slot is .Some(h) {
+                // Keep s.failure visible with "Starting…" until bind succeeds (snap.address.is_some())
+                // or fails again (snap.bind_error.is_some()), preventing false "Sharing" / height bounce.
+                s.starting = true
+                h.set_paused(false)
+                refresh_state(mut s, h)
+            } else {
+                request_async_start(srv_opts, start_req_ch, mut s)
+            }
         }
         .CopyAddress => {
             if s.snapshot.address is .Some(addr) {
                 if copy_to_clipboard(addr) {
-                    s.show_toast("Copied $addr", .Info)
+                    s.copied_until_ns = s.now_ns + 2_000_000_000u64
                 } else {
-                    s.show_toast("Couldn't copy address to clipboard", .Error)
+                    s.set_notice("Couldn't copy address to clipboard")
                 }
             }
         }
         .TogglePause => {
-            let next = !handle.is_paused()
-            handle.set_paused(next)
-            refresh_state(mut s, handle)
-            s.show_toast(if next { "Sharing paused" } else { "Sharing resumed" }, .Info)
+            if handle_slot is .Some(h) {
+                let next = !h.is_paused()
+                if !next {
+                    s.starting = true
+                }
+                h.set_paused(next)
+                refresh_state(mut s, h)
+            }
         }
         .AddFolder => {
+            let .Some(h) = handle_slot else { return }
             let opts = ui.desktop.OpenFileOptions {
                 title: .Some("Choose a folder to share")
                 prompt: .Some("Share Folder")
@@ -229,29 +442,22 @@ priv fn handle_message(
             }
             let picked = ui.desktop.open_files(opts) catch {
                 e => {
-                    s.show_toast("Couldn't open folder picker: $e", .Error)
+                    s.set_notice("Couldn't open folder picker: $e")
                     return
                 }
             }
             if picked is .Some(paths) {
                 for p in paths {
-                    match try handle.library().add_shared_folder(p, .None) {
-                        .Ok(_) => s.show_toast("Added folder", .Info)
-                        .Err(e) => s.show_toast(e.message, .Error)
+                    match try h.library().add_shared_folder(p, .None) {
+                        .Ok(_) => s.notice = .None
+                        .Err(e) => s.set_notice(e.message)
                     }
                 }
-                refresh_state(mut s, handle)
-            }
-        }
-        .ToggleFolderActions(id) => {
-            if s.expanded_actions_id == .Some(id.clone()) {
-                s.expanded_actions_id = .None
-            } else {
-                s.expanded_actions_id = .Some(id)
+                refresh_state(mut s, h)
             }
         }
         .BeginRename(id) => {
-            s.expanded_actions_id = .None
+            s.expanded_menu = .None
             for f in s.snapshot.folders {
                 if f.id == id {
                     s.renaming_id = .Some(id.clone())
@@ -264,19 +470,20 @@ priv fn handle_message(
             s.rename_draft = text
         }
         .CommitRename => {
+            let .Some(h) = handle_slot else { return }
             if s.renaming_id is .Some(id) {
                 let trimmed = s.rename_draft.trim()
                 if trimmed.is_empty() {
-                    s.show_toast("Folder name can't be empty", .Error)
+                    s.set_notice("Folder name can't be empty")
                 } else {
-                    match try handle.library().rename_shared_folder(id, trimmed) {
+                    match try h.library().rename_shared_folder(id, trimmed) {
                         .Ok(()) => {
                             s.renaming_id = .None
                             s.rename_draft = ""
-                            refresh_state(mut s, handle)
-                            s.show_toast("Renamed folder to \"$trimmed\"", .Info)
+                            s.notice = .None
+                            refresh_state(mut s, h)
                         }
-                        .Err(e) => s.show_toast(e.message, .Error)
+                        .Err(e) => s.set_notice(e.message)
                     }
                 }
             }
@@ -286,124 +493,128 @@ priv fn handle_message(
             s.rename_draft = ""
         }
         .RescanFolder(id) => {
-            s.expanded_actions_id = .None
-            handle.library().rescan(.Some(id))
-            refresh_state(mut s, handle)
-            s.show_toast("Rescanning folder…", .Info)
+            s.expanded_menu = .None
+            if handle_slot is .Some(h) {
+                h.library().rescan(.Some(id))
+                refresh_state(mut s, h)
+            }
         }
         .OpenFolder(path) => {
-            s.expanded_actions_id = .None
+            s.expanded_menu = .None
             let _ = ui.desktop.reveal_file(path) catch {
-                e => s.show_toast("Couldn't reveal folder: $e", .Error)
+                e => s.set_notice("Couldn't reveal folder: $e")
             }
         }
         .AskRemoveFolder { id, name } => {
-            s.expanded_actions_id = .None
+            s.expanded_menu = .None
             s.confirm = .Some(.StopSharing { id, name })
         }
         .ToggleErrors(id) => {
-            if s.expanded_errors.contains(id) {
-                let _ = s.expanded_errors.remove(id)
+            if s.expanded_errors == .Some(id.clone()) {
+                s.expanded_errors = .None
             } else {
-                let _ = s.expanded_errors.insert(id)
+                s.expanded_errors = .Some(id)
             }
         }
         .ToggleAuth => {
+            let .Some(h) = handle_slot else { return }
             let next_mode: minimoon.AuthMode = if s.snapshot.auth == .Pairing { .None } else { .Pairing }
-            match try handle.set_auth_mode(next_mode) {
+            match try h.set_auth_mode(next_mode) {
                 .Ok(()) => {
-                    refresh_state(mut s, handle)
-                    s.show_toast(
-                        if next_mode == .Pairing { "Pairing code required for new devices" } else { "Open to this network" },
-                        .Info,
-                    )
+                    s.notice = .None
+                    refresh_state(mut s, h)
                 }
-                .Err(e) => s.show_toast(e.message, .Error)
+                .Err(e) => s.set_notice(e.message)
             }
         }
         .AskRevokeDevice { client_id, name } => {
+            s.expanded_menu = .None
             s.confirm = .Some(.RevokeDevice { client_id, name })
+        }
+        .BeginEditName => {
+            s.name_draft = (s.snapshot.custom_name ?? "").clone()
+            s.editing_name = true
         }
         .EditServerName(text) => {
             s.name_draft = text
-            s.name_dirty = true
         }
         .SaveServerName => {
+            let .Some(h) = handle_slot else { return }
             let trimmed = s.name_draft.trim()
             let new_name: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed) }
-            match try handle.set_name(new_name) {
+            match try h.set_name(new_name) {
                 .Ok(()) => {
-                    s.name_dirty = false
-                    refresh_state(mut s, handle)
-                    s.show_toast("Server name updated", .Info)
+                    s.editing_name = false
+                    s.notice = .None
+                    refresh_state(mut s, h)
                 }
-                .Err(e) => s.show_toast(e.message, .Error)
+                .Err(e) => s.set_notice(e.message)
             }
         }
+        .CancelEditName => {
+            s.editing_name = false
+            s.name_draft = (s.snapshot.custom_name ?? "").clone()
+        }
         .ToggleKeepAwake => {
+            let .Some(h) = handle_slot else { return }
             let next = !s.snapshot.keep_awake
-            match try handle.set_keep_awake(next) {
+            match try h.set_keep_awake(next) {
                 .Ok(()) => {
-                    refresh_state(mut s, handle)
-                    s.show_toast(
-                        if next { "Computer will stay awake while app is open" } else { "Computer can sleep when idle" },
-                        .Info,
-                    )
+                    s.notice = .None
+                    refresh_state(mut s, h)
                 }
-                .Err(e) => s.show_toast(e.message, .Error)
+                .Err(e) => s.set_notice(e.message)
             }
         }
         .RescanAll => {
-            handle.library().rescan(.None)
-            refresh_state(mut s, handle)
-            s.show_toast("Rescanning all folders…", .Info)
+            if handle_slot is .Some(h) {
+                h.library().rescan(.None)
+                refresh_state(mut s, h)
+            }
         }
         .AskReindexAll => {
+            s.expanded_menu = .None
             s.confirm = .Some(.ReindexAll)
-        }
-        .ShowDataFolder => {
-            let _ = ui.desktop.reveal_file(s.snapshot.data_dir) catch {
-                e => s.show_toast("Couldn't reveal data folder: $e", .Error)
-            }
         }
         .DismissPairing(id) => {
             s.dismiss_pairing(id)
         }
         .ConfirmYes => {
+            let .Some(h) = handle_slot else {
+                s.confirm = .None
+                return
+            }
             let kind = std.mem.take(mut s.confirm)
             if kind is .Some(k) {
                 match move k {
-                    .StopSharing { id, name } => {
-                        match try handle.library().remove_shared_folder(id) {
+                    .StopSharing { id, name: _ } => {
+                        match try h.library().remove_shared_folder(id) {
                             .Ok(()) => {
-                                refresh_state(mut s, handle)
-                                s.show_toast("Stopped sharing \"$name\"", .Info)
+                                s.notice = .None
+                                refresh_state(mut s, h)
                             }
-                            .Err(e) => s.show_toast(e.message, .Error)
+                            .Err(e) => s.set_notice(e.message)
                         }
                     }
-                    .RevokeDevice { client_id, name } => {
-                        match try handle.revoke_device(client_id) {
+                    .RevokeDevice { client_id, name: _ } => {
+                        match try h.revoke_device(client_id) {
                             .Ok(()) => {
-                                refresh_state(mut s, handle)
-                                s.show_toast("Revoked \"$name\"", .Info)
+                                s.notice = .None
+                                refresh_state(mut s, h)
                             }
-                            .Err(e) => s.show_toast(e.message, .Error)
+                            .Err(e) => s.set_notice(e.message)
                         }
                     }
                     .ReindexAll => {
-                        handle.library().reindex_everything()
-                        refresh_state(mut s, handle)
-                        s.show_toast("Reindexing all files…", .Info)
+                        h.library().reindex_everything()
+                        s.notice = .None
+                        refresh_state(mut s, h)
                     }
                 }
             }
         }
         .ConfirmNo => {
             s.confirm = .None
-        }
-        .DismissToast => {
-            s.toast = .None
         }
     }
 }

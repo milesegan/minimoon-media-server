@@ -1,6 +1,11 @@
 namespace minimoon.app
 
-// Crisp GPU-drawn vector icons & tinted icon chips for MiniMoon Media Server.
+// GPU-drawn vector artwork and icons for MiniMoon's twilight/dawn desktop UI:
+// full-bleed sky gradient, stars, 3 layered mountain ridges, glowing crescent moon + sparkle,
+// 3D purple gradient folder icon, circular countdown ring, equalizer meter, and UI glyphs.
+
+priv const PI_F32: f32 = 3.14159265f32
+priv const TWO_PI_F32: f32 = 6.28318530f32
 
 priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
     ui.canvas.Pt { x, y }
@@ -17,128 +22,383 @@ priv fn draw_rect_outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, 
     c.line(pt(x, y + h), pt(x, y), st)
 }
 
-/// The cream crescent moon emblem in the header band (34×34 pt).
-pub fn draw_moon_emblem(mut v: ui.View<Msg>) {
-    v.stack("moon-mark", ui.Box {
-        w: .Fixed { pt: 34.0 }
-        h: .Fixed { pt: 34.0 }
-        style: v.style(ui.Style { corners: .Circle, clip_children: true })
-    }) { mut v =>
-        v.rect("moon-disc", ui.Box {
-            w: .Fixed { pt: 34.0 }
-            h: .Fixed { pt: 34.0 }
-            style: v.style(ui.Style { bg: .Some(color_moon()), corners: .Circle })
-        })
-        // Cutout circle matching the band gradient midpoint, shifted upper-right for an elegant crescent
-        v.col("moon-cut-wrap", ui.Box {
-            w: .Fill
-            h: .Fill
-            pad: ui.Insets { left: 11.0, top: 0.0, right: 0.0, bottom: 9.0 }
-        }) { mut v =>
-            v.rect("moon-cut", ui.Box {
-                w: .Fixed { pt: 26.0 }
-                h: .Fixed { pt: 26.0 }
-                style: v.style(ui.Style { bg: .Some(color_navy_top()), corners: .Circle })
-            })
+priv fn draw_quad_vgrad(
+    mut c: ui.canvas.Ctx,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    top: ui.Color,
+    bot: ui.Color,
+) {
+    c.tri(pt(x0, y0), pt(x1, y0), pt(x1, y1), top, top, bot, 0u32)
+    c.tri(pt(x0, y0), pt(x1, y1), pt(x0, y1), top, bot, bot, 0u32)
+}
+
+/// Evaluates a smooth cosine-interpolated ridge profile from normalized `(x, y)` control knots
+/// in the `780 × 166` reference coordinate space.
+priv fn eval_ridge(u: f32, knots: [(f32, f32)]) -> f32 {
+    if knots.is_empty() { return 166.0 }
+    if u <= knots[0].0 { return knots[0].1 }
+    let last = knots.len() - 1
+    if u >= knots[last].0 { return knots[last].1 }
+    for i in 0..last {
+        let (x0, y0) = knots[i]
+        let (x1, y1) = knots[i + 1]
+        if u >= x0 && u <= x1 {
+            let span = x1 - x0
+            if span <= 0.0001f32 { return y0 }
+            let t = (u - x0) / span
+            // Smoothstep (3t^2 - 2t^3) gives gentle rolling mountain contours without overshoot
+            let s = t * t * (3.0f32 - 2.0f32 * t)
+            return y0 + (y1 - y0) * s
+        }
+    }
+    knots[last].1
+}
+
+priv fn draw_ridge_band(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    sy: f32,
+    knots: [(f32, f32)],
+    top_col: ui.Color,
+    bot_col: ui.Color,
+    segs: u64,
+) {
+    let n_f = segs.to_f64().to_f32()
+    for i in 0..segs {
+        let u0 = i.to_f64().to_f32() / n_f
+        let u1 = (i + 1).to_f64().to_f32() / n_f
+        let x0 = u0 * w
+        let x1 = u1 * w
+        let y0 = eval_ridge(u0, knots) * sy
+        let y1 = eval_ridge(u1, knots) * sy
+        c.tri(pt(x0, y0), pt(x1, y1), pt(x1, h), top_col, top_col, bot_col, 0u32)
+        c.tri(pt(x0, y0), pt(x1, h), pt(x0, h), top_col, bot_col, bot_col, 0u32)
+    }
+}
+
+priv fn draw_star_dot(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, col: ui.Color) {
+    c.tri_solid(pt(cx, cy - r), pt(cx + r, cy), pt(cx, cy + r), col, 0u32)
+    c.tri_solid(pt(cx, cy - r), pt(cx, cy + r), pt(cx - r, cy), col, 0u32)
+}
+
+/// Full-bleed twilight/dawn sky gradient + stars + 3 layered mountain ridges.
+pub fn draw_sky_backdrop(width: f32, sky_h: f32, p: Palette, mut v: ui.View<Msg>) {
+    let w = if width > 100.0f32 { width } else { 780.0f32 }
+    let h = if sky_h > 120.0f32 { sky_h } else { 176.0f32 }
+    let sy = h / 166.0f32
+
+    v.stack("sky-art", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        // Layer 1: 3-stop sky gradient + 7 stars (6 + 14 = 20 triangles)
+        v.canvas_static("sky-grad", ui.Size { w, h }) { mut c =>
+            let y_mid = h * 0.35f32
+            let y_hor = h * 0.58f32
+            draw_quad_vgrad(mut c, 0.0, 0.0, w, y_mid, p.zenith, p.sky_mid)
+            draw_quad_vgrad(mut c, 0.0, y_mid, w, y_hor, p.sky_mid, p.sky_horizon)
+            draw_quad_vgrad(mut c, 0.0, y_hor, w, h, p.sky_horizon, p.sky_horizon)
+
+            let sx = w / 780.0f32
+            draw_star_dot(mut c, 241.0f32 * sx, 35.0f32 * sy, 1.0, p.star)
+            draw_star_dot(mut c, 257.0f32 * sx, 47.0f32 * sy, 0.9, p.star)
+            draw_star_dot(mut c, 292.0f32 * sx, 15.0f32 * sy, 1.1, p.star)
+            draw_star_dot(mut c, 360.0f32 * sx, 30.0f32 * sy, 1.1, p.star)
+            draw_star_dot(mut c, 436.0f32 * sx, 18.0f32 * sy, 1.0, p.star)
+            draw_star_dot(mut c, 450.0f32 * sx, 56.0f32 * sy, 1.1, p.star)
+            draw_star_dot(mut c, 615.0f32 * sx, 9.0f32 * sy, 1.1, p.star)
+        }
+
+        // Layer 2: 3 layered rolling mountain ridges (18 segs × 2 tris × 3 = 108 triangles < 128)
+        v.canvas_static("sky-ridges", ui.Size { w, h }) { mut c =>
+            let far_knots: [(f32, f32); 9] = [
+                (0.00, 97.0), (0.06, 100.0), (0.12, 89.0), (0.22, 98.0),
+                (0.44, 80.0), (0.58, 69.0), (0.72, 101.0), (0.82, 90.0), (1.00, 80.0),
+            ]
+            let mid_knots: [(f32, f32); 9] = [
+                (0.00, 84.0), (0.09, 107.0), (0.22, 96.0), (0.34, 65.0),
+                (0.46, 80.0), (0.58, 72.0), (0.68, 94.0), (0.85, 103.0), (1.00, 94.0),
+            ]
+            let near_knots: [(f32, f32); 9] = [
+                (0.00, 84.0), (0.06, 95.0), (0.14, 93.0), (0.22, 114.0),
+                (0.31, 96.0), (0.51, 111.0), (0.63, 102.0), (0.83, 126.0), (1.00, 108.0),
+            ]
+            draw_ridge_band(mut c, w, h, sy, far_knots, p.ridge_far, p.ridge_near, 18)
+            draw_ridge_band(mut c, w, h, sy, mid_knots, p.ridge_mid, p.ridge_near, 18)
+            draw_ridge_band(mut c, w, h, sy, near_knots, p.ridge_near, p.bg, 18)
         }
     }
 }
 
-/// Small 13×13 overlapping-squares copy icon beside the server address.
+/// Fast cosine/sine approximation (Chebyshev/Bhaskara-free Taylor reduced to [-pi, pi]) for GPU artwork.
+priv fn cos_approx(rad: f32) -> f32 {
+    let x = rad
+    while x > PI_F32 { x -= TWO_PI_F32 }
+    while x < -PI_F32 { x += TWO_PI_F32 }
+    let x2 = x * x
+    // 6th-order polynomial accurate to < 0.001 over [-pi/2, pi/2], mirrored outside
+    if x > PI_F32 * 0.5f32 {
+        let u = PI_F32 - x
+        let u2 = u * u
+        -(1.0f32 - u2 * (0.5f32 - u2 * (0.04166667f32 - u2 * 0.00138889f32)))
+    } else if x < -PI_F32 * 0.5f32 {
+        let u = PI_F32 + x
+        let u2 = u * u
+        -(1.0f32 - u2 * (0.5f32 - u2 * (0.04166667f32 - u2 * 0.00138889f32)))
+    } else {
+        1.0f32 - x2 * (0.5f32 - x2 * (0.04166667f32 - x2 * 0.00138889f32))
+    }
+}
+
+priv fn sin_approx(rad: f32) -> f32 {
+    cos_approx(rad - PI_F32 * 0.5f32)
+}
+
+/// Glowing radial-halo crescent moon and 4-point sparkle star (`92 × 64` visual box).
+pub fn draw_moon_artwork(p: Palette, mut v: ui.View<Msg>) {
+    let w: f32 = 92.0
+    let h: f32 = 64.0
+    let cx: f32 = 44.0
+    let cy: f32 = 34.0
+
+    v.stack("moon-art", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        // Layer 1: soft two-ring radial glow halo (16 × 3 = 48 tris)
+        v.canvas_static("moon-halo", ui.Size { w, h }) { mut c =>
+            let c0 = with_alpha(p.moon_glow, if p.dark { 0.58 } else { 0.65 })
+            let c1 = with_alpha(p.moon_glow, if p.dark { 0.16 } else { 0.22 })
+            let c2 = with_alpha(p.moon_glow, 0.0)
+            let r1: f32 = 20.0
+            let r2: f32 = 38.0
+            let segs: u64 = 16
+            for i in 0..segs {
+                let a0 = (i.to_f64().to_f32() / 16.0f32) * TWO_PI_F32
+                let a1 = ((i + 1).to_f64().to_f32() / 16.0f32) * TWO_PI_F32
+                let p0i = pt(cx + r1 * cos_approx(a0), cy + r1 * sin_approx(a0))
+                let p1i = pt(cx + r1 * cos_approx(a1), cy + r1 * sin_approx(a1))
+                let p0o = pt(cx + r2 * cos_approx(a0), cy + r2 * sin_approx(a0))
+                let p1o = pt(cx + r2 * cos_approx(a1), cy + r2 * sin_approx(a1))
+                c.tri(pt(cx, cy), p0i, p1i, c0, c1, c1, 0u32)
+                c.tri(p0i, p0o, p1o, c1, c2, c2, 0u32)
+                c.tri(p0i, p1o, p1i, c1, c2, c1, 0u32)
+            }
+        }
+
+        // Layer 2: crisp crescent moon + 4-point sparkle star (48 + 8 = 56 tris)
+        v.canvas_static("moon-crescent", ui.Size { w, h }) { mut c =>
+            // Outer arc from -1.05 rad (top horn) around left/bottom to +0.85 rad (bottom horn)
+            // Inner concave arc connects the two horns along an offset circle
+            let ocx: f32 = 46.0
+            let ocy: f32 = 34.0
+            let orad: f32 = 18.5
+            let icx: f32 = 55.0
+            let icy: f32 = 28.0
+            let irad: f32 = 16.5
+
+            // Sample crescent strip with 22 quads (44 tris)
+            let o_start: f32 = -1.18f32
+            let o_end: f32 = -5.42f32 // sweep counter-clockwise around the left side
+            let i_start: f32 = -1.85f32
+            let i_end: f32 = -4.25f32
+            let steps: u64 = 22
+            for i in 0..steps {
+                let t0 = i.to_f64().to_f32() / 22.0f32
+                let t1 = (i + 1).to_f64().to_f32() / 22.0f32
+                let oa0 = o_start + (o_end - o_start) * t0
+                let oa1 = o_start + (o_end - o_start) * t1
+                let ia0 = i_start + (i_end - i_start) * t0
+                let ia1 = i_start + (i_end - i_start) * t1
+                let o0 = pt(ocx + orad * cos_approx(oa0), ocy + orad * sin_approx(oa0))
+                let o1 = pt(ocx + orad * cos_approx(oa1), ocy + orad * sin_approx(oa1))
+                let in0 = pt(icx + irad * cos_approx(ia0), icy + irad * sin_approx(ia0))
+                let in1 = pt(icx + irad * cos_approx(ia1), icy + irad * sin_approx(ia1))
+                c.tri_solid(o0, o1, in1, p.moon_fill, 0u32)
+                c.tri_solid(o0, in1, in0, p.moon_fill, 0u32)
+            }
+
+            // 4-point sparkle star at upper right of crescent
+            let sx: f32 = 72.0
+            let sy: f32 = 18.0
+            let outer: f32 = 5.5
+            let inner: f32 = 1.4
+            let col = p.moon_fill
+            c.tri_solid(pt(sx, sy - outer), pt(sx + inner, sy - inner), pt(sx, sy), col, 0u32)
+            c.tri_solid(pt(sx, sy - outer), pt(sx, sy), pt(sx - inner, sy - inner), col, 0u32)
+            c.tri_solid(pt(sx + outer, sy), pt(sx + inner, sy + inner), pt(sx, sy), col, 0u32)
+            c.tri_solid(pt(sx + outer, sy), pt(sx, sy), pt(sx + inner, sy - inner), col, 0u32)
+            c.tri_solid(pt(sx, sy + outer), pt(sx - inner, sy + inner), pt(sx, sy), col, 0u32)
+            c.tri_solid(pt(sx, sy + outer), pt(sx, sy), pt(sx + inner, sy + inner), col, 0u32)
+            c.tri_solid(pt(sx - outer, sy), pt(sx - inner, sy - inner), pt(sx, sy), col, 0u32)
+            c.tri_solid(pt(sx - outer, sy), pt(sx, sy), pt(sx - inner, sy + inner), col, 0u32)
+        }
+    }
+}
+
+/// 32×32 3D purple gradient folder icon matching MiniMoon's artwork.
+pub fn draw_folder_icon(key: str, offline: bool, mut v: ui.View<Msg>) {
+    let tab_col = if offline { ui.Color.from_rgb(0x9a98b0u32, 0.7) } else { ui.Color.from_rgb(0xb9b5ffu32, 1.0) }
+    let face_top = if offline { ui.Color.from_rgb(0x88869eu32, 0.7) } else { ui.Color.from_rgb(0x9995ffu32, 1.0) }
+    let face_bot = if offline { ui.Color.from_rgb(0x6d6b82u32, 0.7) } else { ui.Color.from_rgb(0x7166ffu32, 1.0) }
+
+    v.canvas_static(key, ui.Size { w: 32.0, h: 32.0 }) { mut c =>
+        // Back folder tab
+        c.tri_solid(pt(2.5, 6.0), pt(12.0, 6.0), pt(15.5, 9.5), tab_col, 0u32)
+        c.tri_solid(pt(2.5, 6.0), pt(15.5, 9.5), pt(2.5, 11.5), tab_col, 0u32)
+        c.tri_solid(pt(2.5, 9.0), pt(29.5, 9.0), pt(29.5, 14.0), tab_col, 0u32)
+        c.tri_solid(pt(2.5, 9.0), pt(29.5, 14.0), pt(2.5, 14.0), tab_col, 0u32)
+        // Front face with gradient
+        draw_quad_vgrad(mut c, 2.5, 11.5, 29.5, 26.5, face_top, face_bot)
+        // Subtle top highlight bevel
+        c.line(pt(3.0, 11.8), pt(29.0, 11.8), stroke(ui.Color.from_rgb(0xffffffu32, 0.25), 1.0))
+    }
+}
+
+/// 22×22 circular countdown timer ring for active pairing requests.
+pub fn draw_timer_ring(key: str, fraction: f32, p: Palette, mut v: ui.View<Msg>) {
+    let clamped = if fraction < 0.0f32 { 0.0f32 } else if fraction > 1.0f32 { 1.0f32 } else { fraction }
+    let track = with_alpha(p.timer_ring, 0.24)
+    let active = p.timer_ring
+    v.canvas_static(key, ui.Size { w: 22.0, h: 22.0 }) { mut c =>
+        let center = pt(11.0, 11.0)
+        c.ring(center, 8.5, 0.0, TWO_PI_F32, 1.0, stroke(track, 2.6))
+        if clamped > 0.01f32 {
+            let a0 = -PI_F32 * 0.5f32
+            let a1 = a0 + clamped * TWO_PI_F32
+            c.ring(center, 8.5, a0, a1, 1.0, stroke(active, 2.6))
+        }
+    }
+}
+
+/// 18×18 equalizer stream meter icon beside "Playing now".
+pub fn draw_meter_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+        let st = stroke(ink, 2.4)
+        c.line(pt(4.0, 14.5), pt(4.0, 8.0), st)
+        c.line(pt(9.0, 14.5), pt(9.0, 3.5), st)
+        c.line(pt(14.0, 14.5), pt(14.0, 6.0), st)
+    }
+}
+
+/// Overlapping-squares copy icon beside the server address.
 pub fn draw_copy_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
-    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+    v.canvas_static(key, ui.Size { w: 15.0, h: 15.0 }) { mut c =>
         let st = stroke(ink, 1.5)
-        // Front square (bottom-right)
-        draw_rect_outline(mut c, 5.0, 5.0, 7.0, 7.0, st)
-        // Back square (top-left L-bracket)
-        c.line(pt(2.0, 9.0), pt(2.0, 2.0), st)
-        c.line(pt(2.0, 2.0), pt(9.0, 2.0), st)
+        draw_rect_outline(mut c, 5.2, 5.2, 7.2, 7.2, st)
+        c.line(pt(2.4, 9.6), pt(2.4, 2.4), st)
+        c.line(pt(2.4, 2.4), pt(9.6, 2.4), st)
     }
 }
 
-/// 32×32 (or 44×44) squircle icon chip containing a crisp vector folder or external-drive icon.
-priv fn draw_folder_chip(key: str, removable: bool, offline: bool, large: bool, mut v: ui.View<Msg>) {
-    let chip_bg = if offline { color_chip_bg() } else { color_accent_tint() }
-    let ink = if offline { color_muted() } else { color_accent() }
-    let box_pt: f32 = if large { 44.0 } else { 32.0 }
-    let rad: f32 = if large { 11.0 } else { 8.0 }
-    let icon_pt: f32 = if large { 22.0 } else { 18.0 }
+/// Checkmark icon shown briefly after copying the address.
+pub fn draw_check_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 15.0, h: 15.0 }) { mut c =>
+        let st = stroke(ink, 1.8)
+        c.line(pt(2.5, 8.0), pt(6.0, 11.5), st)
+        c.line(pt(6.0, 11.5), pt(12.5, 4.0), st)
+    }
+}
 
-    let chip_st = v.style(ui.Style { bg: .Some(chip_bg), radius: rad, corners: .Squircle })
-    v.col(key, ui.Box {
-        w: .Fixed { pt: box_pt }
-        h: .Fixed { pt: box_pt }
-        align: .Center
-        justify: .Center
-        style: chip_st
-    }) { mut v =>
-        v.canvas_static("glyph", ui.Size { w: icon_pt, h: icon_pt }) { mut c =>
-            let s = icon_pt / 18.0f32
-            let st = stroke(ink, 1.65f32 * s)
-            if removable {
-                // External / removable drive: rounded enclosure + drive slot + activity dot
-                draw_rect_outline(mut c, 2.0f32 * s, 5.0f32 * s, 14.0f32 * s, 8.5f32 * s, st)
-                c.line(pt(2.0f32 * s, 10.5f32 * s), pt(16.0f32 * s, 10.5f32 * s), stroke(ink, 1.2f32 * s))
-                // Small status indicator pip on right
-                c.line(pt(12.8f32 * s, 12.0f32 * s), pt(14.2f32 * s, 12.0f32 * s), stroke(ink, 1.8f32 * s))
-                // Subtle cable / eject caret above
-                c.tri_solid(pt(9.0f32 * s, 1.6f32 * s), pt(6.5f32 * s, 3.8f32 * s), pt(11.5f32 * s, 3.8f32 * s), ink, 0u32)
-            } else {
-                // Classic folder silhouette with top-left tab
-                c.line(pt(2.0f32 * s, 4.0f32 * s), pt(7.2f32 * s, 4.0f32 * s), st)
-                c.line(pt(7.2f32 * s, 4.0f32 * s), pt(8.8f32 * s, 6.0f32 * s), st)
-                c.line(pt(8.8f32 * s, 6.0f32 * s), pt(16.0f32 * s, 6.0f32 * s), st)
-                c.line(pt(16.0f32 * s, 6.0f32 * s), pt(16.0f32 * s, 14.2f32 * s), st)
-                c.line(pt(16.0f32 * s, 14.2f32 * s), pt(2.0f32 * s, 14.2f32 * s), st)
-                c.line(pt(2.0f32 * s, 14.2f32 * s), pt(2.0f32 * s, 4.0f32 * s), st)
-            }
+/// Pause / Play icon inside the header sharing pill button.
+pub fn draw_pause_play_icon(key: str, paused: bool, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        if paused {
+            c.tri_solid(pt(4.0, 2.5), pt(11.8, 7.0), pt(4.0, 11.5), ink, 0u32)
+        } else {
+            let st = stroke(ink, 2.2)
+            c.line(pt(4.8, 2.8), pt(4.8, 11.2), st)
+            c.line(pt(9.6, 2.8), pt(9.6, 11.2), st)
         }
     }
 }
 
-/// 32×32 neutral squircle icon chip for a paired device, tailored by platform (phone / tablet / TV / laptop).
-pub fn draw_device_chip(key: str, platform: str, mut v: ui.View<Msg>) {
-    let chip_st = v.style(ui.Style { bg: .Some(color_chip_bg()), radius: 8.0, corners: .Squircle })
-    let ink = color_chip_text()
+/// Small `+` glyph for `+ Add Folder…`.
+pub fn draw_plus_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let st = stroke(ink, 1.7)
+        c.line(pt(7.0, 2.5), pt(7.0, 11.5), st)
+        c.line(pt(2.5, 7.0), pt(11.5, 7.0), st)
+    }
+}
+
+/// Pencil edit glyph next to the inline server name.
+pub fn draw_edit_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 15.0, h: 15.0 }) { mut c =>
+        let st = stroke(ink, 1.45)
+        c.line(pt(3.0, 12.0), pt(10.8, 4.2), st)
+        c.line(pt(9.2, 2.8), pt(12.2, 5.8), st)
+        c.line(pt(2.5, 12.5), pt(5.2, 12.0), st)
+        c.line(pt(2.5, 12.5), pt(3.0, 9.8), st)
+    }
+}
+
+/// Circular refresh icon for `Rescan all folders`.
+pub fn draw_refresh_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 15.0, h: 15.0 }) { mut c =>
+        let st = stroke(ink, 1.5)
+        c.ring(pt(7.5, 7.5), 4.8, -0.35, 4.85, 1.0, st)
+        c.line(pt(10.2, 2.4), pt(12.2, 5.2), st)
+        c.line(pt(12.2, 5.2), pt(9.0, 5.6), st)
+    }
+}
+
+/// Small downward chevron for `More ⌄`.
+pub fn draw_chevron_down_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+        let st = stroke(ink, 1.55)
+        c.line(pt(3.0, 5.0), pt(6.5, 8.6), st)
+        c.line(pt(6.5, 8.6), pt(10.0, 5.0), st)
+    }
+}
+
+/// Close `×` icon for dismissing pairing strips.
+pub fn draw_close_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let st = stroke(ink, 1.6)
+        c.line(pt(3.5, 3.5), pt(10.5, 10.5), st)
+        c.line(pt(10.5, 3.5), pt(3.5, 10.5), st)
+    }
+}
+
+/// Warning triangle icon inside the failure panel badge.
+pub fn draw_warning_icon(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: 22.0, h: 22.0 }) { mut c =>
+        let st = stroke(ink, 1.8)
+        c.line(pt(11.0, 3.0), pt(19.5, 18.0), st)
+        c.line(pt(19.5, 18.0), pt(2.5, 18.0), st)
+        c.line(pt(2.5, 18.0), pt(11.0, 3.0), st)
+        c.line(pt(11.0, 8.5), pt(11.0, 13.0), st)
+        c.line(pt(11.0, 15.2), pt(11.0, 16.0), stroke(ink, 2.2))
+    }
+}
+
+/// Device outline icon (phone / tablet / TV / laptop), sized for pairing strip (30pt) or devices list (26pt).
+pub fn draw_device_icon(key: str, platform: str, size: f32, ink: ui.Color, mut v: ui.View<Msg>) {
     let plat = minimoon.ascii_lower(platform)
-
-    v.col(key, ui.Box {
-        w: .Fixed { pt: 32.0 }
-        h: .Fixed { pt: 32.0 }
-        align: .Center
-        justify: .Center
-        style: chip_st
-    }) { mut v =>
-        v.canvas_static("dev-glyph", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
-            let st = stroke(ink, 1.6)
-            if plat == "tvos" {
-                // TV screen + stand
-                draw_rect_outline(mut c, 2.0, 3.5, 14.0, 9.5, st)
-                c.line(pt(6.0, 15.2), pt(12.0, 15.2), st)
-            } else if plat == "ipados" {
-                // Tablet rectangle + home indicator
-                draw_rect_outline(mut c, 3.2, 2.2, 11.6, 13.6, st)
-                c.line(pt(7.5, 13.8), pt(10.5, 13.8), stroke(ink, 1.4))
-            } else if plat == "macos" || plat == "windows" || plat == "linux" {
-                // Laptop screen + base
-                draw_rect_outline(mut c, 3.0, 3.5, 12.0, 8.5, st)
-                c.line(pt(1.5, 14.2), pt(16.5, 14.2), st)
-            } else {
-                // Phone (iOS / Android / default)
-                draw_rect_outline(mut c, 5.0, 2.0, 8.0, 14.0, st)
-                c.line(pt(7.8, 14.0), pt(10.2, 14.0), stroke(ink, 1.4))
-            }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let s = size / 24.0f32
+        let st = stroke(ink, 1.8f32 * s)
+        if plat == "tvos" {
+            draw_rect_outline(mut c, 3.0f32 * s, 5.0f32 * s, 18.0f32 * s, 12.0f32 * s, st)
+            c.line(pt(8.0f32 * s, 19.8f32 * s), pt(16.0f32 * s, 19.8f32 * s), st)
+        } else if plat == "ipados" {
+            draw_rect_outline(mut c, 4.5f32 * s, 3.0f32 * s, 15.0f32 * s, 18.0f32 * s, st)
+            c.line(pt(10.0f32 * s, 18.5f32 * s), pt(14.0f32 * s, 18.5f32 * s), stroke(ink, 1.6f32 * s))
+        } else if plat == "macos" || plat == "windows" || plat == "linux" {
+            draw_rect_outline(mut c, 4.0f32 * s, 5.0f32 * s, 16.0f32 * s, 11.0f32 * s, st)
+            c.line(pt(2.0f32 * s, 18.5f32 * s), pt(22.0f32 * s, 18.5f32 * s), st)
+        } else {
+            draw_rect_outline(mut c, 6.5f32 * s, 2.8f32 * s, 11.0f32 * s, 18.4f32 * s, st)
+            c.line(pt(10.2f32 * s, 18.4f32 * s), pt(13.8f32 * s, 18.4f32 * s), stroke(ink, 1.7f32 * s))
         }
     }
 }
 
-/// Three horizontal dots icon for the folder actions toggle button.
-pub fn draw_more_icon(key: str, active: bool, mut v: ui.View<Msg>) {
-    let dot_col = if active { color_text() } else { color_muted() }
-    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
-    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, justify: .Center }) { mut v =>
-        v.rect("m0", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 3.0 }, style: dot_st })
-        v.rect("m1", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 3.0 }, style: dot_st })
-        v.rect("m2", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 3.0 }, style: dot_st })
+/// Three horizontal dots icon for row overflow action menus.
+pub fn draw_more_dots(key: str, ink: ui.Color, mut v: ui.View<Msg>) {
+    let dot_st = v.style(ui.Style { bg: .Some(ink), corners: .Circle })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 3.5, align: .Center, justify: .Center }) { mut v =>
+        v.rect("m0", ui.Box { w: .Fixed { pt: 3.2 }, h: .Fixed { pt: 3.2 }, style: dot_st })
+        v.rect("m1", ui.Box { w: .Fixed { pt: 3.2 }, h: .Fixed { pt: 3.2 }, style: dot_st })
+        v.rect("m2", ui.Box { w: .Fixed { pt: 3.2 }, h: .Fixed { pt: 3.2 }, style: dot_st })
     }
 }

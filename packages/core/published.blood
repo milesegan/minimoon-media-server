@@ -31,6 +31,58 @@ pub fn Representation.plain_bytes(rep: Representation) -> Vec<u8> {
     std.compress.gzip.decompress(rep.gzip, cap) catch { _ => [] }
 }
 
+/// Inflates a gzipped payload in bounded chunks (e.g. 64 KiB) so uncompressed `/v1/index`
+/// responses never materialize the full decompressed JSON in memory.
+pub fn stream_gzip_plain_chunks(
+    gzip: [u8],
+    plain_len: u64,
+    chunk_max: u64,
+    emit: |[u8]| -> bool,
+) -> bool {
+    let step = if chunk_max == 0 { 65536u64 } else { chunk_max }
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options {
+        max_out: plain_len + 64
+    })
+    let out: Vec<u8> = Vec.with_capacity(step)
+    let in_pos: u64 = 0
+    let in_step: u64 = 16384
+    while in_pos < gzip.len() && !dec.is_finished() {
+        let end = std.num.min(in_pos + in_step, gzip.len())
+        let pushed = try dec.push_bounded(gzip[in_pos..end], step, mut out)
+        let .Ok((taken, made0)) = pushed else { return false }
+        let made_any = made0 > 0
+        in_pos += taken
+        if !out.is_empty() {
+            if !emit(out.view_of()) { return false }
+            out.clear()
+        }
+        // Drain any buffered decompressed output before supplying more input
+        loop {
+            let drained = try dec.push_bounded(b"", step, mut out)
+            let .Ok((_, made)) = drained else { return false }
+            if made > 0 { made_any = true }
+            if !out.is_empty() {
+                if !emit(out.view_of()) { return false }
+                out.clear()
+            }
+            if made == 0 { break }
+        }
+        if taken == 0 && !made_any && !dec.is_finished() {
+            return false
+        }
+    }
+    while !dec.is_finished() {
+        let fin = try dec.finish_bounded(step, mut out)
+        let .Ok(made) = fin else { return false }
+        if !out.is_empty() {
+            if !emit(out.view_of()) { return false }
+            out.clear()
+        }
+        if made == 0 { break }
+    }
+    dec.is_finished()
+}
+
 @derive(Eq, Show)
 pub struct IndexViews {
     pub full: Representation
@@ -67,6 +119,9 @@ pub struct Published {
     pub name: str
     pub folders: Vec<PublishedFolder> = []
     pub index: IndexViews
+    /// False while a folder removal or unavailability invalidated the cached index before a
+    /// fresh rebuild from SQLite succeeds.
+    pub index_ready: bool = true
     pub items: Map<str, ServedItem> = Map.new()
     pub auth: AuthState = AuthState {}
 }

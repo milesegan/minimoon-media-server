@@ -168,6 +168,16 @@ priv fn verify_or_create_index(path: str) needs { std.sys.Fs } fails { VerifyErr
             fail .Rebuildable("index schema version mismatch")
         }
     } else {
+        let trows = db.query("SELECT count(*) FROM sqlite_master WHERE type = 'table'") catch {
+            e => {
+                if is_rebuildable_db_err(e) { fail .Rebuildable("index query failed: $e") }
+                fail .Fatal("index query failed: $e")
+            }
+        }
+        let table_count: i64 = if trows.cell(0, 0) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        if table_count > 0 {
+            fail .Rebuildable("incomplete index schema without info table")
+        }
         create_index_schema(mut db) catch { e => fail .Fatal(e.message) }
     }
 }

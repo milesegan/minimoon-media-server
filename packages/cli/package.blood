@@ -1,6 +1,6 @@
 Package {
     name: "minimoon.cli"
-    version: "1.0.7"
+    version: "1.0.8"
     entry: "minimoon.cli.main"
     deps: [
         Dep {

@@ -105,6 +105,18 @@ priv fn wait_until_indexed(handle: ServerHandle, min_items: u64) needs { std.sys
     }
 }
 
+priv fn wait_for_idle(handle: ServerHandle, timeout_ns: u64) -> bool needs { std.sys.Clock } {
+    let waited: u64 = 0
+    while waited < timeout_ns {
+        if handle.library().is_idle() && handle.library().published().index_ready {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        waited += 20_000_000
+    }
+    false
+}
+
 priv fn make_test_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
     let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
     for _ in 0..(w.to_u64() * h.to_u64()) {
@@ -667,6 +679,415 @@ test "server shuts down promptly even with an open idle HTTP/1.1 keep-alive conn
                     assert false
                 }
             }
+        }
+    }
+}
+
+test "unsharing revokes access immediately even when the next SQLite publication fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-unshare-data-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+        let media_dir = std.r#test.TempDir.with_prefix("mmp-unshare-media-")?
+        defer { let _ = try std.r#test.TempDir.close(move media_dir) }
+        let keep_dir = std.r#test.TempDir.with_prefix("mmp-unshare-keep-")?
+        defer { let _ = try std.r#test.TempDir.close(move keep_dir) }
+
+        let flac = std.sys.Fs.read("tests/fixtures/sinewave.flac")?
+        std.sys.Fs.write(media_dir.join("secret.flac")?, flac.clone())?
+        std.sys.Fs.write(keep_dir.join("public.flac")?, flac)?
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+        let fid_secret = handle.library().add_shared_folder(media_dir.path(), .Some("Secret"))?
+        let _fid_keep = handle.library().add_shared_folder(keep_dir.path(), .Some("Public"))?
+        let secret_item_id = item_id(fid_secret, "secret.flac")
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+
+            let port = handle.wait_until_listening(5_000_000_000).unwrap_or(0)
+            assert port > 0
+            assert wait_for_idle(handle, 10_000_000_000)
+
+            // Confirm file is initially served
+            let r_ok = http_request(port, "GET", "/v1/items/$secret_item_id/content", [], [])?
+            assert r_ok.status == 200
+
+            // Break index.sqlite so the next publication rebuild fails
+            let db_path = std.path.join(data_dir.path(), "index.sqlite")
+            let db_backup = std.path.join(data_dir.path(), "index.sqlite.bak")
+            std.sys.Fs.rename(db_path, db_backup)?
+            std.sys.Fs.make_dir_all(db_path)?
+
+            // Unshare Secret folder
+            handle.library().remove_shared_folder(fid_secret)?
+
+            // Even before/despite failed rebuild: content is immediately 404, /v1/index is 503,
+            // and /v1/server omits "index" and omits the unshared folder.
+            let r_404 = http_request(port, "GET", "/v1/items/$secret_item_id/content", [], [])?
+            assert r_404.status == 404
+
+            let r_idx = http_request(port, "GET", "/v1/index", [], [])?
+            assert r_idx.status == 503
+            let idx_body = std.text.from_utf8_slice(r_idx.body)?
+            assert idx_body.contains("index_unavailable")
+
+            let r_srv = http_request(port, "GET", "/v1/server", [], [])?
+            assert r_srv.status == 200
+            let srv_body = std.text.from_utf8_slice(r_srv.body)?
+            assert !srv_body.contains("\"index\"")
+            assert !srv_body.contains(fid_secret)
+
+            // Restore index.sqlite and confirm publication recovers
+            std.sys.Fs.remove(db_path)?
+            std.sys.Fs.rename(db_backup, db_path)?
+            assert wait_for_idle(handle, 10_000_000_000)
+
+            let r_idx2 = http_request(port, "GET", "/v1/index", [], [])?
+            assert r_idx2.status == 200
+            let idx2_body = std.text.from_utf8_slice(r_idx2.body)?
+            assert !idx2_body.contains("secret.flac")
+            assert idx2_body.contains("public.flac")
+        }
+    }
+}
+
+test "port conflict does not touch data_dir and resume recovers on retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-bind-data-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+
+        let ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        let port: u16 = {
+            let occ = std.sys.Net.listen(
+                std.sys.SocketAddr.V4 { ip, port: 0 },
+                std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+            )?
+            defer { std.sys.Net.close_quiet(move occ) }
+            let p = std.sys.Net.local_port(occ)?
+
+            let opts0 = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+            opts0.bind_ip = ip
+            opts0.port = p
+            opts0.advertise = false
+            opts0.library.watch = false
+
+            // 1. Startup port conflict fails with BindError(AddrInUse) and leaves data_dir untouched
+            let failed = try MediaServer.create(opts0)
+            let got_addr_in_use = match move failed {
+                .Ok((h, r)) => {
+                    ServerRunner.close(move r)
+                    ServerHandle.release(move h)
+                    false
+                }
+                .Err(e) => {
+                    if e.bind_error is .Some(be) {
+                        be.port == p && be.kind == .AddrInUse
+                    } else {
+                        false
+                    }
+                }
+            }
+            assert got_addr_in_use
+            assert std.sys.Fs.list(data_dir.path())?.is_empty()
+            p
+        }
+
+        // 2. Port is now released — start cleanly
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = ip
+        opts.port = port
+        opts.advertise = false
+        opts.library.watch = false
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+
+            assert handle.wait_until_listening(5_000_000_000) == .Some(port)
+
+            // 3. Pause, wait for listener to close, occupy the same port
+            handle.set_paused(true)
+            let paused_ok = false
+            for _ in 0..100u64 {
+                if handle.local_port().is_none() {
+                    paused_ok = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+            }
+            assert paused_ok
+
+            {
+                let occ2 = std.sys.Net.listen(
+                    std.sys.SocketAddr.V4 { ip, port },
+                    std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+                )?
+                defer { std.sys.Net.close_quiet(move occ2) }
+
+                // 4. Attempting to resume fails cleanly, records BindError, and stays paused
+                handle.set_paused(false)
+                let saw_resume_err = false
+                for _ in 0..150u64 {
+                    if handle.bind_error_info().is_some() && handle.is_paused() {
+                        saw_resume_err = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+                }
+                assert saw_resume_err
+            }
+
+            // 5. Port is now released — retry resume recovers on same port
+            handle.set_paused(false)
+            assert handle.wait_until_listening(5_000_000_000) == .Some(port)
+            assert handle.bind_error_info().is_none()
+        }
+    }
+}
+
+test "pairing rejects empty/missing JSON fields and sanitizes control characters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-pair-val-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+        handle.set_auth_mode(.Pairing)?
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+            let port = handle.wait_until_listening(5_000_000_000).unwrap_or(0)
+            assert port > 0
+
+            // Empty JSON object rejected with 400 bad_request on /v1/pair
+            let r_empty = http_request(port, "POST", "/v1/pair", [("Content-Type", "application/json")], std.bytes.of_str("{}"))?
+            assert r_empty.status == 400
+
+            // Valid pairing with control chars in clientName is sanitized
+            let dirty_body = "{\"clientName\":\"Phone\\u001b[31m\\nHack\",\"app\":\"MiniMoon\",\"platform\":\"ios\"}"
+            let r_pair = http_request(port, "POST", "/v1/pair", [("Content-Type", "application/json")], std.bytes.of_str(dirty_body))?
+            assert r_pair.status == 200
+            let (_, reqs) = handle.poll_pairing_requests(0)
+            assert reqs.len() == 1
+            assert !reqs[0].client_name.contains("\n")
+            assert reqs[0].client_name == "Phone[31mHack"
+            let pid = reqs[0].pairing_id.clone()
+
+            // Empty JSON object on /v1/pair/{id}/confirm returns 400 bad_request (not 403)
+            let r_bad_confirm = http_request(port, "POST", "/v1/pair/$pid/confirm", [("Content-Type", "application/json")], std.bytes.of_str("{}"))?
+            assert r_bad_confirm.status == 400
+        }
+    }
+}
+
+test "rapid pause and immediate resume does not leave TransferRegistry draining" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-rapid-pr-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+
+            let port = handle.wait_until_listening(5_000_000_000).unwrap_or(0)
+            assert port > 0
+
+            // Pause and immediately resume with zero delay (inside the 100ms Poll.wait window)
+            handle.set_paused(true)
+            handle.set_paused(false)
+
+            // Wait briefly for the epoch break + rebind, then confirm HTTP still answers 200
+            let ok = false
+            for _ in 0..50u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000 })
+                let r = try http_request(port, "GET", "/v1/server", [], [])
+                if r is .Ok(resp) {
+                    if resp.status == 200 {
+                        ok = true
+                        break
+                    }
+                }
+            }
+            assert ok
+        }
+    }
+}
+
+test "multi-chunk uncompressed /v1/index streams cleanly over HTTP/1.1 keep-alive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PlatformSys, mdns_sd.MdnsNet.Live } {
+        let data_dir = std.r#test.TempDir.with_prefix("mmp-bigidx-data-")?
+        defer { let _ = try std.r#test.TempDir.close(move data_dir) }
+        let media_dir = std.r#test.TempDir.with_prefix("mmp-bigidx-media-")?
+        defer { let _ = try std.r#test.TempDir.close(move media_dir) }
+
+        // 320 non-media files with long names produce >95 KiB of index JSON (> 64 KiB chunk size)
+        // with zero audio/video decoding overhead.
+        for i in 0..320u64 {
+            let fname = "item_${i}_abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789.txt"
+            std.sys.Fs.write(media_dir.join(fname)?, b"x")?
+        }
+
+        let opts = ServerOptions.new(LibraryOptions.new(data_dir.path()))
+        opts.bind_ip = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        opts.port = 0
+        opts.advertise = false
+        opts.library.watch = false
+
+        let (handle, runner) = MediaServer.create(opts)?
+        defer { ServerHandle.release(move handle) }
+        let run_ch: std.sync.Channel<ServerRunner> = std.sync.Channel.new(1)
+        defer { std.sync.Channel.close_drain(move run_ch) { move r => ServerRunner.close(move r) } }
+        match move run_ch.try_send(move runner) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => ServerRunner.close(move item)
+            .Err(.Closed { item }) => ServerRunner.close(move item)
+        }
+        let _ = handle.library().add_shared_folder(media_dir.path(), .Some("Docs"))?
+
+        scope {
+            let t_srv = fork {
+                if (try run_ch.recv()) is .Ok(r) {
+                    ServerRunner.run(move r)
+                }
+            }
+            defer {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok(move t_srv)
+            }
+
+            let port = handle.wait_until_listening(5_000_000_000).unwrap_or(0)
+            assert port > 0
+            wait_until_indexed(handle, 320)
+
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+            let fd = std.sys.Net.connect(addr, .None)?
+            defer { std.sys.Net.close_quiet(move fd) }
+
+            // Request 1: uncompressed /v1/index on keep-alive connection
+            let req1 = "GET /v1/index HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            let _ = std.sys.Net.send(fd, std.bytes.of_str(req1))?
+            let buf = std.bytes.Bytes.with_capacity(131072)
+            let hdr_end: Option<u64> = .None
+            while hdr_end.is_none() {
+                let n = std.sys.Net.recv_upto(fd, mut buf, 16384)?
+                assert n > 0
+                let v = buf.view_of()
+                let pos = std.bytes.find(v, 0, v.len(), b"\r\n\r\n")
+                if pos < v.len() { hdr_end = .Some(pos) }
+            }
+            let .Some(he) = hdr_end else { assert false; return }
+            let head_s = std.text.from_utf8_lossy(buf.view_range(0, he))
+            assert head_s.starts_with("HTTP/1.1 200 OK")
+            let clen: u64 = 0
+            for line in head_s.split("\r\n") {
+                if ascii_lower(line).starts_with("content-length:") {
+                    let v = line[15..].trim()
+                    clen = std.num.parse_u64(v) catch { _ => 0 }
+                }
+            }
+            assert clen > 65536u64
+            buf.consume(he + 4)
+            while buf.len() < clen {
+                let n = std.sys.Net.recv_upto(fd, mut buf, 16384)?
+                assert n > 0
+            }
+            let body_s = std.text.from_utf8_lossy(buf.view_range(0, clen))
+            assert body_s.starts_with("{\"folders\":")
+            assert body_s.ends_with("]}")
+            buf.consume(clen)
+
+            // Request 2 on the SAME keep-alive connection confirms exact framing
+            let req2 = "GET /v1/server HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            let _ = std.sys.Net.send(fd, std.bytes.of_str(req2))?
+            loop {
+                let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+                if n == 0 { break }
+            }
+            let resp2 = std.text.from_utf8_lossy(buf.view_of())
+            assert resp2.starts_with("HTTP/1.1 200 OK")
+            assert resp2.contains("\"protocol\"")
         }
     }
 }

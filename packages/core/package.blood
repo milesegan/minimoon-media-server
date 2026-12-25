@@ -1,6 +1,6 @@
 Package {
     name: "minimoon"
-    version: "1.0.7"
+    version: "1.0.8"
     ffi: Ffi {
         symbols: ["mmp_*"]
         common: Link {

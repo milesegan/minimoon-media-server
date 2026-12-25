@@ -1,7 +1,7 @@
 namespace minimoon.app
 
 // Unit tests for desktop UI formatting, folder status summarization, state transitions,
-// and headless scene rendering via ui.FakeShell + ui.OutlineText.
+// failure/retry panels, and headless dark/light scene rendering via ui.FakeShell + ui.OutlineText.
 
 test "desktop UI formatting helpers" {
     assert format_number(0) == "0"
@@ -21,16 +21,25 @@ test "desktop UI formatting helpers" {
     assert strip_http_scheme("https://example.local:8443") == "example.local:8443"
     assert strip_http_scheme("10.0.0.5:41325") == "10.0.0.5:41325"
 
-    assert format_time_left(0) == "0:00 left"
-    assert format_time_left(5) == "0:05 left"
-    assert format_time_left(299) == "4:59 left"
+    assert format_countdown(0) == "0:00"
+    assert format_countdown(5) == "0:05"
+    assert format_countdown(299) == "4:59"
 
-    assert paired_subtitle("MiniMoon", "ios", 100_000_000, 100_050) == "MiniMoon · iOS · paired today"
-    assert paired_subtitle("Matinee", "tvos", 100_000_000, 100_000 + 86400) == "Matinee · tvOS · paired yesterday"
-    assert paired_subtitle("MiniMoon", "macos", 100_000_000, 100_000 + 5 * 86400) == "MiniMoon · macOS · paired 5 days ago"
+    // 1_775_822_400 seconds == 2026-04-10 UTC
+    assert format_iso_date(1_775_822_400) == "2026-04-10"
+    assert paired_subtitle("MiniMoon", "ios", 1_775_822_400_000) == "MiniMoon · iOS · Paired 2026-04-10"
+    assert paired_subtitle("Matinee", "tvos", 1_775_822_400_000) == "Matinee · tvOS · Paired 2026-04-10"
+
+    let (t1, r1) = describe_bind_error(minimoon.BindError {
+        port: 41325
+        kind: .AddrInUse
+        detail: "address in use"
+    })
+    assert t1.contains("41325")
+    assert r1.contains("already using port 41325")
 }
 
-test "describe_folder reflects indexing, offline, removable, and unreadable states" {
+test "format_folder_status reflects indexing, offline, updating, and unreadable states" {
     let f = minimoon.SharedFolderStatus {
         id: "f1"
         name: "Music"
@@ -50,62 +59,54 @@ test "describe_folder reflects indexing, offline, removable, and unreadable stat
         temporary_failures: 0
         unreadable: 2
     }
-    let s1 = describe_folder(f)
-    assert s1.offline_badge.is_none()
-    assert s1.progress_label.is_none()
-    assert s1.main_text == "1,200 files"
-    assert s1.sub_text == .Some("2 unreadable")
-    assert s1.sub_tone == .Warn
+    assert format_folder_status(f) == "1,200 files · 2 unreadable"
 
-    // Both temporary failures and unreadable files surfaced
     f.temporary_failures = 3
-    let s1b = describe_folder(f)
-    assert s1b.sub_text == .Some("3 temporary failures · 2 unreadable")
-    assert s1b.sub_tone == .Warn
+    assert format_folder_status(f) == "1,200 files · 3 temporary failures · 2 unreadable"
+
+    f.unreadable = 0
+    assert format_folder_status(f) == "1,200 files · 3 temporary failures"
+
+    f.temporary_failures = 1
+    assert format_folder_status(f) == "1,200 files · 1 temporary failure"
+
     f.temporary_failures = 0
+    assert format_folder_status(f) == "1,200 files"
 
-    // Active reading scan
-    f.activity = .Reading { done: 25, total: 100 }
-    let s2 = describe_folder(f)
-    assert s2.progress_label.is_some()
-    assert s2.progress_fraction == .Some(0.25f32)
-    assert s2.main_text == "Reading 25%"
-    assert s2.main_tone == .Busy
+    f.activity = .Reading { done: 5, total: 42 }
+    assert format_folder_status(f) == "Reading new files · 5 / 42"
 
-    // Offline drive after indexing
+    f.indexed = false
+    assert format_folder_status(f) == "Indexing · 5 / 42"
+
+    f.indexed = true
     f.activity = .Idle
     f.available = false
-    f.unavailable_reason = .Some("drive disconnected")
-    let s3 = describe_folder(f)
-    assert s3.offline_badge == .Some("Offline")
-    assert s3.sub_text == .Some("drive disconnected")
+    f.unavailable = .Some(.Missing)
+    assert format_folder_status(f) == "Offline · Missing"
 }
 
-test "AppState tracks pairing expiry and toast timeout" {
+test "AppState tracks pairing expiry and auto-dismisses only newly paired devices" {
     let s = AppState {}
     let t0: u64 = 10_000_000_000
 
     s.add_pairing_requests([minimoon.PairingRequest {
         pairing_id: "p1"
         code: "123456"
-        client_name: "Miles's iPhone"
+        client_name: "Kitchen"
         app: "MiniMoon"
         platform: "ios"
         expires_in_secs: 300
     }], t0)
     assert s.pairings.len() == 1
 
-    s.now_ns = t0
-    s.show_toast("Copied address", .Info)
-    assert s.toast.is_some()
     s.prune_expired(t0 + 4_000_000_000)
-    assert s.toast.is_none()
     assert s.pairings.len() == 1
 
     s.prune_expired(t0 + 301_000_000_000)
     assert s.pairings.is_empty()
 
-    // First paired device auto-dismisses its matching pairing card even when known_device_ids was empty
+    // First paired device auto-dismisses its matching pairing strip
     let s2 = AppState {}
     s2.add_pairing_requests([minimoon.PairingRequest {
         pairing_id: "p-first"
@@ -115,7 +116,6 @@ test "AppState tracks pairing expiry and toast timeout" {
         platform: "tvos"
         expires_in_secs: 300
     }], t0)
-    assert s2.pairings.len() == 1
     let snap = AppSnapshot {
         auth: .Pairing
         devices: [
@@ -126,16 +126,15 @@ test "AppState tracks pairing expiry and toast timeout" {
                 platform: "tvos"
                 token_hash: "h"
                 generation: 1
-                paired_at: 1700000000000
+                paired_at: 1_775_822_400_000
                 revoked: false
             },
         ]
     }
-    s2.apply_snapshot(move snap, t0 + 1_000_000_000, 1700000001)
+    s2.apply_snapshot(move snap, t0 + 1_000_000_000)
     assert s2.pairings.is_empty()
 
-    // An unrelated pending pairing card with the same name as an already-paired device must NOT be
-    // dismissed when a different device finishes pairing
+    // Pending re-pair for an already-paired device survives when a different device pairs
     s2.add_pairing_requests([
         minimoon.PairingRequest {
             pairing_id: "p-re-pair"
@@ -154,8 +153,6 @@ test "AppState tracks pairing expiry and toast timeout" {
             expires_in_secs: 300
         },
     ], t0 + 2_000_000_000)
-    assert s2.pairings.len() == 2
-
     let snap2 = AppSnapshot {
         auth: .Pairing
         devices: [
@@ -166,7 +163,7 @@ test "AppState tracks pairing expiry and toast timeout" {
                 platform: "tvos"
                 token_hash: "h"
                 generation: 1
-                paired_at: 1700000000000
+                paired_at: 1_775_822_400_000
                 revoked: false
             },
             minimoon.PairedDevice {
@@ -176,62 +173,81 @@ test "AppState tracks pairing expiry and toast timeout" {
                 platform: "ios"
                 token_hash: "h2"
                 generation: 1
-                paired_at: 1700000002000
+                paired_at: 1_775_822_402_000
                 revoked: false
             },
         ]
     }
-    s2.apply_snapshot(move snap2, t0 + 3_000_000_000, 1700000003)
+    s2.apply_snapshot(move snap2, t0 + 3_000_000_000)
     assert s2.pairings.len() == 1
     assert s2.pairings[0].pairing_id == "p-re-pair"
 }
 
-test "headless UI renders polished desktop view with vector icons, actions drawer, and overlays" {
+test "headless UI renders redesigned dark and light themes, pairing strip, and port-conflict failure panel" {
     let state = AppState {
-        phase: .Running
+        dark: true
+        has_server: true
         now_ns: 10_000_000_000
-        now_unix_secs: 1700000000
-        expanded_actions_id: .Some("f1")
+        expanded_menu: .Some("folder-f1")
         snapshot: AppSnapshot {
-            display_name: "Studio Mac"
-            default_name: "Studio Mac"
+            display_name: "Studio"
+            default_name: "Studio"
             paused: false
-            address: .Some("http://192.168.1.42:41325")
+            address: .Some("http://192.168.1.20:41325")
             auth: .Pairing
             keep_awake: true
-            active_downloads: 2
-            total_files: 450
-            shared_folder_count: 1
+            active_downloads: 1
+            total_files: 812
+            shared_folder_count: 2
             folders: [
                 minimoon.SharedFolderStatus {
                     id: "f1"
                     name: "Music"
-                    path: "/Users/miles/Music"
+                    path: "/Volumes/Library/Music"
                     removable: false
                     available: true
                     unavailable_reason: .None
                     unavailable: .None
                     indexed: true
                     scanning: false
-                    activity: .Reading { done: 50, total: 100 }
+                    activity: .Idle
                     outdated: 0
                     outdated_total: 0
                     scan_errors: [minimoon.ScanError { path: "locked", message: "permission denied" }]
                     failed_scans: 0
-                    files: 450
+                    files: 634
                     temporary_failures: 0
-                    unreadable: 1
+                    unreadable: 0
+                },
+                minimoon.SharedFolderStatus {
+                    id: "f2"
+                    name: "Films"
+                    path: "/Volumes/Library/Films"
+                    removable: true
+                    available: true
+                    unavailable_reason: .None
+                    unavailable: .None
+                    indexed: true
+                    scanning: false
+                    activity: .Idle
+                    outdated: 0
+                    outdated_total: 0
+                    scan_errors: []
+                    failed_scans: 0
+                    files: 178
+                    temporary_failures: 0
+                    unreadable: 0
                 },
             ]
             devices: [
                 minimoon.PairedDevice {
                     client_id: "d1"
-                    client_name: "Living Room Apple TV"
-                    app: "Matinee"
-                    platform: "tvos"
+                    client_name: "Bedroom"
+                    app: "MiniMoon"
+                    platform: "ios"
                     token_hash: "abc"
                     generation: 1
-                    paired_at: 1699999000000
+                    paired_at: 1_775_822_400_000
                     revoked: false
                 },
             ]
@@ -240,31 +256,209 @@ test "headless UI renders polished desktop view with vector icons, actions drawe
         pairings: [
             ActivePairing {
                 pairing_id: "p1"
-                code: "482913"
-                client_name: "Miles's iPhone"
+                code: "521864"
+                client_name: "Kitchen"
                 app: "MiniMoon"
                 platform: "ios"
-                expires_at_ns: 10_000_000_000 + 240_000_000_000
+                expires_at_ns: 10_000_000_000 + 299_000_000_000
                 lifetime_ns: 300_000_000_000
             },
         ]
-        confirm: .Some(.ReindexAll)
-        toast: .Some(Toast { message: "Copied address", kind: .Info, until_ns: 20_000_000_000 })
     }
 
-    let scene = ui.Scene.open<Msg>(1024, 640.0, 740.0)
+    let scene = ui.Scene.open<Msg>(1024, 780.0, 740.0)
     let shell = ui.FakeShell {}
+    // 1. Dark theme with twilight sky, ridges, glowing moon, amber pairing strip, and expanded folder actions
     let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_app)
     assert shell.presented == 1
-    assert shell.quads > 20
+    assert shell.quads > 15
     assert shell.strokes > 5
-    assert shell.runs > 10
-    assert shell.hits >= 3
+    assert shell.runs > 15
+    assert shell.hits > 10
 
-    // Dismiss modal: underlying controls + expanded folder actions become live hit targets
-    state.confirm = .None
+    // 2. Light theme + inline server name editing + More footer menu
+    state.dark = false
+    state.editing_name = true
+    state.expanded_menu = .Some("more")
     scene.invalidate()
     let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_app)
     assert shell.presented == 2
     assert shell.hits > 10
+
+    // 3. Startup port-conflict failure panel with Details expanded + Retry button
+    let fail_state = AppState {
+        dark: false
+        has_server: false
+        details_open: true
+        failure: .Some(FailureInfo {
+            message: "can't listen on port 41325: address in use"
+            bind_error: .Some(minimoon.BindError {
+                port: 41325
+                kind: .AddrInUse
+                detail: "address in use"
+            })
+        })
+    }
+    scene.invalidate()
+    let _ = scene.step_outline_with(fail_state, mut shell, ui.OutlineText {}, draw_app)
+    assert shell.presented == 3
+    assert shell.hits >= 3
+}
+
+test "window height fits measured page content and caps at display limit" {
+    let scene = ui.Scene.open<Msg>(1024, DEFAULT_WINDOW_W, 440.0)
+    let shell = ui.FakeShell {}
+    let state = AppState {
+        dark: true
+        has_server: true
+        now_ns: 10_000_000_000
+        snapshot: AppSnapshot {
+            display_name: "Studio"
+            default_name: "Studio"
+            address: .Some("http://192.168.1.20:41325")
+            auth: .Pairing
+        }
+    }
+
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_app)
+    let r_base = scene.rect_of(page_content_id())
+    assert r_base.is_some()
+    let base_h = if r_base is .Some(r) { r.h } else { 0.0f32 }
+    assert base_h > 300.0f32
+
+    // Adding a pairing strip increases measured page height
+    state.pairings.push(ActivePairing {
+        pairing_id: "p1"
+        code: "521864"
+        client_name: "Kitchen"
+        app: "MiniMoon"
+        platform: "ios"
+        expires_at_ns: 10_000_000_000 + 299_000_000_000
+        lifetime_ns: 300_000_000_000
+    })
+    scene.invalidate()
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_app)
+    let pair_h = if scene.rect_of(page_content_id()) is .Some(r) { r.h } else { 0.0f32 }
+    assert pair_h > base_h + 30.0f32
+
+    // Clearing pairing returns to original height
+    state.pairings.clear()
+    scene.invalidate()
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_app)
+    let back_h = if scene.rect_of(page_content_id()) is .Some(r) { r.h } else { 0.0f32 }
+    assert (back_h - base_h).abs() < 1.0f32
+
+    // Adding folders grows fitted height, display visible height caps it, and fractional heights ceil up
+    let fit_large = compute_fitted_window_height(pair_h, .Some(1000.0))
+    let fit_capped = compute_fitted_window_height(pair_h, .Some(560.0))
+    assert fit_large > fit_capped
+    assert fit_capped == 496u32
+    assert compute_fitted_window_height(500.2f32, .Some(1000.0)) == 533u32
+
+    // Programmatic resize syncs Scene viewport so shrink -> grow round-trips cleanly
+    apply_scene_resize(mut scene, mut state, DEFAULT_WINDOW_W, 533.0f32)
+    assert (scene.vp().h - 533.0f32).abs() < 0.5f32
+    apply_scene_resize(mut scene, mut state, DEFAULT_WINDOW_W, 680.0f32)
+    assert (scene.vp().h - 680.0f32).abs() < 0.5f32
+
+    // Startup failure panel is more compact than the full server UI, and renders notices too
+    let fail_state = AppState {
+        dark: false
+        has_server: false
+        notice: .Some("Couldn't reveal data folder")
+        failure: .Some(FailureInfo {
+            message: "can't listen on port 41325: address in use"
+            bind_error: .Some(minimoon.BindError {
+                port: 41325
+                kind: .AddrInUse
+                detail: "address in use"
+            })
+        })
+    }
+    scene.invalidate()
+    let _ = scene.step_outline_with(fail_state, mut shell, ui.OutlineText {}, draw_app)
+    let fail_h = if scene.rect_of(page_content_id()) is .Some(r) { r.h } else { 0.0f32 }
+    assert fail_h > 150.0f32
+    assert fail_h < base_h
+    assert scene.rect_of(ui.Id.root().child("window-root").child("main-scroll").child("page").child("notice-bar")).is_some()
+
+    // At MIN_WINDOW_W, header foreground fits cleanly inside SKY_HEIGHT
+    let narrow = ui.Scene.open<Msg>(1024, MIN_WINDOW_W, 700.0)
+    let narrow_shell = ui.FakeShell {}
+    let narrow_state = AppState {
+        dark: true
+        has_server: true
+        now_ns: 10_000_000_000
+        confirm: .Some(.ReindexAll)
+        snapshot: AppSnapshot {
+            display_name: "Studio"
+            default_name: "Studio"
+            address: .Some("http://192.168.100.200:41325")
+            auth: .Pairing
+            active_downloads: 2
+            total_files: 1200
+            shared_folder_count: 1
+        }
+    }
+    let _ = narrow.step_outline_with(narrow_state, mut narrow_shell, ui.OutlineText {}, draw_app)
+    let fg_id = ui.Id.root().child("window-root").child("main-scroll").child("page").child("summary").child("summary-fg")
+    if narrow.rect_of(fg_id) is .Some(fg_r) {
+        assert fg_r.h <= SKY_HEIGHT + 2.0f32
+    } else {
+        assert false
+    }
+}
+
+test "parse_launch_args validates flags and rejects invalid port or missing values" {
+    let ok = parse_launch_args(["--data-dir", "/tmp/mm", "--port", "41326"])
+    assert ok == .Ok(AppLaunchArgs { data_dir: .Some("/tmp/mm"), port: .Some(41326u16) })
+    assert parse_launch_args(["--port", "0"]) == .Ok(AppLaunchArgs { data_dir: .None, port: .Some(0u16) })
+    assert parse_launch_args(["--port", "abc"]).is_err()
+    assert parse_launch_args(["--port", "70000"]).is_err()
+    assert parse_launch_args(["--port"]).is_err()
+    assert parse_launch_args(["--data-dir"]).is_err()
+    assert parse_launch_args(["--unknown"]).is_err()
+}
+
+test "AppState preserves failure and starting state across resume retry until bind settles" {
+    let s = AppState {
+        has_server: true
+        starting: true
+        failure: .Some(FailureInfo {
+            message: "can't listen on port 41325: address in use"
+            bind_error: .Some(minimoon.BindError {
+                port: 41325
+                kind: .AddrInUse
+                detail: "address in use"
+            })
+        })
+    }
+
+    // Intermediate poll while bind_listener is still retrying: paused=false, address=None, bind_error=None
+    s.apply_snapshot(AppSnapshot { paused: false, address: .None, bind_error: .None }, 1000)
+    assert s.starting
+    assert s.failure.is_some()
+
+    // Bind fails again: starting clears and failure updates
+    s.apply_snapshot(AppSnapshot {
+        paused: true
+        address: .None
+        bind_error: .Some(minimoon.BindError {
+            port: 41325
+            kind: .AddrInUse
+            detail: "address in use"
+        })
+    }, 2000)
+    assert !s.starting
+    assert s.failure.is_some()
+
+    // Retry succeeds: address appears, starting and failure both clear
+    s.starting = true
+    s.apply_snapshot(AppSnapshot {
+        paused: false
+        address: .Some("http://192.168.1.20:41325")
+        bind_error: .None
+    }, 3000)
+    assert !s.starting
+    assert s.failure.is_none()
 }

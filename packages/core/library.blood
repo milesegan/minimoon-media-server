@@ -95,6 +95,7 @@ pub struct FolderRuntime {
     pub debounce_cap_ns: Option<u64> = .None
     pub last_scan_ns: Option<u64> = .None
     pub last_volume_check_ns: Option<u64> = .None
+    pub bg_retry_after_ns: u64 = 0
     pub scan_errors: Vec<ScanError> = []
     pub failures: u32 = 0
     pub pending_writes: Set<str> = Set.new()
@@ -152,15 +153,18 @@ pub struct ServerInfoData {
     pub name: str
     pub auth_mode: AuthMode
     pub folders: Vec<PublishedFolder>
+    pub index_ready: bool
     pub full_etag: str
     pub files_etag: str
 }
 
 /// Result of a targeted `/v1/index` fetch under the library lock.
 pub enum IndexFetch {
+    Unavailable
     NotModified(str)
     Head { etag: str, gzipped: bool, content_len: u64 }
     Body { etag: str, gzipped: bool, data: Vec<u8> }
+    PlainStream { etag: str, plain_len: u64, gzip: Vec<u8> }
 }
 
 /// Thread-safe handle to the library, shareable across HTTP, CLI, and GUI tasks.
@@ -353,6 +357,7 @@ pub fn LibraryHandle.server_info(h: LibraryHandle) -> ServerInfoData {
             name: s.published.name.clone()
             auth_mode: s.published.auth.mode
             folders: s.published.folders.clone()
+            index_ready: s.published.index_ready
             full_etag: s.published.index.full.etag.clone()
             files_etag: s.published.index.files.etag.clone()
         }
@@ -360,7 +365,7 @@ pub fn LibraryHandle.server_info(h: LibraryHandle) -> ServerInfoData {
 }
 
 /// Checks `If-None-Match` in-place under the lock and returns only the requested index bytes.
-/// Decompression for non-gzip clients runs outside the mutex, and `HEAD` avoids decompression entirely.
+/// Decompression for non-gzip clients streams outside the mutex, and `HEAD` avoids decompression entirely.
 pub fn LibraryHandle.fetch_index(
     h: LibraryHandle,
     files_only: bool,
@@ -368,30 +373,24 @@ pub fn LibraryHandle.fetch_index(
     head: bool,
     if_none_match: Option<str>,
 ) -> IndexFetch {
-    let rep_opt: Option<Representation> = .None
-    let fast: Option<IndexFetch> = h.shared.with_mutex { s =>
+    h.shared.with_mutex { s =>
+        if !s.published.index_ready {
+            return .Unavailable
+        }
         let rep = if files_only { s.published.index.files } else { s.published.index.full }
         let etag = rep.etag.clone()
         if none_match(if_none_match, etag) {
-            return .Some(.NotModified(etag))
+            return .NotModified(etag)
         }
         if head {
             let clen = if want_gzip { rep.gzip.len() } else { rep.plain_len }
-            return .Some(.Head { etag, gzipped: want_gzip, content_len: clen })
+            return .Head { etag, gzipped: want_gzip, content_len: clen }
         }
         if want_gzip {
-            return .Some(.Body { etag, gzipped: true, data: rep.gzip.clone() })
+            return .Body { etag, gzipped: true, data: rep.gzip.clone() }
         }
-        rep_opt = .Some(rep.clone())
-        .None
+        .PlainStream { etag, plain_len: rep.plain_len, gzip: rep.gzip.clone() }
     }
-    if fast is .Some(res) {
-        return res
-    }
-    let .Some(rep) = rep_opt else {
-        return .NotModified("")
-    }
-    .Body { etag: rep.etag.clone(), gzipped: false, data: rep.plain_bytes() }
 }
 
 /// Looks up one served item and its owning folder without cloning the full index.
@@ -474,8 +473,10 @@ pub fn LibraryHandle.set_name(h: LibraryHandle, name: Option<str>) needs { std.s
             .None
         }
         if s.settings.name != cleaned {
-            s.settings.name = cleaned
-            s.settings.save(s.options.data_dir)?
+            let cand = s.settings.clone()
+            cand.name = cleaned
+            cand.save(s.options.data_dir)?
+            s.settings = move cand
             s.published.name = s.settings.display_name()
         }
     }
@@ -484,13 +485,15 @@ pub fn LibraryHandle.set_name(h: LibraryHandle, name: Option<str>) needs { std.s
 pub fn LibraryHandle.set_auth_mode(h: LibraryHandle, mode: AuthMode) needs { std.sys.Fs, std.sys.Random, PlatformSys } fails { ServerError } {
     h.shared.with_mutex { mut s =>
         let changed = s.settings.auth != mode
-        s.settings.auth = mode
-        if mode == .Pairing && s.settings.pairing.signing_key.is_none() {
-            s.settings.pairing.signing_key = .Some(new_signing_key()?)
+        let cand = s.settings.clone()
+        cand.auth = mode
+        if mode == .Pairing && cand.pairing.signing_key.is_none() {
+            cand.pairing.signing_key = .Some(new_signing_key()?)
             changed = true
         }
         if changed {
-            s.settings.save(s.options.data_dir)?
+            cand.save(s.options.data_dir)?
+            s.settings = move cand
             s.published.auth = auth_state_from_settings(s.settings)
         }
     }
@@ -499,19 +502,23 @@ pub fn LibraryHandle.set_auth_mode(h: LibraryHandle, mode: AuthMode) needs { std
 pub fn LibraryHandle.set_keep_awake(h: LibraryHandle, on: bool) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
     h.shared.with_mutex { mut s =>
         if s.settings.keep_awake != on {
-            s.settings.keep_awake = on
-            s.settings.save(s.options.data_dir)?
+            let cand = s.settings.clone()
+            cand.keep_awake = on
+            cand.save(s.options.data_dir)?
+            s.settings = move cand
         }
     }
 }
 
 pub fn LibraryHandle.add_paired_device(h: LibraryHandle, move device: PairedDevice) -> str needs { std.sys.Fs, std.sys.Random, PlatformSys } fails { ServerError } {
     h.shared.with_mutex { mut s =>
-        if s.settings.pairing.signing_key.is_none() {
-            s.settings.pairing.signing_key = .Some(new_signing_key()?)
+        let cand = s.settings.clone()
+        if cand.pairing.signing_key.is_none() {
+            cand.pairing.signing_key = .Some(new_signing_key()?)
         }
-        s.settings.pairing.devices.push(move device)
-        s.settings.save(s.options.data_dir)?
+        cand.pairing.devices.push(move device)
+        cand.save(s.options.data_dir)?
+        s.settings = move cand
         s.published.auth = auth_state_from_settings(s.settings)
         s.settings.server_id.clone()
     }
@@ -519,11 +526,12 @@ pub fn LibraryHandle.add_paired_device(h: LibraryHandle, move device: PairedDevi
 
 pub fn LibraryHandle.revoke_device(h: LibraryHandle, client_id: str) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
     h.shared.with_mutex { mut s =>
+        let cand = s.settings.clone()
         let found = false
-        for i in 0..s.settings.pairing.devices.len() {
-            if s.settings.pairing.devices[i].client_id == client_id && !s.settings.pairing.devices[i].revoked {
-                s.settings.pairing.devices[i].revoked = true
-                s.settings.pairing.devices[i].generation += 1
+        for i in 0..cand.pairing.devices.len() {
+            if cand.pairing.devices[i].client_id == client_id && !cand.pairing.devices[i].revoked {
+                cand.pairing.devices[i].revoked = true
+                cand.pairing.devices[i].generation += 1
                 found = true
                 break
             }
@@ -531,7 +539,8 @@ pub fn LibraryHandle.revoke_device(h: LibraryHandle, client_id: str) needs { std
         if !found {
             fail ServerError.new("no paired device $client_id")
         }
-        s.settings.save(s.options.data_dir)?
+        cand.save(s.options.data_dir)?
+        s.settings = move cand
         s.published.auth = auth_state_from_settings(s.settings)
     }
 }
@@ -562,13 +571,16 @@ pub fn LibraryHandle.add_shared_folder(h: LibraryHandle, path: str, name: Option
             if leaf.is_empty() { "Folder" } else { leaf }
         }
         let id = new_uuid_v4()?
-        let folder_name = s.settings.unique_folder_name(base)
-        s.settings.shared_folders.push(SharedFolderSettings {
+        let cand = s.settings.clone()
+        let folder_name = cand.unique_folder_name(base)
+        cand.shared_folders.push(SharedFolderSettings {
             id: id.clone()
             path: canonical.clone()
             name: folder_name
             volume: vol
         })
+        cand.save(s.options.data_dir)?
+        s.settings = move cand
         let rt = FolderRuntime {
             canonical_root: .Some(canonical.clone())
             volume_ok: true
@@ -576,7 +588,6 @@ pub fn LibraryHandle.add_shared_folder(h: LibraryHandle, path: str, name: Option
             last_volume_check_ns: .Some(now_ns)
         }
         s.folders.insert(id.clone(), move rt)
-        s.settings.save(s.options.data_dir)?
         s.index_gen += 1
         s.publish_due = true
         id
@@ -586,9 +597,10 @@ pub fn LibraryHandle.add_shared_folder(h: LibraryHandle, path: str, name: Option
 
 pub fn LibraryHandle.remove_shared_folder(h: LibraryHandle, id: str) needs { std.sys.Fs, PlatformSys } fails { ServerError } {
     h.shared.with_mutex { mut s =>
+        let cand = s.settings.clone()
         let kept: Vec<SharedFolderSettings> = []
         let found = false
-        for f in s.settings.shared_folders {
+        for f in cand.shared_folders {
             if f.id == id {
                 found = true
             } else {
@@ -598,13 +610,15 @@ pub fn LibraryHandle.remove_shared_folder(h: LibraryHandle, id: str) needs { std
         if !found {
             fail ServerError.new("no shared folder $id")
         }
-        s.settings.shared_folders = move kept
-        let _ = s.settings.revs.files.remove(id)
+        cand.shared_folders = move kept
+        let _ = cand.revs.files.remove(id)
+        cand.save(s.options.data_dir)?
+        s.settings = move cand
         let _ = s.folders.remove(id)
         s.removed_folders.push(id.clone())
-        s.settings.save(s.options.data_dir)?
         s.index_gen += 1
         s.publish_due = true
+        restrict_published_folders(mut s)
     }
 }
 
@@ -617,8 +631,10 @@ pub fn LibraryHandle.rename_shared_folder(h: LibraryHandle, id: str, name: str) 
         let .Some(idx) = s.settings.folder_index(id) else {
             fail ServerError.new("no shared folder $id")
         }
-        s.settings.shared_folders[idx].name = trimmed
-        s.settings.save(s.options.data_dir)?
+        let cand = s.settings.clone()
+        cand.shared_folders[idx].name = trimmed
+        cand.save(s.options.data_dir)?
+        s.settings = move cand
         s.index_gen += 1
         s.publish_due = true
     }
@@ -699,11 +715,26 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
             s.pending_reset_versions = false
             (rem, rst)
         }
+        let failed_rem: Vec<str> = []
         for fid in to_remove {
-            let _ = try store.remove_folder(fid)
+            if (try store.remove_folder(fid)).is_err() {
+                failed_rem.push(fid.clone())
+            }
         }
-        if do_reset {
-            let _ = try store.reset_reader_versions()
+        let reset_failed = if do_reset {
+            (try store.reset_reader_versions()).is_err()
+        } else {
+            false
+        }
+        if !failed_rem.is_empty() || reset_failed {
+            shared.with_mutex { mut s =>
+                for fid in failed_rem {
+                    s.removed_folders.push(fid.clone())
+                }
+                if reset_failed {
+                    s.pending_reset_versions = true
+                }
+            }
         }
 
         // 2. Poll DiskArbitration volume changes & run due volume checks outside lock
@@ -858,6 +889,13 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
             }
         }
 
+        // 3b. Flush any pending publish (added/removed/renamed/offline folders) BEFORE starting
+        // long folder scans or background metadata batches so clients see updated state immediately.
+        let need_pre_pub = shared.with_mutex { s => s.publish_due }
+        if need_pre_pub {
+            publish_now(shared, publish_lock)
+        }
+
         // 4. Run due scans (one folder at a time, publishing atomically when all reads finish)
         let scan_candidate = shared.with_mutex { mut s =>
             let now3 = std.sys.Clock.now()
@@ -891,12 +929,13 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
 
         // 5. Run one background batch of outdated / retryable metadata reads
         let bg_batch = shared.with_mutex { mut s =>
+            let now_mono = std.sys.Clock.now()
             let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
             let picked: Option<(str, str, Vec<(str, FileEntry, ReaderKind)>)> = .None
             for f in s.settings.shared_folders {
                 if picked.is_some() { break }
                 if s.folders.remove(f.id) is .Some(rt) {
-                    if (rt.activity is .Idle) && rt.volume_ok {
+                    if (rt.activity is .Idle) && rt.volume_ok && now_mono >= rt.bg_retry_after_ns {
                         if rt.snapshot is .Some(snap) {
                             let counting = rt.outdated == 0
                             let complete = true
@@ -1012,6 +1051,14 @@ pub fn LibraryRunner.run(move runner: LibraryRunner) needs { std.sys.Fs, std.sys
                             s.publish_due = true
                             s.bg_publish_pending = false
                             s.last_bg_publish_ns = now_bg
+                        }
+                    }
+                } else {
+                    let retry_at = std.sys.Clock.now() + ERROR_RETRY_NS
+                    shared.with_mutex { mut s =>
+                        if s.folders.remove(fid) is .Some(rt) {
+                            rt.bg_retry_after_ns = retry_at
+                            s.folders.insert(fid.clone(), move rt)
                         }
                     }
                 }
@@ -1156,8 +1203,8 @@ priv fn run_folder_scan(
     let chunk_size: u64 = 16
     let offset: u64 = 0
     while offset < total_reads {
-        let stop_now = shared.with_mutex { s => s.stop }
-        if stop_now {
+        let abort_now = shared.with_mutex { s => s.stop || !s.folders.contains(id) }
+        if abort_now {
             shared.with_mutex { mut s =>
                 if s.folders.remove(id) is .Some(rt) {
                     rt.activity = .Idle
@@ -1397,6 +1444,99 @@ priv fn collect_publish_inputs(s: Settings, folders: Map<str, FolderRuntime>) ->
     out
 }
 
+/// Immediately strips unshared folders and marks offline folders unavailable in `s.published`
+/// so a pending or failed SQLite rebuild can never keep serving removed or disconnected files.
+priv fn restrict_published_folders(mut s: LibraryShared) {
+    let old_folders = s.published.folders.clone()
+    let new_folders: Vec<PublishedFolder> = []
+    let remap: Vec<Option<u32>> = []
+    let changed = false
+
+    for i in 0..old_folders.len() {
+        let f = old_folders[i]
+        if s.folders.get_view(f.id) is .Some(rt) {
+            let avail = f.available && rt.volume_ok
+            if avail != f.available {
+                changed = true
+            }
+            let new_idx = new_folders.len().to_u32()
+            remap.push(.Some(new_idx))
+            new_folders.push(PublishedFolder {
+                id: f.id.clone()
+                name: f.name.clone()
+                available: avail
+                root: f.root.clone()
+            })
+        } else {
+            changed = true
+            remap.push(.None)
+        }
+    }
+
+    if !changed {
+        return
+    }
+
+    let new_items: Map<str, ServedItem> = Map.new()
+    for id in s.published.items.keys_view() {
+        if s.published.items.get_view(id) is .Some(it) {
+            let old_i = it.folder_idx.to_u64()
+            if old_i < remap.len() {
+                if remap[old_i] is .Some(new_i) {
+                    new_items.insert(id.clone(), ServedItem {
+                        folder_idx: new_i
+                        path: it.path.clone()
+                        rev: it.rev
+                    })
+                }
+            }
+        }
+    }
+
+    let evs: Vec<ServerEvent> = []
+    for nf in new_folders {
+        let was_opt: Option<bool> = .None
+        for of in old_folders {
+            if of.id == nf.id {
+                was_opt = .Some(of.available)
+                break
+            }
+        }
+        if was_opt != .Some(nf.available) && (was_opt.is_some() || !nf.available) {
+            evs.push(.FolderAvailability { shared_folder_id: nf.id.clone(), available: nf.available })
+        }
+    }
+    let folders_changed = old_folders.len() != new_folders.len()
+    if !folders_changed {
+        for i in 0..old_folders.len() {
+            if old_folders[i].id != new_folders[i].id || old_folders[i].name != new_folders[i].name {
+                folders_changed = true
+                break
+            }
+        }
+    }
+    if folders_changed {
+        evs.push(.SharedFoldersChanged)
+    }
+
+    s.published.folders = move new_folders
+    s.published.items = move new_items
+    s.published.index_ready = false
+    push_server_events(mut s, evs)
+}
+
+priv fn push_server_events(mut s: LibraryShared, evs: [ServerEvent]) {
+    for ev in evs {
+        s.event_seq += 1
+        if s.events.len() >= 256 {
+            let trimmed: Vec<(u64, ServerEvent)> = []
+            for i in 1..s.events.len() { trimmed.push(s.events[i].clone()) }
+            s.events = move trimmed
+        }
+        s.events.push((s.event_seq, ev.clone()))
+    }
+}
+
 /// Rebuilds `Published` serialized by `publish_lock` and completely outside `LibraryShared`'s mutex
 /// (streaming `meta` from `index.sqlite` one folder at a time). On commit under `shared`, refreshes
 /// live `auth`/`name` from `s.settings` and retries if `s.index_gen` advanced during the build.
@@ -1415,8 +1555,12 @@ priv fn publish_now(
             let new_pub = match move built {
                 .Ok(p) => p
                 .Err(_) => {
-                    // Never publish a stripped index on transient SQLite read failure; retry next tick
-                    shared.with_mutex { mut s => s.publish_due = true }
+                    // Never publish a stripped index on transient SQLite read failure;
+                    // still revoke removed/offline folders immediately and retry next tick.
+                    shared.with_mutex { mut s =>
+                        restrict_published_folders(mut s)
+                        s.publish_due = true
+                    }
                     return
                 }
             }
@@ -1429,15 +1573,7 @@ priv fn publish_now(
                 new_pub.name = s.settings.display_name()
                 let evs = compute_events(s.published, new_pub)
                 s.published = move new_pub
-                for ev in evs {
-                    s.event_seq += 1
-                    if s.events.len() >= 256 {
-                        let trimmed: Vec<(u64, ServerEvent)> = []
-                        for i in 1..s.events.len() { trimmed.push(s.events[i].clone()) }
-                        s.events = move trimmed
-                    }
-                    s.events.push((s.event_seq, ev.clone()))
-                }
+                push_server_events(mut s, evs)
                 true
             }
             if committed {
@@ -1468,7 +1604,7 @@ priv fn compute_events(old: Published, new_p: Published) -> Vec<ServerEvent> {
     if folders_changed {
         out.push(.SharedFoldersChanged)
     }
-    if old.index.full.etag != new_p.index.full.etag || old.index.files.etag != new_p.index.files.etag {
+    if new_p.index_ready && (!old.index_ready || old.index.full.etag != new_p.index.full.etag || old.index.files.etag != new_p.index.files.etag) {
         out.push(.IndexChanged {
             etag: new_p.index.full.etag.clone()
             files_etag: new_p.index.files.etag.clone()

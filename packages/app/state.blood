@@ -3,10 +3,9 @@ namespace minimoon.app
 // Application state, snapshots, messages, and pure state transitions for the desktop UI.
 
 @derive(Eq, Show)
-pub enum Phase {
-    Starting
-    Running
-    Failed(str)
+pub struct FailureInfo {
+    pub message: str
+    pub bind_error: Option<minimoon.BindError> = .None
 }
 
 @derive(Eq, Show)
@@ -27,19 +26,6 @@ pub enum ConfirmKind {
     ReindexAll
 }
 
-@derive(Copy, Eq, Show)
-pub enum ToastKind {
-    Info
-    Error
-}
-
-@derive(Eq, Show)
-pub struct Toast {
-    pub message: str
-    pub kind: ToastKind
-    pub until_ns: u64
-}
-
 @derive(Eq, Show)
 pub struct AppSnapshot {
     pub display_name: str = "MiniMoon Media Server"
@@ -47,7 +33,7 @@ pub struct AppSnapshot {
     pub custom_name: Option<str> = .None
     pub paused: bool = false
     pub address: Option<str> = .None
-    pub bind_error: Option<str> = .None
+    pub bind_error: Option<minimoon.BindError> = .None
     pub auth: minimoon.AuthMode = .None
     pub keep_awake: bool = false
     pub active_downloads: u64 = 0
@@ -59,31 +45,35 @@ pub struct AppSnapshot {
 }
 
 pub struct AppState {
-    pub phase: Phase = .Starting
+    pub dark: bool = true
+    pub has_server: bool = false
+    pub starting: bool = false
+    pub failure: Option<FailureInfo> = .None
+    pub details_open: bool = false
+    pub notice: Option<str> = .None
     pub snapshot: AppSnapshot = AppSnapshot {}
     pub pairings: Vec<ActivePairing> = []
     pub pair_seq: u64 = 0
     pub now_ns: u64 = 0
-    pub now_unix_secs: u64 = 0
+    pub copied_until_ns: u64 = 0
+    pub editing_name: bool = false
     pub name_draft: str = ""
-    pub name_dirty: bool = false
     pub renaming_id: Option<str> = .None
     pub rename_draft: str = ""
-    pub expanded_actions_id: Option<str> = .None
-    pub expanded_errors: Set<str> = Set.new()
+    pub expanded_menu: Option<str> = .None
+    pub expanded_errors: Option<str> = .None
     pub confirm: Option<ConfirmKind> = .None
-    pub toast: Option<Toast> = .None
     pub known_device_ids: Set<str> = Set.new()
-    pub started_ticking: bool = false
 }
 
 @derive(Eq, Show)
 pub enum Msg {
-    Tick
     CopyAddress
     TogglePause
+    RetryStartOrResume
+    ToggleDetails
     AddFolder
-    ToggleFolderActions(str)
+    ToggleMenu(str)
     BeginRename(str)
     EditRename(str)
     CommitRename
@@ -94,8 +84,10 @@ pub enum Msg {
     ToggleErrors(str)
     ToggleAuth
     AskRevokeDevice { client_id: str, name: str }
+    BeginEditName
     EditServerName(str)
     SaveServerName
+    CancelEditName
     ToggleKeepAwake
     RescanAll
     AskReindexAll
@@ -103,23 +95,18 @@ pub enum Msg {
     DismissPairing(str)
     ConfirmYes
     ConfirmNo
-    DismissToast
+    DismissNotice
 }
 
-pub fn AppState.show_toast(mut s: AppState, message: str, kind: ToastKind) {
-    let dur: u64 = if kind == .Error { 6_000_000_000 } else { 3_500_000_000 }
-    s.toast = .Some(Toast {
-        message: message.clone()
-        kind
-        until_ns: s.now_ns + dur
-    })
+pub fn AppState.set_notice(mut s: AppState, message: str) {
+    s.notice = .Some(message.clone())
 }
 
-pub fn AppState.apply_snapshot(mut s: AppState, move snap: AppSnapshot, now_ns: u64, now_unix_secs: u64) {
+pub fn AppState.apply_snapshot(mut s: AppState, move snap: AppSnapshot, now_ns: u64) {
     s.now_ns = now_ns
-    s.now_unix_secs = now_unix_secs
+    s.has_server = true
 
-    // Detect newly paired devices so only pairing cards matching those new devices auto-dismiss
+    // Auto-dismiss pairing requests only for newly paired devices
     let newly_added: Vec<minimoon.PairedDevice> = []
     let new_ids: Set<str> = Set.new()
     for d in snap.devices {
@@ -147,17 +134,25 @@ pub fn AppState.apply_snapshot(mut s: AppState, move snap: AppSnapshot, now_ns: 
     }
     s.known_device_ids = move new_ids
 
-    if !s.name_dirty {
+    if !s.editing_name {
         s.name_draft = (snap.custom_name ?? "").clone()
     }
 
     if snap.auth != .Pairing {
         s.pairings.clear()
     }
-    if snap.bind_error is .Some(err) {
-        s.phase = .Failed(err.clone())
-    } else if snap.address.is_some() || snap.paused {
-        s.phase = .Running
+    if snap.bind_error is .Some(be) {
+        s.starting = false
+        s.failure = .Some(FailureInfo {
+            message: "can't listen on port ${be.port}: ${be.detail}"
+            bind_error: .Some(be.clone())
+        })
+    } else if snap.address.is_some() {
+        s.starting = false
+        s.failure = .None
+        s.details_open = false
+    } else if snap.paused {
+        s.starting = false
     }
 
     s.snapshot = move snap
@@ -197,11 +192,6 @@ pub fn AppState.prune_expired(mut s: AppState, now_ns: u64) {
         }
         s.pairings = move kept
     }
-    if s.toast is .Some(t) {
-        if now_ns >= t.until_ns {
-            s.toast = .None
-        }
-    }
 }
 
 pub fn AppState.dismiss_pairing(mut s: AppState, pairing_id: str) {
@@ -238,7 +228,7 @@ pub fn snapshot_from_server(handle: minimoon.ServerHandle) -> AppSnapshot needs 
         custom_name: settings.name.clone()
         paused: handle.is_paused()
         address: handle.display_address()
-        bind_error: handle.bind_error()
+        bind_error: handle.bind_error_info()
         auth: settings.auth
         keep_awake: settings.keep_awake
         active_downloads: handle.active_downloads()

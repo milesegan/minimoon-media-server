@@ -5,6 +5,7 @@ namespace minimoon
 pub shareable extern service PlatformSys {
     fn stdout_is_tty() -> i32 = "mmp_stdout_is_tty"
     fn term_width() -> u32 = "mmp_term_width"
+    fn is_dark_mode() -> i32 = "mmp_is_dark_mode"
     fn hostname(mut out: [u8]) -> i64 = "mmp_hostname"
     fn open_inside(root: [u8], rel: [u8]) -> i32 = "mmp_open_inside"
     fn write_file_atomic_0600(path: [u8], data: [u8]) -> i32 = "mmp_write_file_atomic_0600"
@@ -131,4 +132,8 @@ pub fn platform_is_removable(path: str) -> Option<bool> needs { PlatformSys } {
     } else {
         .Some(rc != 0)
     }
+}
+
+pub fn platform_is_dark_mode() -> bool needs { PlatformSys } {
+    PlatformSys.is_dark_mode() != 0
 }
