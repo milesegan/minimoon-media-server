@@ -3,8 +3,8 @@
 use crate::{
     i18n::current,
     ui::{
-        button_for, detail, digits, display, heading, meter, Kind, Look, Pairing, State, DETAIL,
-        NAME,
+        button_for, detail, display, figures, heading, meter, split_code, Kind, Look, Pairing,
+        State, DETAIL, NAME,
     },
     Command, Playing, TITLE,
 };
@@ -512,32 +512,71 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
 fn code_rows(code: &Pairing, look: Look) -> El {
     let l = current();
     let id = code.request.pairing_id.clone();
+    let (left, fraction) = code.left();
+    let on = look.on_gold;
+    let subtle = on.alpha(0.72);
+    let bar_w = WIDTH - 32.;
+    let dismiss = row()
+        .key("panel-dismiss")
+        .role("button")
+        .label(l.dismiss_code())
+        .focusable(true)
+        .h(24.)
+        .px(9.)
+        .center()
+        .radius(6.)
+        .fill(on.alpha(0.11))
+        .hover(on.alpha(0.19))
+        .press(on.alpha(0.28))
+        .on_press(move |p: &mut Panel, _: &mut Tx| {
+            let id = id.clone();
+            p.app.update(move |s, _| s.dismiss_code(&id));
+        })
+        .child(
+            text(l.dismiss_code())
+                .font(rune::TextStyle::new(11.5, 650.).lh(15.))
+                .color(on),
+        );
     col()
+        .w_full()
         .px(16.)
-        .gap(12.)
+        .py(10.)
+        .gap(10.)
+        .fill(look.gold)
         .child(el().grow(1.))
-        .child(digits(
-            &code.request.code,
-            l.code_label(&code.request.code),
-            (41., 54.),
-            35.,
-            look,
-        ))
+        .child(
+            text(split_code(&code.request.code))
+                .role("img")
+                .label(l.code_label(&code.request.code))
+                .font(figures(
+                    rune::TextStyle::new(36., 800.).tracking(3.).lh(40.),
+                ))
+                .color(on),
+        )
+        .child(
+            el().w_full()
+                .h(3.)
+                .clip_rounded(1.5)
+                .fill(on.alpha(0.18))
+                .a11y_hidden()
+                .child(
+                    el().absolute(0., 0.)
+                        .size(bar_w * fraction, 3.)
+                        .radius(1.5)
+                        .fill(on),
+                ),
+        )
         .child(
             row()
                 .w_full()
                 .center_y()
-                .child(detail(code.left().0, look.ink2).grow(1.))
-                .child(button_for(
-                    "panel-dismiss",
-                    l.dismiss_code(),
-                    Kind::Raised,
-                    look,
-                    move |p: &mut Panel, _: &mut Tx| {
-                        let id = id.clone();
-                        p.app.update(move |s, _| s.dismiss_code(&id));
-                    },
-                )),
+                .child(
+                    text(left)
+                        .font(figures(rune::TextStyle::new(12., 650.).lh(16.)))
+                        .color(subtle)
+                        .grow(1.),
+                )
+                .child(dismiss),
         )
         .child(el().grow(1.))
 }

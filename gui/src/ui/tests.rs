@@ -197,7 +197,7 @@ fn a_full_screen_window_fills_with_folders() {
         for n in 1..6 {
             assert!(place(n)[1] >= place(n - 1)[1] + place(n - 1)[3]);
         }
-        assert!(place(5)[2] > 800., "{:?}", place(5));
+        assert!(place(5)[2] > 600., "{:?}", place(5));
     }
 }
 
@@ -206,14 +206,14 @@ fn the_title_makes_room_for_the_window_buttons() {
     let (state, _commands) = sample();
     let mut rt = window(state, (WIDTH, HEIGHT));
     settle(&mut rt);
-    let plain = rt.presented("moon").unwrap().0[0];
+    let plain = rt.presented("brand").unwrap().0[0];
     rt.set_titlebar_inset(CHROME.titlebar_inset());
     settle(&mut rt);
     let [_, y, _, height] = rt.presented("header").unwrap().0;
-    let moon = rt.presented("moon").unwrap().0[0];
-    assert!(moon > plain);
+    let brand = rt.presented("brand").unwrap().0[0];
+    assert!(brand > plain);
     for [x, light_y, w, h] in CHROME.traffic_light_rects().unwrap() {
-        assert!(x + w < moon && light_y >= y && light_y + h <= y + height);
+        assert!(x + w < brand && light_y >= y && light_y + h <= y + height);
     }
 }
 
@@ -487,16 +487,20 @@ fn pairing_deduplicates_and_expires() {
 }
 
 #[test]
-fn a_waiting_code_replaces_the_devices_until_dismissed() {
+fn a_waiting_code_mounts_above_devices_until_dismissed() {
     let (mut state, _) = sample();
     state.server.as_mut().unwrap().devices = vec![phone("first")];
     state.pair(request());
     let mut rt = window(state, (WIDTH, HEIGHT));
     settle(&mut rt);
-    assert!(rt.find("devices").is_none());
+    assert!(rt.find("pair-1").is_some());
+    assert!(rt.find("devices").is_some());
+    assert!(rt.find("connect").is_none());
     press(&mut rt, "dismiss");
     settle(&mut rt);
+    assert!(rt.find("pair-1").is_none());
     assert!(rt.find("devices").is_some());
+    assert!(rt.find("connect").is_some());
 }
 
 #[test]

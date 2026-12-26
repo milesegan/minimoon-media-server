@@ -1,31 +1,32 @@
-//! The first launch, settings, and what to do when the server can't start.
+//! First launch, settings, and recovery views inside the Nocturne Broadcast Deck bays.
 use super::home::{address, copy_button, step};
 use super::*;
 use minimoon_media_server::server::BindError;
 use rune::Icon;
 use std::path::Path;
 
-pub const INPUT: TextStyle = TextStyle::new(14.5, 400.);
+pub const INPUT: TextStyle = TextStyle::new(13.5, 400.);
 
-/// The box around a text field.
+/// The input field inside Settings and Rename dialog.
 pub fn field(look: Look) -> El {
     row()
-        .h(34.)
+        .h(32.)
         .center_y()
-        .px(11.)
-        .radius(8.)
+        .px(10.)
+        .radius(7.)
         .fill(look.input)
         .border(1., look.input_edge)
 }
 
-fn setting(title: &str, hint: &str, first: bool, look: Look, control: El) -> El {
-    let top = if first { 0. } else { 1. };
+fn setting(title: &str, hint: &str, look: Look, control: El) -> El {
     row()
         .w_full()
-        .min_h(72.)
+        .min_h(58.)
+        .px(16.)
+        .py(10.)
         .center_y()
-        .gap(14.)
-        .border_sides([top, 0., 0., 0.], look.line)
+        .gap(12.)
+        .border_sides([0., 0., 1., 0.], look.line)
         .child(lines(title, hint, look))
         .child(control)
 }
@@ -42,14 +43,17 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
     let offer = |glyph: &'static Icon, title: &str, hint: String, action: El| {
         row()
             .w_full()
-            .min_h(72.)
+            .min_h(60.)
+            .px(16.)
+            .py(10.)
             .center_y()
-            .gap(14.)
+            .gap(12.)
+            .border_sides([0., 0., 1., 0.], look.line)
             .child(tile(glyph, look))
             .child(lines(title, hint, look))
             .child(action)
     };
-    let mut choices = col();
+    let mut choices = col().w_full();
     for (key, glyph, title, path) in [
         ("share-music", &icons::MUSIC, l.music(), &s.music),
         ("share-videos", &icons::FILM, l.videos_folder(), &s.videos),
@@ -64,7 +68,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
                 s.send(Command::Add(vec![path.clone()]))
             })
             .label(format!("{} {title}", l.share()))
-            .px(14.)
+            .px(13.)
             .disabled(s.pending.is_some()),
         ));
     }
@@ -76,7 +80,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
             add_folder(tx)
         }),
     ));
-    let main = main_section(l.choose_what())
+    let main = main_section(l.choose_what(), look)
         .key("first-launch")
         .child(head(l.choose_what(), look))
         .child(middle("choices", choices))
@@ -84,8 +88,10 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
         .child(notice(s, look, note(l.files_stay_here(), look)));
 
     let mut access = col()
-        .pt(6.)
-        .gap(12.)
+        .w_full()
+        .px(14.)
+        .py(12.)
+        .gap(8.)
         .role("radiogroup")
         .label(l.who_connects());
     for (key, asks, title, hint) in [
@@ -110,16 +116,20 @@ fn choice(
     hint: &'static str,
     look: Look,
 ) -> El {
-    let dot = el().size(18., 18.).mt(1.).radius(9.).border(
+    let dot = el().size(16., 16.).mt(2.).radius(8.).border(
         if on { 5. } else { 1.5 },
-        if on { look.accent } else { look.ink2 },
+        if on { look.accent } else { look.dim },
     );
     let dot = if on {
-        dot.fill(Color::srgb(if look.dark { 0x2a1d00 } else { 0xffffff }))
+        dot.fill(if look.dark {
+            look.main
+        } else {
+            Color::srgb(0xffffff)
+        })
     } else {
         dot
     };
-    let card = row()
+    let row = row()
         .key(key.to_owned())
         .role("radio")
         .label(title)
@@ -127,14 +137,11 @@ fn choice(
         .focusable(true)
         .w_full()
         .items_start()
-        .px(14.)
-        .py(15.)
-        .gap(12.)
-        .radius(10.)
-        .border(
-            if on { 2. } else { 1. },
-            if on { look.accent } else { look.line },
-        )
+        .px(12.)
+        .py(11.)
+        .gap(10.)
+        .radius(8.)
+        .border(1., if on { look.accent } else { look.line })
         .on_press(move |s: &mut State, _: &mut Tx| {
             if !on {
                 s.send(Command::Pairing(asks))
@@ -143,30 +150,31 @@ fn choice(
         .child(dot)
         .child(lines(title, hint, look));
     if on {
-        card.fill(look.pick)
+        row.fill(look.pick)
     } else {
-        card.hover(look.tint)
+        row.hover(look.tint)
     }
 }
 
 pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     let save = |s: &mut State, _: &mut Tx| s.save_name();
-    let name = field(look).w(210.).child(
+    let name = field(look).w(166.).child(
         text_input(&s.name, INPUT)
             .key("server-name")
             .label(l.name())
-            .placeholder(default_server_name(), look.ink2)
+            .placeholder(default_server_name(), look.dim)
             .w_full()
             .color(look.ink)
             .on_edit(|s: &mut State| &mut s.name)
             .on_submit(save),
     );
-    let mut rows = col().child(setting(l.name(), l.name_hint(), true, look, name));
+    let mut rows = col()
+        .w_full()
+        .child(setting(l.name(), l.name_hint(), look, name));
     if let Some(on) = v.login {
         rows = rows.child(setting(
             l.at_login(),
             l.at_login_hint(),
-            false,
             look,
             switch("login", l.at_login(), on, look, move |s, _| {
                 s.send(Command::Login(!on))
@@ -177,7 +185,6 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     rows = rows.child(setting(
         l.never_sleep(),
         l.never_sleep_hint(),
-        false,
         look,
         switch("awake", l.never_sleep(), awake, look, move |s, _| {
             s.send(Command::Awake(!awake))
@@ -185,7 +192,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     ));
     let version = foot(look)
         .child(
-            detail(l.this_version(env!("CARGO_PKG_VERSION")), look.ink2)
+            detail(l.this_version(env!("CARGO_PKG_VERSION")), look.dim)
                 .key("version")
                 .grow(1.)
                 .shrink(),
@@ -211,32 +218,34 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
             )
             .disabled(s.checking),
         );
-    let main = main_section(l.settings())
+    let main = main_section(l.settings(), look)
         .key("settings-page")
         .child(head(l.settings(), look))
         .child(middle("settings-list", rows))
         .child(spacer())
         .child(notice(s, look, version));
 
-    let mut help = col();
+    let mut help = col().w_full();
     if let Some(address) = address(v) {
         help = help.child(
             col()
                 .w_full()
-                .pt(6.)
-                .pb(13.)
+                .px(16.)
+                .py(12.)
                 .gap(8.)
+                .border_sides([0., 0., 1., 0.], look.line)
                 .child(lines(l.cant_find(), l.type_address(), look))
                 .child(
                     row()
                         .w_full()
                         .center_y()
+                        .gap(8.)
                         .child(
                             text(address.clone())
                                 .key("address")
                                 .grow(1.)
                                 .shrink()
-                                .font(figures(TextStyle::new(14., 600.).lh(20.)))
+                                .font(figures(TextStyle::new(13., 600.).lh(18.)))
                                 .color(look.ink)
                                 .selectable(true),
                         )
@@ -247,10 +256,9 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     help = help.child(
         col()
             .w_full()
-            .pt(12.)
-            .pb(12.)
+            .px(16.)
+            .py(12.)
             .gap(10.)
-            .border_sides([1., 0., 0., 0.], look.line)
             .child(lines(l.something_wrong(), l.something_wrong_hint(), look))
             .child(
                 row()
@@ -297,7 +305,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
             .as_ref()
             .map_or_else(|| l.failed().into(), |(title, _)| title.clone())
     };
-    let mut steps = col().mt(-8.);
+    let mut steps = col().w_full();
     let mut n = 0;
     let mut add = |steps: El, title: String, hint: &str| {
         n += 1;
@@ -313,14 +321,15 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
             steps = add(steps, l.quit_port_app(e.port), l.then_retry());
         }
         (Some(_), Some((_, advice))) => {
-            steps = steps.child(detail(*advice, look.ink2).wrap().pt(16.).pb(8.));
+            steps = steps.child(detail(*advice, look.ink2).wrap().px(16.).py(14.));
         }
         _ => {
             steps = steps.child(
                 detail(format!("{:#}", failure.error), look.ink)
                     .wrap_anywhere()
                     .selectable(true)
-                    .pt(16.),
+                    .px(16.)
+                    .py(14.),
             );
         }
     }
@@ -348,7 +357,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
             ),
         );
     }
-    let main = main_section(&title)
+    let main = main_section(&title, look)
         .key("failure")
         .role("alert")
         .child(head(title.clone(), look))
@@ -369,20 +378,29 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
         .map(|(name, value)| format!("{name}: {value}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut list = col();
+    let mut list = col().w_full();
     for (name, value) in facts {
         list = list.child(
-            col().w_full().py(9.).child(detail(name, look.ink2)).child(
-                text(value)
-                    .font(TextStyle::new(14., 500.).lh(20.))
-                    .color(look.ink)
-                    .wrap_anywhere()
-                    .selectable(true),
-            ),
+            col()
+                .w_full()
+                .px(16.)
+                .py(10.)
+                .border_sides([0., 0., 1., 0.], look.line)
+                .child(detail(name, look.dim))
+                .child(
+                    text(value)
+                        .font(TextStyle::new(13., 500.).lh(18.))
+                        .color(look.ink)
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
         );
     }
     let side = side_section(l.details(), look)
-        .child(head(l.details(), look).child(copy_button(s, "copy-details", all, look, l)))
+        .child(
+            head(l.details(), look)
+                .child(copy_button(s, "copy-details", all, look, l).h(24.).px(9.)),
+        )
         .child(middle("details", list))
         .child(spacer())
         .child(foot(look).child(data_folder(look, l)));

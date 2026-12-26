@@ -1,4 +1,4 @@
-//! The window: its state, its header, and which view fills the rest.
+//! The window: a 3-bay MiniMoon Nocturne Broadcast Deck.
 mod home;
 mod look;
 mod pages;
@@ -30,17 +30,18 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
-pub const WIDTH: f32 = 816.;
-/// What the first launch, settings and three folders all need.
+pub const WIDTH: f32 = 890.;
+/// Low-slung horizontal deck height (titlebar + 3-bay body).
 pub const HEIGHT: f32 = HEADER + BODY;
-const HEADER: f32 = 68.;
-const BODY: f32 = 330.;
-const SIDE: f32 = 308.;
+const HEADER: f32 = 38.;
+const BODY: f32 = 378.;
+const LEFT: f32 = 236.;
+const SIDE: f32 = 286.;
 /// Beyond this the lists scroll.
-const TALLEST: f32 = 610.;
+const TALLEST: f32 = 600.;
 pub const CHROME: rune::Chrome = rune::Chrome {
     full_size_content: true,
-    traffic_lights: Some((18., (HEADER - rune::Chrome::TRAFFIC_LIGHT) / 2.)),
+    traffic_lights: Some((14., (HEADER - rune::Chrome::TRAFFIC_LIGHT) / 2.)),
     drag_regions: true,
 };
 
@@ -401,7 +402,7 @@ impl State {
     pub fn status(&self, look: Look) -> (String, Color) {
         let l = current();
         if self.failure.is_some() {
-            return (l.not_running().into(), Color::srgb(0xf0685a));
+            return (l.not_running().into(), look.danger);
         }
         let Some(v) = &self.server else {
             return (l.starting().into(), look.resting);
@@ -418,7 +419,7 @@ impl State {
             } else {
                 l.folder_unavailable(&f.name)
             };
-            return (words, Color::srgb(0xf2b33d));
+            return (words, look.warn);
         }
         let words = match v.playing.len() {
             0 => l.sharing_status().into(),
@@ -434,6 +435,24 @@ impl State {
                 .server
                 .as_ref()
                 .is_some_and(|v| !v.paused && !v.folders.is_empty())
+    }
+
+    fn phase(&self) -> Phase {
+        if self.failure.is_some() {
+            return Phase::Error;
+        }
+        let Some(v) = &self.server else {
+            return Phase::Paused;
+        };
+        if v.paused || v.folders.is_empty() {
+            Phase::Paused
+        } else if v.folders.iter().any(|f| f.unavailable.is_some()) {
+            Phase::Warning
+        } else if !v.playing.is_empty() {
+            Phase::Streaming
+        } else {
+            Phase::Sharing
+        }
     }
 }
 
@@ -462,13 +481,13 @@ fn options(
         .role("button")
         .label(current().options_for(name))
         .focusable(true)
-        .size(28., 30.)
-        .mr(-5.)
+        .size(26., 28.)
+        .mr(-4.)
         .center()
-        .radius(8.)
+        .radius(6.)
         .hover(look.tint)
         .press(look.line)
-        .child(icon(&icons::DOTS, 18.).color(look.ink2));
+        .child(icon(&icons::DOTS, 16.).color(look.ink2));
     let pick: Pick = Rc::new(pick);
     if s.native_menus {
         let mut menu = PopupMenu::new();
@@ -516,14 +535,14 @@ fn open_menu(menu: &OpenMenu, look: Look) -> El {
                 .label(label.clone())
                 .focusable(true)
                 .w_full()
-                .h(30.)
+                .h(28.)
                 .px(10.)
                 .center_y()
                 .radius(6.)
                 .hover(look.tint)
                 .child(
                     text(label.clone())
-                        .font(TextStyle::new(14., 400.))
+                        .font(TextStyle::new(13., 400.))
                         .color(if *destructive { look.danger } else { look.ink }),
                 )
                 .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -557,7 +576,7 @@ fn dialog(card: El, look: Look, cx: &mut Cx<State>, dismiss: fn(&mut State)) -> 
         )
 }
 
-/// The last row of the main column: what just happened, or else something worth knowing.
+/// The last row of the center bay: what just happened, or else a quiet note.
 fn notice(s: &State, look: Look, otherwise: El) -> El {
     let l = current();
     let words = |words: String| {
@@ -594,25 +613,33 @@ fn notice(s: &State, look: Look, otherwise: El) -> El {
     let Some(offer) = &s.update else {
         return otherwise.key("notice");
     };
-    let mut foot = foot.child(words(l.update_ready(&offer.version)));
+    let mut foot = foot
+        .fill(look.gold.alpha(if look.dark { 0.10 } else { 0.18 }))
+        .child(words(l.update_ready(&offer.version)));
     #[cfg(feature = "self-update")]
     {
         use crate::updates::Phase;
         foot = match offer.phase {
             Phase::Manual => foot,
             Phase::Ready => foot.child(
-                button("install", l.install_update(), Kind::Raised, look, |s, _| {
-                    if let Some(offer) = &mut s.update {
-                        if !s.checking
-                            && offer.phase == Phase::Ready
-                            && s.commands
-                                .send(Command::Install(offer.version.clone()))
-                                .is_ok()
-                        {
-                            offer.phase = Phase::Installing;
+                button(
+                    "install",
+                    l.install_update(),
+                    Kind::Primary,
+                    look,
+                    |s, _| {
+                        if let Some(offer) = &mut s.update {
+                            if !s.checking
+                                && offer.phase == Phase::Ready
+                                && s.commands
+                                    .send(Command::Install(offer.version.clone()))
+                                    .is_ok()
+                            {
+                                offer.phase = Phase::Installing;
+                            }
                         }
-                    }
-                })
+                    },
+                )
                 .disabled(s.checking),
             ),
             Phase::Installing => foot.child(detail(l.installing(), look.ink2)),
@@ -626,7 +653,7 @@ fn notice(s: &State, look: Look, otherwise: El) -> El {
                         } else {
                             l.restart()
                         },
-                        Kind::Raised,
+                        Kind::Primary,
                         look,
                         |s, _| {
                             let _ = s.commands.send(Command::Restart);
@@ -662,11 +689,11 @@ fn notice(s: &State, look: Look, otherwise: El) -> El {
 }
 
 fn note(words: &str, look: Look) -> El {
-    foot(look).child(detail(words, look.ink2).shrink().wrap())
+    foot(look).child(detail(words, look.dim).shrink().wrap())
 }
 
-/// The big left-hand section.
-fn main_section(label: &str) -> El {
+/// The recessed center bay.
+fn main_section(label: &str, look: Look) -> El {
     col()
         .role("region")
         .label(label.to_owned())
@@ -674,107 +701,204 @@ fn main_section(label: &str) -> El {
         .shrink()
         .min_w(0.)
         .min_h(0.)
-        .px(22.)
+        .fill(look.main)
 }
 
-/// The narrow right-hand section.
+/// The right-hand bay (Devices, Pairing, Connect, Troubleshooting).
 fn side_section(label: &str, look: Look) -> El {
     col()
         .role("region")
         .label(label.to_owned())
         .w(SIDE)
         .min_h(0.)
-        .px(20.)
         .fill(look.side)
-        .border_sides(
-            [0., 0., 0., 1.],
-            if look.dark {
-                Color::srgb(0).alpha(0.35)
-            } else {
-                look.line
-            },
-        )
+        .border_sides([0., 0., 0., 1.], look.line)
 }
 
-/// The part of a section between its head and foot, which scrolls when there's too much. It
-/// reaches into the section's padding so shadows aren't cut off.
+/// Scrollable region between a bay's header and footer.
 fn middle(key: &str, content: El) -> El {
     content
         .key(key.to_owned())
-        .mx(-20.)
-        .px(20.)
+        .w_full()
         .shrink()
         .min_h(0.)
         .frame_motion(rune::Anim::INSTANT)
         .scroll(ScrollSpec::default())
 }
 
-fn header(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
-    let (status, led) = s.status(look);
-    let title = s.title().to_owned();
+/// Slim 38px machined titlebar & drag region.
+fn header(cx: &mut Cx<State>, look: Look) -> El {
     let lights = cx.titlebar_inset() > 0.;
-    let bar = look
-        .bar(row())
+    look.bar(row())
         .key("header")
         .w_full()
         .h(HEADER)
         .center_y()
-        .pl(if lights { 94. } else { 18. })
-        .pr(20.)
-        .gap(12.)
+        .pl(if lights { 86. } else { 16. })
+        .pr(16.)
+        .gap(10.)
         .window_drag()
-        .child(moon(s.is_sharing(), look))
         .child(
-            col()
+            text(TITLE.to_uppercase())
+                .key("brand")
+                .font(figures(TextStyle::new(11., 650.).tracking(1.2).lh(14.)))
+                .color(look.ink2)
+                .truncate(),
+        )
+        .child(spacer())
+        .child(
+            text(env!("CARGO_PKG_VERSION"))
+                .font(figures(TextStyle::new(11.5, 500.).lh(14.)))
+                .color(look.dim),
+        )
+}
+
+/// Compact library summary for the Left Broadcast Bay.
+fn library_summary(v: &Snapshot, l: Locale) -> String {
+    let songs: usize = v
+        .folders
+        .iter()
+        .filter(|f| f.available)
+        .map(|f| f.songs)
+        .sum();
+    let videos: usize = v
+        .folders
+        .iter()
+        .filter(|f| f.available)
+        .map(|f| f.videos)
+        .sum();
+    match (songs, videos) {
+        (0, 0) => l.files(
+            v.folders
+                .iter()
+                .filter(|f| f.available)
+                .map(|f| f.files)
+                .sum(),
+        ),
+        (s, 0) => l.songs(s),
+        (0, v) => l.videos(v),
+        (s, v) => format!("{} · {}", l.songs(s), l.videos(v)),
+    }
+}
+
+/// The Left Broadcast Bay: lunar status, VU meter, server identity, IP, and primary controls.
+fn left_bay(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
+    let (status, led) = s.status(look);
+    let phase = s.phase();
+    let title = s.title().to_owned();
+    let playing = s.failure.is_none()
+        && s.server
+            .as_ref()
+            .is_some_and(|v| !v.paused && !v.playing.is_empty());
+
+    // Top row: lunar phase mark + status + hardware VU bars.
+    let status_row = row()
+        .w_full()
+        .items_start()
+        .gap(8.)
+        .child(moon_phase(phase, look))
+        .child(
+            text(status.clone())
+                .key("status")
+                .role("status")
+                .font(figures(TextStyle::new(11.5, 650.).lh(15.)))
+                .color(led)
+                .mt(1.5)
                 .grow(1.)
                 .shrink()
-                .min_w(0.)
-                .child(
-                    text(title.clone())
-                        .key("title")
-                        .role("heading")
-                        .font(display(21., 25.))
-                        .color(look.ink)
-                        .truncate()
-                        .help_when_truncated(title),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(7.)
-                        .child(el().size(8., 8.).radius(4.).fill(led))
-                        .child(
-                            detail(status.clone(), look.ink2)
-                                .key("status")
-                                .role("status")
-                                .shrink()
-                                .truncate()
-                                .help_when_truncated(status),
-                        ),
-                ),
-        );
-    let mut buttons = row().gap(8.);
+                .wrap(),
+        )
+        .child(row().pt(3.).child(if playing {
+            meter(look.sharing, cx.is_reduced_motion())
+        } else {
+            meter(look.line, true)
+        }));
+
+    // Server title + click-to-copy address + library tally.
+    let mut identity = col().w_full().gap(6.).child(
+        text(title.clone())
+            .key("title")
+            .role("heading")
+            .font(display(20., 25.))
+            .color(look.ink)
+            .wrap(),
+    );
+
+    if let Some(v) = &s.server {
+        if let Some(addr) =
+            home::address(v).filter(|_| !v.folders.is_empty() && !v.paused && s.failure.is_none())
+        {
+            let copied = s.just_copied();
+            let copy_val = addr.clone();
+            identity = identity.child(
+                row()
+                    .key("deck-address")
+                    .role("button")
+                    .label(l.copy())
+                    .focusable(true)
+                    .h(24.)
+                    .px(6.)
+                    .mx(-6.)
+                    .gap(6.)
+                    .center_y()
+                    .radius(6.)
+                    .hover(look.tint)
+                    .press(look.line)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        tx.copy(copy_val.clone());
+                        s.copied = Some(Instant::now());
+                    })
+                    .child(
+                        text(if copied {
+                            l.copied().into()
+                        } else {
+                            addr.clone()
+                        })
+                        .font(figures(TextStyle::new(12.5, 500.).lh(16.)))
+                        .color(if copied { look.sharing } else { look.ink2 })
+                        .shrink()
+                        .truncate(),
+                    )
+                    .child(
+                        icon(if copied { &icons::CHECK } else { &icons::COPY }, 13.)
+                            .color(if copied { look.sharing } else { look.dim }),
+                    ),
+            );
+        }
+        if !v.folders.is_empty() {
+            identity = identity.child(detail(library_summary(v, l), look.dim).truncate());
+        }
+    }
+
+    // Bottom controls anchored cleanly above a hairline.
+    let mut controls = col()
+        .w_full()
+        .pt(12.)
+        .gap(8.)
+        .border_sides([1., 0., 0., 0.], look.line);
     let action = |key: &str, label: &str, kind, act: fn(&mut State, &mut Tx)| {
         button(key, label, kind, look, act)
+            .w_full()
             .h(32.)
-            .px(14.)
+            .px(12.)
             .disabled(s.pending.is_some())
     };
+    let mut has_controls = false;
     if s.settings_open {
-        buttons = buttons.child(
-            button("done", l.done(), Kind::Raised, look, |s, _| {
+        controls = controls.child(
+            button("done", l.done(), Kind::Primary, look, |s, _| {
                 s.close_settings()
             })
-            .h(32.)
-            .px(14.),
+            .w_full()
+            .h(32.),
         );
+        has_controls = true;
     } else if s.failure.is_some() {
         let busy = matches!(
             s.pending,
             Some(Command::Start | Command::Pause(false) | Command::Port(_))
         );
-        buttons = buttons.child(action(
+        controls = controls.child(action(
             "retry",
             if busy { l.starting() } else { l.retry() },
             Kind::Primary,
@@ -786,8 +910,9 @@ fn header(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
                 })
             },
         ));
+        has_controls = true;
     } else if let Some(v) = s.server.as_ref().filter(|v| !v.folders.is_empty()) {
-        buttons = buttons.child(if v.paused {
+        controls = controls.child(if v.paused {
             let label = if s.pending == Some(Command::Pause(false)) {
                 l.starting()
             } else {
@@ -797,23 +922,61 @@ fn header(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
                 s.send(Command::Pause(false))
             })
         } else {
-            action("pause", l.pause_sharing(), Kind::Raised, |s, _| {
+            action("pause", l.pause_sharing(), Kind::Solid, |s, _| {
                 s.send(Command::Pause(true))
             })
         });
+        has_controls = true;
     }
+
     if s.server.is_some() && !s.settings_open {
-        buttons = buttons.child(
-            button("settings", "", Kind::Raised, look, |s, _| s.open_settings())
+        controls = controls.child(
+            row()
+                .key("settings")
+                .role("button")
                 .label(l.settings())
                 .help(l.settings())
-                .h(32.)
-                .px(4.)
-                .gap(0.)
-                .child(icon(&icons::SETTINGS, 20.).color(look.ink)),
+                .focusable(true)
+                .w_full()
+                .h(30.)
+                .px(10.)
+                .gap(7.)
+                .center()
+                .radius(7.)
+                .fill(look.button_fill)
+                .border(1., look.button_edge)
+                .hover_brightness(1.07)
+                .press_brightness(0.93)
+                .on_press(|s: &mut State, _: &mut Tx| s.open_settings())
+                .child(icon(&icons::SETTINGS, 15.).color(look.ink2))
+                .child(
+                    text(l.settings())
+                        .font(TextStyle::new(12.5, 550.).lh(16.))
+                        .color(look.ink),
+                ),
         );
+        has_controls = true;
     }
-    bar.child(buttons)
+
+    let mut bay = col()
+        .key("deck-left")
+        .role("region")
+        .label(s.title().to_owned())
+        .w(LEFT)
+        .min_h(0.)
+        .px(18.)
+        .pt(16.)
+        .pb(14.)
+        .gap(14.)
+        .fill(look.side)
+        .border_sides([0., 1., 0., 0.], look.line)
+        .child(status_row)
+        .child(identity)
+        .child(spacer());
+    if has_controls {
+        bay = bay.child(controls);
+    }
+    bay
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -823,7 +986,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     let look = Look::new(dark);
     let l = current();
-    cx.focus_ring(2., 2., Color::srgb(0x6d9bff));
+    cx.focus_ring(2., 2., look.accent);
     let fills = cx.is_full_screen() || cx.is_maximized();
     let (main, side) = if let Some(failure) = s.failure.as_ref().filter(|_| !s.settings_open) {
         pages::failed(s, failure, look, l)
@@ -836,7 +999,7 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             home::home(s, v, look, cx, l)
         }
     } else {
-        (main_section(TITLE), side_section("", look))
+        (main_section(TITLE, look), side_section("", look))
     };
     let mut body = row()
         .key("body")
@@ -844,12 +1007,13 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .items_stretch()
         .min_h(BODY)
         .shrink()
+        .child(left_bay(s, look, cx, l))
         .child(main)
         .child(side);
     let mut root = col()
         .key("root")
         .w_full()
-        .fill(look.main)
+        .fill(look.side)
         .pt(cx.full_screen_top_inset());
     if fills {
         body = body.grow(1.).min_h(0.);
@@ -859,7 +1023,7 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         body = body.max_h(limit - HEADER).min_h(BODY.min(limit - HEADER));
         root = root.max_h(limit);
     }
-    root = root.child(header(s, look, cx, l)).child(body);
+    root = root.child(header(cx, look)).child(body);
     if s.server.is_some() {
         root = root
             .on_drop_files(|s: &mut State, paths, _| {
