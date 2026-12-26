@@ -1,4 +1,4 @@
-//! Center & Right bays of the Nocturne Broadcast Deck: shared folders, devices, and pairing plates.
+//! The folders, the devices, and new devices' codes.
 use super::*;
 use crate::{display_path, Playing};
 use minimoon_media_server::{
@@ -12,9 +12,9 @@ use std::path::{Component, Path};
 const COVER: f32 = 38.;
 /// How far each cover peeks past the one in front of it.
 const PEEK: f32 = 5.;
-const ROW: f32 = 58.;
+const ROW: f32 = 60.;
 /// With fewer folders there's room to show the drop target underneath.
-const ROOMY: usize = 3;
+const ROOMY: usize = 4;
 
 pub fn home(s: &State, v: &Snapshot, look: Look, cx: &mut Cx<State>, l: Locale) -> (El, El) {
     (
@@ -125,7 +125,7 @@ fn progress(f: &SharedFolderStatus) -> Option<(usize, usize)> {
     }
 }
 
-/// Compact cover stack when album/film art is available.
+/// A few covers from the folder.
 fn cover_stack(covers: &[Pixels], look: Look) -> El {
     let mut stack = el().size(COVER + 2. * PEEK, COVER).a11y_hidden();
     for (behind, cover) in covers.iter().take(3).enumerate().rev() {
@@ -171,50 +171,35 @@ fn counts(f: &SharedFolderStatus, look: Look, l: Locale) -> El {
 fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
     let id = f.id;
     let offline = f.unavailable.is_some();
+    let asleep = offline || v.paused;
     let prog = progress(f);
     let (status, warn) = folder_status(f, l);
     let covers = v.art.get(&id).map_or(&[][..], |art| &art.covers);
 
-    let dot_color = if offline || v.paused {
-        look.dim
-    } else if warn || prog.is_some() {
-        look.warn
+    let mut leading = el().size(COVER + 2. * PEEK, COVER);
+    leading = leading.child(if covers.is_empty() {
+        let glyph = match (f.songs, f.videos) {
+            (1.., 0) => &icons::MUSIC,
+            (0, 1..) => &icons::FILM,
+            _ => &icons::FOLDER,
+        };
+        tile(glyph, look).opacity(if asleep { 0.6 } else { 1. })
+    } else if asleep {
+        cover_stack(covers, look).opacity(0.6).grayscale(1.)
     } else {
-        look.sharing
-    };
+        cover_stack(covers, look)
+    });
+    if warn {
+        leading = leading.child(
+            el().absolute(-4., -4.)
+                .size(12., 12.)
+                .radius(6.)
+                .fill(look.gold)
+                .border(2., look.main),
+        );
+    }
 
-    // Show sleek cover stack if art exists, otherwise a crisp non-boxy status dot.
-    let leading = if !covers.is_empty() {
-        let mut face = cover_stack(covers, look);
-        if offline {
-            face = face.opacity(0.45).grayscale(1.);
-        } else if v.paused {
-            face = face.opacity(0.45).saturate(0.6);
-        }
-        let mut art = el().size(COVER + 2. * PEEK, COVER).child(face);
-        if warn {
-            art = art.child(
-                el().absolute(-3., -3.)
-                    .size(10., 10.)
-                    .radius(5.)
-                    .fill(look.gold)
-                    .border(1.5, look.main),
-            );
-        }
-        art
-    } else {
-        row()
-            .size(14., 14.)
-            .center()
-            .a11y_hidden()
-            .child(el().size(7., 7.).radius(3.5).fill(dot_color))
-    };
-
-    let ink = if warn || prog.is_some() {
-        look.warn
-    } else {
-        look.dim
-    };
+    let ink = if warn { look.warn } else { look.dim };
     let mut second = detail(status.clone(), ink)
         .key(format!("status-{id}"))
         .truncate()
@@ -234,7 +219,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
     let path = f.path.clone();
     let name = f.name.clone();
     let shown = display_path(&f.path).display().to_string();
-    let words = col()
+    let mut words = col()
         .grow(1.)
         .shrink()
         .min_w(0.)
@@ -242,16 +227,32 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
         .child(
             text(name.clone())
                 .font(NAME)
-                .color(if offline { look.ink2 } else { look.ink })
+                .color(if asleep { look.ink2 } else { look.ink })
                 .truncate()
                 .help_when_truncated(name.clone()),
         )
         .child(second);
+    if let Some((done, total)) = prog {
+        let share = (done as f32 / total.max(1) as f32).clamp(0.02, 1.);
+        words = words.child(
+            row()
+                .w_full()
+                .h(3.)
+                .mt(5.)
+                .clip_rounded(1.5)
+                .fill(look.track)
+                .role("progressbar")
+                .label(status)
+                .child(el().grow(share).h(3.).radius(1.5).fill(look.accent))
+                .child(el().grow(1. - share)),
+        );
+    }
 
-    let main_row = row()
-        .w_full()
+    let row = row()
         .h(ROW)
-        .px(16.)
+        .mx(EDGE - 12.)
+        .px(12.)
+        .radius(8.)
         .gap(12.)
         .center_y()
         .hover(look.tint)
@@ -282,35 +283,11 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
             },
         ));
 
-    let mut container = col()
-        .key(id.to_string())
-        .w_full()
-        .border_sides([0., 0., 1., 0.], look.line)
-        .child(main_row);
-
-    // Flush 2px hairline gold progress bar along the bottom edge while indexing.
-    if let Some((done, total)) = prog {
-        let share = (done as f32 / total.max(1) as f32).clamp(0.02, 1.);
-        container = container.child(
-            row()
-                .w_full()
-                .h(2.5)
-                .fill(look.line)
-                .role("progressbar")
-                .label(status)
-                .child(el().grow(share).h(2.5).fill(look.warn))
-                .child(el().grow(1. - share)),
-        );
-    }
-
-    container
+    col().key(id.to_string()).w_full().child(row)
 }
 
 fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
     let mut list = col().w_full();
-    if v.paused {
-        list = list.opacity(0.68);
-    }
     for f in &v.folders {
         list = list.child(folder(s, v, f, look, l));
     }
@@ -321,11 +298,11 @@ fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
                 .role("button")
                 .label(l.add_folder())
                 .focusable(true)
-                .mx(16.)
-                .my(12.)
-                .h(48.)
+                .mx(EDGE)
+                .my(8.)
+                .h(52.)
                 .px(14.)
-                .gap(10.)
+                .gap(12.)
                 .radius(8.)
                 .center_y()
                 .border(1., look.dash)
@@ -343,11 +320,6 @@ fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
         );
     }
 
-    let heading_text = if v.folders.len() > ROOMY {
-        format!("{} · {:02}", l.folders(), v.folders.len())
-    } else {
-        l.folders().into()
-    };
     let rescan_btn = row()
         .key("quick-rescan")
         .role("button")
@@ -363,17 +335,15 @@ fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
         .on_press(|s: &mut State, _: &mut Tx| s.send(Command::Rescan(None)))
         .child(icon(&icons::REFRESH, 14.).color(look.ink2));
 
-    let bar = head(heading_text, look).child(rescan_btn).child(adder(
-        "add",
-        l.add_folder(),
-        look,
-        |_, tx| add_folder(tx),
-    ));
+    let count = (v.folders.len() > ROOMY).then(|| l.number(v.folders.len()));
+    let bar = head_with_count(l.folders(), count, look)
+        .child(rescan_btn)
+        .child(adder("add", l.add_folder(), look, |_, tx| add_folder(tx)).help(l.can_drop()));
 
-    let hint = if v.folders.len() < ROOMY {
-        l.files_stay()
+    let words = if v.folders.len() == 1 {
+        l.files_stay().to_owned()
     } else {
-        l.can_drop()
+        library_summary(v, l)
     };
 
     main_section(l.folders(), look)
@@ -381,11 +351,26 @@ fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
         .child(bar)
         .child(middle("folder-list", list))
         .child(spacer())
-        .child(notice(s, look, note(hint, look)))
+        .child(notice(s, look, note(&words, look)))
+}
+
+/// What a device looks like, as far as its app says.
+fn device_glyph(name: &str, platform: &str) -> &'static rune::Icon {
+    let is = |word: &str| platform.to_lowercase().contains(word);
+    if is("tv") {
+        &icons::TV
+    } else if is("mac") || is("windows") || is("linux") {
+        &icons::COMPUTER
+    } else if is("ipad") || name.contains("iPad") {
+        &icons::TABLET
+    } else {
+        &icons::PHONE
+    }
 }
 
 fn device_row(
     name: String,
+    glyph: &'static rune::Icon,
     detail_line: String,
     playing: Option<&Playing>,
     look: Look,
@@ -393,21 +378,25 @@ fn device_row(
 ) -> El {
     let leading = match playing.and_then(|p| p.art.as_ref()) {
         Some(art) => look
-            .small_tile(el().size(34., 34.).radius(6.))
+            .small_tile(el().size(COVER, COVER).radius(6.))
             .a11y_hidden()
             .child(
-                el().size(34., 34.)
+                el().size(COVER, COVER)
                     .clip_rounded(6.)
                     .pixels_fit(art, SurfaceFit::Fill)
                     .border(1., look.rim()),
             ),
-        None => row().size(12., 12.).center().a11y_hidden().child(
-            el().size(6.5, 6.5).radius(3.25).fill(if playing.is_some() {
-                look.sharing
+        None => row()
+            .size(COVER, COVER)
+            .center()
+            .radius(7.)
+            .fill(look.tint)
+            .a11y_hidden()
+            .child(icon(glyph, 22.).color(if playing.is_some() {
+                look.live
             } else {
-                look.line
-            }),
-        ),
+                look.tile_ink
+            })),
     };
     let ink = if playing.is_some() {
         look.live
@@ -424,14 +413,13 @@ fn device_row(
         second = second.child(meter(ink, still));
     }
     row()
-        .w_full()
-        .min_h(48.)
-        .px(16.)
-        .py(6.)
+        .h(54.)
+        .mx(EDGE - 12.)
+        .px(12.)
+        .radius(8.)
         .center_y()
-        .gap(10.)
+        .gap(12.)
         .hover(look.tint)
-        .border_sides([0., 0., 1., 0.], look.line)
         .child(leading)
         .child(
             col()
@@ -458,6 +446,7 @@ fn paired(s: &State, v: &Snapshot, d: &PairedDevice, look: Look, still: bool, l:
     let id = d.client_id.clone();
     device_row(
         d.client_name.clone(),
+        device_glyph(&d.client_name, &d.platform),
         match playing {
             Some(p) => l.playing(&p.title),
             None => l.app_on(&d.app, &d.platform),
@@ -481,33 +470,38 @@ fn paired(s: &State, v: &Snapshot, d: &PairedDevice, look: Look, still: bool, l:
     ))
 }
 
-/// Solid moonlight-gold pairing plate mounted at the top of the Right Bay.
+/// A new device's code, in gold over everything else on its side of the window.
 fn pairing_plate(p: &Pairing, waiting: &[Pairing], look: Look, l: Locale) -> El {
     let r = &p.request;
     let id = r.pairing_id.clone();
-    let title = l.wants_to_connect(&r.client_name);
     let (left, fraction) = p.left();
     let on = look.on_gold;
-    let subtle = on.alpha(0.72);
-    let bar_w = SIDE - 32.;
+    let subtle = on.alpha(0.76);
+    let line = |words: String, font: TextStyle, color: Color| {
+        text(words.clone())
+            .font(font)
+            .color(color)
+            .truncate()
+            .help_when_truncated(words)
+    };
 
-    let dismiss_btn = row()
+    let dismiss = row()
         .key("dismiss")
         .role("button")
         .label(l.dismiss_code())
         .help(l.not_yours())
         .focusable(true)
-        .h(22.)
-        .px(7.)
+        .h(24.)
+        .px(9.)
         .center()
-        .radius(5.)
-        .fill(on.alpha(0.11))
-        .hover(on.alpha(0.19))
-        .press(on.alpha(0.28))
+        .radius(6.)
+        .fill(on.alpha(0.10))
+        .hover(on.alpha(0.18))
+        .press(on.alpha(0.26))
         .on_press(move |s: &mut State, _: &mut Tx| s.dismiss_code(&id))
         .child(
             text(l.dismiss_code())
-                .font(TextStyle::new(11., 650.).lh(14.))
+                .font(TextStyle::new(12., 600.).lh(16.))
                 .color(on),
         );
 
@@ -515,72 +509,39 @@ fn pairing_plate(p: &Pairing, waiting: &[Pairing], look: Look, l: Locale) -> El 
         .key(r.pairing_id.clone())
         .role("alert")
         .w_full()
-        .px(16.)
-        .pt(10.)
-        .pb(12.)
-        .gap(4.)
+        .px(EDGE)
+        .pt(14.)
         .fill(look.gold)
-        .border_sides([0., 0., 1., 0.], on.alpha(0.18))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.)
-                .child(
-                    text(left)
-                        .font(figures(TextStyle::new(11., 700.).tracking(0.6).lh(14.)))
-                        .color(subtle)
-                        .grow(1.)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(dismiss_btn),
-        )
-        .child(
-            col()
-                .w_full()
-                .child(
-                    text(title)
-                        .font(TextStyle::new(13., 700.).lh(17.))
-                        .color(on)
-                        .truncate(),
-                )
-                .child(
-                    text(l.enter_code_in(&r.app))
-                        .font(TextStyle::new(11.5, 500.).lh(15.))
-                        .color(subtle)
-                        .truncate(),
-                ),
-        )
+        .child(line(
+            l.wants_to_connect(&r.client_name),
+            TextStyle::new(14.5, 650.).tracking(-0.1).lh(20.),
+            on,
+        ))
+        .child(line(l.enter_code_in(&r.app), DETAIL, subtle))
         .child(
             text(split_code(&r.code))
                 .role("img")
                 .label(l.code_label(&r.code))
-                .font(figures(TextStyle::new(28., 800.).tracking(2.2).lh(31.)))
+                .font(figures(TextStyle::new(38., 700.).tracking(1.5).lh(46.)))
                 .color(on)
-                .mt(1.),
+                .mt(4.),
         )
         .child(
-            el().w_full()
-                .h(3.)
-                .mt(2.)
-                .clip_rounded(1.5)
-                .fill(on.alpha(0.18))
-                .a11y_hidden()
-                .child(
-                    el().absolute(0., 0.)
-                        .size(bar_w * fraction, 3.)
-                        .radius(1.5)
-                        .fill(on),
-                ),
+            row()
+                .w_full()
+                .mt(6.)
+                .center_y()
+                .gap(8.)
+                .child(line(left, figures(DETAIL), subtle).grow(1.).shrink())
+                .child(dismiss),
         );
 
     for other in waiting.iter().take(2) {
         plate = plate.child(
             row()
                 .w_full()
-                .pt(6.)
-                .mt(2.)
+                .pt(7.)
+                .mt(8.)
                 .gap(8.)
                 .border_sides([1., 0., 0., 0.], on.alpha(0.14))
                 .child(
@@ -599,7 +560,17 @@ fn pairing_plate(p: &Pairing, waiting: &[Pairing], look: Look, l: Locale) -> El 
         );
     }
 
-    plate
+    // The time left drains along the bottom edge.
+    plate.child(
+        row()
+            .h(3.)
+            .mt(10.)
+            .mx(-EDGE)
+            .fill(on.alpha(0.18))
+            .a11y_hidden()
+            .child(el().grow(fraction).h(3.).fill(on))
+            .child(el().grow(1. - fraction)),
+    )
 }
 
 fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
@@ -618,9 +589,6 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
     }
 
     let mut list = col().w_full();
-    if v.paused {
-        list = list.opacity(0.65);
-    }
     for d in &v.devices {
         list = list.child(paired(s, v, d, look, still, l));
     }
@@ -628,6 +596,7 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
         let address = p.address.map(|a| a.to_string()).unwrap_or_default();
         list = list.child(device_row(
             l.device_at(address),
+            &icons::PHONE,
             l.playing(&p.title),
             Some(p),
             look,
@@ -640,13 +609,7 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
         bay = bay.child(pairing_plate(pairing, &s.pairings[1..], look, l));
     }
 
-    let header_title = if !v.devices.is_empty() {
-        format!("{} · {:02}", l.devices(), v.devices.len())
-    } else {
-        l.devices().into()
-    };
-
-    let mut devices_head = head(header_title, look);
+    let mut devices_head = head(l.devices(), look);
     if s.pairings.is_empty() {
         devices_head = devices_head.child(adder("connect", l.connect_button(), look, |s, _| {
             s.connect_open = true
@@ -654,8 +617,9 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
     }
 
     bay.child(devices_head)
-        .child(ask_code_row(v, look, l))
         .child(middle("device-list", list))
+        .child(spacer())
+        .child(ask_code_row(v, look, l))
 }
 
 fn disconnect(v: &Snapshot, d: &PairedDevice, look: Look, l: Locale) -> El {
@@ -691,12 +655,12 @@ fn disconnect(v: &Snapshot, d: &PairedDevice, look: Look, l: Locale) -> El {
 fn ask_code_row(v: &Snapshot, look: Look, l: Locale) -> El {
     let on = v.pairing;
     row()
-        .w_full()
-        .px(16.)
-        .py(8.)
+        .mx(EDGE)
+        .pt(12.)
+        .pb(14.)
         .center_y()
-        .gap(10.)
-        .border_sides([0., 0., 1., 0.], look.line)
+        .gap(12.)
+        .border_sides([1., 0., 0., 0.], look.line)
         .child(
             col()
                 .grow(1.)
@@ -749,11 +713,10 @@ pub fn copy_button(s: &State, key: &str, what: String, look: Look, l: Locale) ->
 pub fn step(n: usize, title: String, hint: &str, look: Look) -> El {
     row()
         .w_full()
-        .px(16.)
-        .py(11.)
+        .px(EDGE)
+        .py(9.)
         .center_y()
-        .gap(11.)
-        .border_sides([0., 0., 1., 0.], look.line)
+        .gap(12.)
         .child(
             row()
                 .size(22., 22.)
@@ -776,8 +739,9 @@ fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
             button("connect-done", l.done(), Kind::Raised, look, |s, _| {
                 s.connect_open = false
             })
-            .h(24.)
-            .px(9.),
+            .h(26.)
+            .px(11.)
+            .mr(8.),
         );
     }
     let last = if v.pairing {
@@ -803,7 +767,8 @@ fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
         ));
     if let Some(address) = address(v) {
         section = section.child(spacer()).child(
-            foot(look)
+            foot()
+                .pb(14.)
                 .child(
                     col()
                         .grow(1.)

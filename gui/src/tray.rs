@@ -3,8 +3,8 @@
 use crate::{
     i18n::current,
     ui::{
-        button_for, detail, display, figures, heading, meter, split_code, Kind, Look, Pairing,
-        State, DETAIL, NAME,
+        button_for, detail, display, figures, heading, meter, sky, split_code, Kind, Look, Moon,
+        Pairing, Phase, State, DETAIL, NAME,
     },
     Command, Playing, TITLE,
 };
@@ -18,6 +18,7 @@ const WIDTH: f32 = 320.;
 /// Room around the panel for its shadow.
 const MARGIN: f32 = 24.;
 const BAR: f32 = 62.;
+const MOON: f32 = 44.;
 const ROW: f32 = 66.;
 const FOOT: f32 = 54.;
 /// Rows beyond this only show in the window.
@@ -62,6 +63,7 @@ impl Mark {
 struct Summary {
     title: String,
     status: String,
+    phase: Phase,
     sharing: bool,
     /// Whether sharing is paused; `None` while there's nothing to pause.
     paused: Option<bool>,
@@ -99,6 +101,7 @@ impl Summary {
                 // The words don't depend on light or dark.
                 s.status(Look::new(false)).0
             },
+            phase: s.phase(),
             sharing: s.is_sharing(),
             paused: v
                 .filter(|v| !v.folders.is_empty() && s.failure().is_none())
@@ -142,6 +145,7 @@ pub struct Panel {
     app: AppHandle<State>,
     handle: Option<OverlayHandle<Panel>>,
     focused: bool,
+    moon: Moon,
 }
 
 impl Panel {
@@ -215,6 +219,7 @@ impl Background {
                     app: handle.clone(),
                     handle: None,
                     focused: false,
+                    moon: Moon::new(MOON),
                 },
             );
             let own = overlay.clone();
@@ -428,14 +433,23 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
         ),
         None => (s.title.clone(), s.status.clone()),
     };
-    let mut bar = look.bar(row()).w_full().h(BAR).px(16.).gap(10.).center_y();
+    let mut bar = row()
+        .child(sky(s.phase, [0.12, 0.5], look))
+        .w_full()
+        .h(BAR)
+        .px(16.)
+        .gap(12.)
+        .center_y();
+    if s.code.is_none() {
+        bar = bar.child(p.moon.view(s.phase, MOON, look, true));
+    }
     bar = bar.child(
         col()
             .grow(1.)
             .shrink()
             .min_w(0.)
-            .child(heading(title, look).font(display(18., 22.)).truncate())
-            .child(detail(status, look.ink2).truncate()),
+            .child(heading(title, look).font(display(16., 20.)).truncate())
+            .child(detail(status, look.ink.alpha(0.85)).truncate()),
     );
     if let Some(paused) = s.paused.filter(|_| s.code.is_none()) {
         bar = bar.child(
@@ -471,7 +485,6 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
         .gap(8.)
         .center_y()
         .fill(look.side)
-        .border_sides([1., 0., 0., 0.], look.line)
         .child(
             button_for(
                 "panel-open",
@@ -669,6 +682,7 @@ mod tests {
                 app: window.handle(),
                 handle: None,
                 focused: false,
+                moon: Moon::new(MOON),
             })
             .args([
                 "--snap".into(),

@@ -606,6 +606,17 @@ impl Locale {
             },
         )
     }
+    /// Songs and videos, counted together.
+    pub fn both(self, songs: String, videos: String) -> String {
+        match self {
+            Self::En => format!("{songs} and {videos}"),
+            Self::De => format!("{songs} und {videos}"),
+            Self::Es => format!("{songs} y {videos}"),
+            Self::Fr => format!("{songs} et {videos}"),
+            Self::Ja => format!("{songs}、{videos}"),
+        }
+    }
+
     pub fn videos(self, n: usize) -> String {
         self.count(
             n,

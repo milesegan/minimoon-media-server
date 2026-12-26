@@ -1,4 +1,4 @@
-//! First launch, settings, and recovery views inside the Nocturne Broadcast Deck bays.
+//! First launch, settings, and what to do when the server can't start.
 use super::home::{address, copy_button, step};
 use super::*;
 use minimoon_media_server::server::BindError;
@@ -21,12 +21,11 @@ pub fn field(look: Look) -> El {
 fn setting(title: &str, hint: &str, look: Look, control: El) -> El {
     row()
         .w_full()
-        .min_h(58.)
-        .px(16.)
-        .py(10.)
+        .min_h(56.)
+        .px(EDGE)
+        .py(9.)
         .center_y()
         .gap(12.)
-        .border_sides([0., 0., 1., 0.], look.line)
         .child(lines(title, hint, look))
         .child(control)
 }
@@ -44,11 +43,10 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
         row()
             .w_full()
             .min_h(60.)
-            .px(16.)
-            .py(10.)
+            .px(EDGE)
+            .py(9.)
             .center_y()
             .gap(12.)
-            .border_sides([0., 0., 1., 0.], look.line)
             .child(tile(glyph, look))
             .child(lines(title, hint, look))
             .child(action)
@@ -90,7 +88,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
     let mut access = col()
         .w_full()
         .px(14.)
-        .py(12.)
+        .py(4.)
         .gap(8.)
         .role("radiogroup")
         .label(l.who_connects());
@@ -190,7 +188,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
             s.send(Command::Awake(!awake))
         }),
     ));
-    let version = foot(look)
+    let version = foot()
         .child(
             detail(l.this_version(env!("CARGO_PKG_VERSION")), look.dim)
                 .key("version")
@@ -220,7 +218,15 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         );
     let main = main_section(l.settings(), look)
         .key("settings-page")
-        .child(head(l.settings(), look))
+        .child(
+            head(l.settings(), look).pr(EDGE).child(
+                button("done", l.done(), Kind::Raised, look, |s, _| {
+                    s.close_settings()
+                })
+                .h(26.)
+                .px(11.),
+            ),
+        )
         .child(middle("settings-list", rows))
         .child(spacer())
         .child(notice(s, look, version));
@@ -230,10 +236,10 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         help = help.child(
             col()
                 .w_full()
-                .px(16.)
-                .py(12.)
+                .px(EDGE)
+                .pt(9.)
+                .pb(16.)
                 .gap(8.)
-                .border_sides([0., 0., 1., 0.], look.line)
                 .child(lines(l.cant_find(), l.type_address(), look))
                 .child(
                     row()
@@ -256,8 +262,8 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     help = help.child(
         col()
             .w_full()
-            .px(16.)
-            .py(12.)
+            .px(EDGE)
+            .py(9.)
             .gap(10.)
             .child(lines(l.something_wrong(), l.something_wrong_hint(), look))
             .child(
@@ -284,7 +290,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         .child(head(l.troubleshooting(), look))
         .child(middle("help", help))
         .child(spacer())
-        .child(foot(look).child(data_folder(look, l)));
+        .child(foot().child(data_folder(look, l)));
     (main, side)
 }
 
@@ -321,15 +327,15 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
             steps = add(steps, l.quit_port_app(e.port), l.then_retry());
         }
         (Some(_), Some((_, advice))) => {
-            steps = steps.child(detail(*advice, look.ink2).wrap().px(16.).py(14.));
+            steps = steps.child(detail(*advice, look.ink2).wrap().px(EDGE).py(9.));
         }
         _ => {
             steps = steps.child(
                 detail(format!("{:#}", failure.error), look.ink)
                     .wrap_anywhere()
                     .selectable(true)
-                    .px(16.)
-                    .py(14.),
+                    .px(EDGE)
+                    .py(9.),
             );
         }
     }
@@ -383,9 +389,8 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
         list = list.child(
             col()
                 .w_full()
-                .px(16.)
-                .py(10.)
-                .border_sides([0., 0., 1., 0.], look.line)
+                .px(EDGE)
+                .py(7.)
                 .child(detail(name, look.dim))
                 .child(
                     text(value)
@@ -399,10 +404,11 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
     let side = side_section(l.details(), look)
         .child(
             head(l.details(), look)
-                .child(copy_button(s, "copy-details", all, look, l).h(24.).px(9.)),
+                .pr(EDGE)
+                .child(copy_button(s, "copy-details", all, look, l).h(26.).px(11.)),
         )
         .child(middle("details", list))
         .child(spacer())
-        .child(foot(look).child(data_folder(look, l)));
+        .child(foot().child(data_folder(look, l)));
     (main, side)
 }

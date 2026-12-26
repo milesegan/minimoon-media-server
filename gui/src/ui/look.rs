@@ -1,26 +1,32 @@
-//! MiniMoon Nocturne Broadcast Deck palette, typography, and shared controls.
+//! Nocturne: the palette, type, and shared controls.
 use super::State;
 use crate::icons;
 use rune::{col, el, icon, row, text, tok::motion, Color, El, Icon, Shadow, TextStyle, Tx};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Phase {
+    /// A full moon with a glow: something is playing.
     Streaming,
+    /// A full moon, as in the menu bar.
     Sharing,
+    /// Partly eclipsed: some of what's shared is missing.
     Warning,
+    /// A crescent, as in the menu bar.
     Paused,
+    /// A new moon: nothing is shared yet.
+    #[default]
+    New,
+    /// A red moon: the server isn't running.
     Error,
 }
 
 #[derive(Clone, Copy)]
 pub struct Look {
     pub dark: bool,
-    /// Recessed center bay (Shared Folders).
+    /// Behind the folders.
     pub main: Color,
-    /// Left broadcast bay & right devices bay.
+    /// Behind the devices.
     pub side: Color,
-    /// Top draggable titlebar.
-    pub bar_fill: Color,
     pub ink: Color,
     pub ink2: Color,
     pub dim: Color,
@@ -44,8 +50,6 @@ pub struct Look {
     pub gold: Color,
     pub on_gold: Color,
     pub switch_on: Color,
-    pub resting: Color,
-    pub sharing: Color,
     shade: Color,
 }
 
@@ -57,10 +61,9 @@ impl Look {
                 dark,
                 main: c(0x0d0f18),
                 side: c(0x121420),
-                bar_fill: c(0x171a29),
                 ink: c(0xf3f4fb),
-                ink2: c(0x9097b5),
-                dim: c(0x636b8a),
+                ink2: c(0xa9afc8),
+                dim: c(0x8a91ae),
                 line: c(0x252a40),
                 button_fill: c(0x1c2033),
                 button_edge: c(0x2d3452),
@@ -81,8 +84,6 @@ impl Look {
                 gold: c(0xf3d173),
                 on_gold: c(0x14121d),
                 switch_on: c(0x707bff),
-                resting: c(0x636b8a),
-                sharing: c(0x42e0a5),
                 shade: c(0x04050a),
             }
         } else {
@@ -90,10 +91,9 @@ impl Look {
                 dark,
                 main: c(0xffffff),
                 side: c(0xeef0f6),
-                bar_fill: c(0xe6e9f2),
                 ink: c(0x151829),
-                ink2: c(0x5b617d),
-                dim: c(0x7c83a0),
+                ink2: c(0x4b516b),
+                dim: c(0x626984),
                 line: c(0xd3d8e6),
                 button_fill: c(0xffffff),
                 button_edge: c(0xc7cde0),
@@ -101,21 +101,19 @@ impl Look {
                 tile_ink: c(0x555d7d),
                 track: c(0xc4cadb),
                 menu: c(0xffffff),
-                live: c(0x0b8f60),
+                live: c(0x055238),
                 input: c(0xffffff),
                 input_edge: c(0xbfc6db),
                 pick: c(0xffffff),
                 tint: c(0x4b52cc).alpha(0.07),
                 dash: c(0x5b617d).alpha(0.32),
                 veil: c(0x151829).alpha(0.28),
-                danger: c(0xc4323e),
-                warn: c(0x9e6500),
+                danger: c(0x8c1f13),
+                warn: c(0x643c00),
                 accent: c(0x4b52cc),
                 gold: c(0xf3cb63),
                 on_gold: c(0x171422),
                 switch_on: c(0x4b52cc),
-                resting: c(0x7c83a0),
-                sharing: c(0x0b8f60),
                 shade: c(0x151829),
             }
         }
@@ -139,12 +137,6 @@ impl Look {
         }
     }
 
-    /// The top bar of the window and menu bar panel.
-    pub fn bar(self, el: El) -> El {
-        el.fill(self.bar_fill)
-            .border_sides([0., 0., 1., 0.], self.line)
-    }
-
     pub fn floating(self, el: El) -> El {
         let shadow = if self.dark { 0.6 } else { 0.22 };
         el.fill(self.menu).radius(12.).border(1., self.line).shadow(
@@ -159,18 +151,14 @@ impl Look {
 pub fn display(size: f32, line: f32) -> TextStyle {
     TextStyle::new(size, 700.).tracking(-0.015 * size).lh(line)
 }
+/// How far a section's words are from its edge.
+pub const EDGE: f32 = 20.;
+/// The height of a section's head, and of the window's own buttons beside it.
+pub const HEAD: f32 = 48.;
 pub const NAME: TextStyle = TextStyle::new(13.5, 600.).lh(18.);
 pub const DETAIL: TextStyle = TextStyle::new(12., 400.).lh(16.);
 pub fn figures(style: TextStyle) -> TextStyle {
     style.features("'tnum' 1")
-}
-
-/// Tracked uppercase bay label (`SHARED FOLDERS`, `DEVICES`).
-pub fn bay_label(label: impl Into<String>, color: Color) -> El {
-    text(label.into().to_uppercase())
-        .role("heading")
-        .font(figures(TextStyle::new(11., 650.).tracking(1.1).lh(15.)))
-        .color(color)
 }
 
 pub fn heading(title: impl Into<String>, look: Look) -> El {
@@ -199,28 +187,40 @@ pub fn lines(title: impl Into<String>, hint: impl Into<String>, look: Look) -> E
         .child(detail(hint, look.ink2).wrap())
 }
 
-/// A 38-point bay sub-header with a crisp bottom hairline.
+/// The top of a section. It lines up with the window's own buttons, and moves the window.
 pub fn head(title: impl Into<String>, look: Look) -> El {
-    row()
-        .w_full()
-        .h(38.)
-        .px(16.)
-        .center_y()
-        .gap(8.)
-        .border_sides([0., 0., 1., 0.], look.line)
-        .child(bay_label(title, look.ink2).grow(1.).shrink().truncate())
+    head_with_count(title, None, look)
 }
 
-/// A section's last row, under a crisp hairline.
-pub fn foot(look: Look) -> El {
+pub fn head_with_count(title: impl Into<String>, count: Option<String>, look: Look) -> El {
+    let title = text(title.into())
+        .role("heading")
+        .font(TextStyle::new(14.5, 650.).tracking(-0.1).lh(20.))
+        .color(look.ink)
+        .shrink()
+        .truncate();
+    let mut words = row().grow(1.).shrink().min_w(0.).gap(7.).child(title);
+    if let Some(count) = count {
+        words = words.child(
+            text(count)
+                .font(figures(TextStyle::new(14.5, 450.).lh(20.)))
+                .color(look.dim),
+        );
+    }
     row()
         .w_full()
-        .min_h(48.)
-        .px(16.)
-        .py(8.)
+        .h(HEAD)
+        .pl(EDGE)
+        .pr(12.)
         .center_y()
-        .gap(8.)
-        .border_sides([1., 0., 0., 0.], look.line)
+        .gap(4.)
+        .window_drag()
+        .child(words)
+}
+
+/// A section's last row.
+pub fn foot() -> El {
+    row().w_full().min_h(48.).px(EDGE).py(8.).center_y().gap(8.)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -229,8 +229,6 @@ pub enum Kind {
     Quiet,
     /// The primary action (moonlight gold fill).
     Primary,
-    /// Substantial deck control (e.g. Pause sharing).
-    Solid,
     /// Destructive confirmation action (e.g. Disconnect).
     Danger,
 }
@@ -246,9 +244,8 @@ pub fn button_for<S: 'static>(
     let label = label.into();
     let ink = match kind {
         Kind::Primary => look.on_gold,
-        Kind::Solid if !look.dark => Color::srgb(0xf7f8fc),
         Kind::Danger => Color::srgb(0xffffff),
-        Kind::Solid | Kind::Raised | Kind::Quiet => look.ink,
+        Kind::Raised | Kind::Quiet => look.ink,
     };
     let mut base = row()
         .key(key.into())
@@ -274,16 +271,6 @@ pub fn button_for<S: 'static>(
         Kind::Quiet => base.fill(look.tint),
         Kind::Primary => base.fill(look.gold),
         Kind::Danger => base.fill(Color::srgb(if look.dark { 0xc93b44 } else { 0xc4323e })),
-        Kind::Solid if look.dark => base
-            .fill(Color::srgb(0x252b45))
-            .border(1., Color::srgb(0x3f4870))
-            .box_shadow(Shadow {
-                y: 1.,
-                color: Color::srgb(0xffffff).alpha(0.08),
-                inset: true,
-                ..Default::default()
-            }),
-        Kind::Solid => base.fill(Color::srgb(0x1b2036)),
         Kind::Raised => base
             .fill(look.button_fill)
             .border(1., look.button_edge)
@@ -306,7 +293,7 @@ pub fn button(
     button_for(key, label, kind, look, action)
 }
 
-/// A crisp accent action with a plus in front, sized for bay headers.
+/// A crisp accent action with a plus in front, sized for a section's head.
 pub fn adder(
     key: &str,
     label: impl Into<String>,
@@ -374,51 +361,6 @@ pub fn tile(glyph: &'static Icon, look: Look) -> El {
             .a11y_hidden()
             .child(icon(glyph, 22.).color(look.tile_ink)),
     )
-}
-
-/// Signature 18px lunar-phase status mark:
-/// - `Streaming`: glowing full disc
-/// - `Sharing`: crisp crescent
-/// - `Paused`: hollow eclipsed ring
-/// - `Error`: alert ring with dot
-pub fn moon_phase(phase: Phase, look: Look) -> El {
-    let inner = match phase {
-        Phase::Streaming => el()
-            .size(18., 18.)
-            .radius(9.)
-            .fill(look.sharing.alpha(0.20))
-            .center()
-            .child(el().size(11., 11.).radius(5.5).fill(look.sharing)),
-        Phase::Sharing => el()
-            .size(16., 16.)
-            .clip_rounded(8.)
-            .fill(look.sharing)
-            .child(
-                el().absolute(6.5, -2.0)
-                    .size(14.5, 14.5)
-                    .radius(7.25)
-                    .fill(look.side),
-            ),
-        Phase::Warning => el()
-            .size(18., 18.)
-            .radius(9.)
-            .fill(look.warn.alpha(0.22))
-            .center()
-            .child(el().size(11., 11.).radius(5.5).fill(look.warn)),
-        Phase::Paused => el().size(15., 15.).radius(7.5).border(1.8, look.resting),
-        Phase::Error => el()
-            .size(16., 16.)
-            .radius(8.)
-            .border(1.8, look.danger)
-            .center()
-            .child(el().size(4., 4.).radius(2.).fill(look.danger)),
-    };
-    row()
-        .key("moon")
-        .size(18., 18.)
-        .center()
-        .a11y_hidden()
-        .child(inner)
 }
 
 /// Formats a six-digit pairing code into two readable groups (`521 864`).

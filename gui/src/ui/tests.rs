@@ -155,7 +155,7 @@ fn window_follows_content_until_the_display_limit() {
     rt.core_mut().host.set_fit_height(true);
     let one = rt.content_height();
     assert_eq!(one, HEIGHT);
-    rt.state.server.as_mut().unwrap().folders = (0..6).map(|n| folder(n, "Folk", 12, 0)).collect();
+    rt.state.server.as_mut().unwrap().folders = (0..7).map(|n| folder(n, "Folk", 12, 0)).collect();
     let two_rows = rt.content_height();
     assert!(two_rows > one, "{two_rows}");
     rt.state.server.as_mut().unwrap().folders = (0..14).map(|n| folder(n, "Folk", 12, 0)).collect();
@@ -167,11 +167,11 @@ fn window_follows_content_until_the_display_limit() {
     rt.set_viewport((WIDTH, 360.), 2.);
     settle(&mut rt);
     let top = rt.presented("folder-list").unwrap().0[1];
-    assert!(top >= HEADER);
+    assert!(top >= HEAD);
     rt.update(|_, tx| tx.scroll_to_bottom("folder-list"));
     settle(&mut rt);
     assert!(rt.scroll_offset_f64("folder-list").unwrap().1 > 0.);
-    assert_eq!(rt.presented("header").unwrap().0[1], 0.);
+    assert_eq!(rt.presented("folders").unwrap().0[1], 0.);
     let [_, y, _, h] = rt.presented("notice").unwrap().0;
     assert!(y > top && y + h <= 360.5, "footer at {y}, height {h}");
 }
@@ -189,7 +189,7 @@ fn a_full_screen_window_fills_with_folders() {
         }
         settle(&mut rt);
         let inset = if full { 48. } else { 0. };
-        assert_eq!(rt.presented("header").unwrap().0[1], inset);
+        assert_eq!(rt.presented("folders").unwrap().0[1], inset);
         let [_, y, _, h] = rt.presented("notice").unwrap().0;
         assert!((y + h - 700.).abs() < 1., "footer ends at {}", y + h);
         // Every folder shows, one under the other, across the whole section.
@@ -202,19 +202,39 @@ fn a_full_screen_window_fills_with_folders() {
 }
 
 #[test]
-fn the_title_makes_room_for_the_window_buttons() {
+fn the_window_buttons_have_the_sky_to_themselves() {
     let (state, _commands) = sample();
     let mut rt = window(state, (WIDTH, HEIGHT));
-    settle(&mut rt);
-    let plain = rt.presented("brand").unwrap().0[0];
     rt.set_titlebar_inset(CHROME.titlebar_inset());
+    // A short display leaves the least room above the title.
+    rt.state.height_limit = 360.;
+    rt.set_viewport((WIDTH, 360.), 1.);
     settle(&mut rt);
-    let [_, y, _, height] = rt.presented("header").unwrap().0;
-    let brand = rt.presented("brand").unwrap().0[0];
-    assert!(brand > plain);
-    for [x, light_y, w, h] in CHROME.traffic_light_rects().unwrap() {
-        assert!(x + w < brand && light_y >= y && light_y + h <= y + height);
+    let title = rt.presented("title").unwrap().0;
+    for [x, y, w, h] in CHROME.traffic_light_rects().unwrap() {
+        assert!(x + w < LEFT && y >= 0. && y + h <= title[1]);
     }
+}
+
+#[test]
+fn pausing_turns_the_moon() {
+    let (state, _commands) = sample();
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    rt.poll = Some(poll);
+    settle(&mut rt);
+    let commits = rt.stats.commits;
+    settle(&mut rt);
+    assert_eq!(rt.stats.commits, commits, "a full moon rests");
+    rt.update(|s, _| s.server.as_mut().unwrap().paused = true);
+    rt.frame(1. / 60.);
+    assert!(
+        rt.wake_deadline().is_some(),
+        "the moon asks for its next frame"
+    );
+    for _ in 0..90 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(rt.wake_deadline(), None, "a crescent rests");
 }
 
 #[test]
@@ -626,26 +646,32 @@ async fn retry_recovers_startup_and_resume_on_the_same_port() -> anyhow::Result<
 
 #[test]
 fn every_view_fits_the_smallest_window_in_every_language() {
-    for locale in [Locale::En, Locale::De, Locale::Es, Locale::Fr, Locale::Ja] {
-        crate::i18n::tests::LOCALE.set(Some(locale));
-        for name in SCENES {
-            let mut rt = window(scene(name), (WIDTH, HEIGHT));
-            rt.set_titlebar_inset(CHROME.titlebar_inset());
-            rt.core_mut().host.set_fit_height(true);
-            settle(&mut rt);
-            if name != "many" {
-                assert_eq!(rt.content_height(), HEIGHT, "{name} in {locale:?}");
-            }
-            for key in controls(name) {
-                let [x, y, w, h] = rt
-                    .presented(key)
-                    .unwrap_or_else(|| panic!("no {key} in {name}, {locale:?}"))
-                    .0;
-                assert!(
-                    x >= 0. && x + w <= WIDTH - 12. && y >= 0. && y + h <= TALLEST,
-                    "{key} in {name}, {locale:?}: {x} {y} {w} {h}"
-                );
-            }
+    std::thread::scope(|threads| {
+        for locale in [Locale::En, Locale::De, Locale::Es, Locale::Fr, Locale::Ja] {
+            threads.spawn(move || every_view_fits(locale));
+        }
+    });
+}
+
+fn every_view_fits(locale: Locale) {
+    crate::i18n::tests::LOCALE.set(Some(locale));
+    for name in SCENES {
+        let mut rt = window(scene(name), (WIDTH, HEIGHT));
+        rt.set_titlebar_inset(CHROME.titlebar_inset());
+        rt.core_mut().host.set_fit_height(true);
+        settle(&mut rt);
+        if name != "many" {
+            assert_eq!(rt.content_height(), HEIGHT, "{name} in {locale:?}");
+        }
+        for key in controls(name) {
+            let [x, y, w, h] = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("no {key} in {name}, {locale:?}"))
+                .0;
+            assert!(
+                x >= 0. && x + w <= WIDTH - 12. && y >= 0. && y + h <= TALLEST,
+                "{key} in {name}, {locale:?}: {x} {y} {w} {h}"
+            );
         }
     }
 }
