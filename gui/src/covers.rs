@@ -22,9 +22,32 @@ const REFRESH: Duration = Duration::from_secs(15);
 /// Reads at once. A drive that hangs holds up only its own.
 const JOBS: usize = 4;
 
+/// A folder's cover, and the same without its colour for while the folder can't be played.
+#[derive(Clone)]
+pub struct Cover {
+    pub awake: Pixels,
+    pub asleep: Pixels,
+}
+
+impl Cover {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let mut grey = rgba.clone();
+        for pixel in grey.as_chunks_mut::<4>().0 {
+            let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(u32::from);
+            // How bright each looks, out of 256.
+            let light = ((54 * r + 183 * g + 19 * b) >> 8) as u8;
+            pixel[..3].fill(light);
+        }
+        Self {
+            awake: Pixels::from_rgba(width, height, rgba),
+            asleep: Pixels::from_rgba(width, height, grey),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct FolderArt {
-    pub covers: Vec<Pixels>,
+    pub covers: Vec<Cover>,
     /// Files that are shared without their details.
     pub unreadable: Vec<String>,
 }
@@ -88,7 +111,11 @@ impl Covers {
             let (id, changes) = job.key;
             let preview = result.flatten().unwrap_or_default();
             let art = FolderArt {
-                covers: preview.covers.into_iter().map(pixels).collect(),
+                covers: preview
+                    .covers
+                    .into_iter()
+                    .map(|art| Cover::new(art.width, art.height, art.rgba))
+                    .collect(),
                 unreadable: preview.unreadable,
             };
             let loaded = Loaded {

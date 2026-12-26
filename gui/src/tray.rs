@@ -2,25 +2,33 @@
 //! and the small panel it opens.
 use crate::{
     i18n::current,
+    icons,
     ui::{
-        button_for, detail, display, figures, heading, meter, sky, split_code, Kind, Look, Moon,
-        Pairing, Phase, State, DETAIL, NAME,
+        button_with, code_card, detail, display, figures, long, meter, now_playing, picture, sky,
+        tile, Kind, Look, Moon, Pairing, Phase, State, SMALL_NAME,
     },
     Command, Playing, TITLE,
 };
 use rune::{
     col, el, row, text, App, AppHandle, Color, Cx, El, OverlayHandle, OverlayPlacement,
-    OverlaySpec, SurfaceFit, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
+    OverlaySpec, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 use std::time::{Duration, Instant};
 
-const WIDTH: f32 = 320.;
+const WIDTH: f32 = 340.;
 /// Room around the panel for its shadow.
 const MARGIN: f32 = 24.;
-const BAR: f32 = 62.;
-const MOON: f32 = 44.;
-const ROW: f32 = 66.;
-const FOOT: f32 = 54.;
+/// The sky at the top, and the moon setting at its right.
+const SKY: f32 = 104.;
+const MOON: f32 = 128.;
+const MOON_AT: (f32, f32) = (WIDTH - MOON + 14., 6.);
+const PAD: f32 = 12.;
+const GAP: f32 = 10.;
+const BUTTONS: f32 = 28.;
+/// One thing playing gets a card; more get a row each.
+const CARD: f32 = 98.;
+const ROW: f32 = 46.;
+const CODE: f32 = 155.;
 /// Rows beyond this only show in the window.
 const ROWS: usize = 4;
 
@@ -63,6 +71,8 @@ impl Mark {
 struct Summary {
     title: String,
     status: String,
+    /// Its colour by night and by day.
+    colors: [Color; 2],
     phase: Phase,
     sharing: bool,
     /// Whether sharing is paused; `None` while there's nothing to pause.
@@ -101,6 +111,7 @@ impl Summary {
                 // The words don't depend on light or dark.
                 s.status(Look::new(false)).0
             },
+            colors: [true, false].map(|dark| s.status(Look::new(dark)).1),
             phase: s.phase(),
             sharing: s.is_sharing(),
             paused: v
@@ -130,13 +141,24 @@ impl Summary {
         }
     }
 
+    fn color(&self, look: Look) -> Color {
+        self.colors[usize::from(!look.dark)]
+    }
+
+    /// What's between the sky and the buttons.
+    fn middle(&self) -> f32 {
+        match (&self.code, self.playing.len()) {
+            (Some(_), _) => CODE,
+            (None, 0) => 0.,
+            (None, 1) => CARD,
+            (None, n) => n.min(ROWS) as f32 * ROW,
+        }
+    }
+
     fn height(&self) -> f32 {
-        let middle = if self.code.is_some() {
-            132.
-        } else {
-            self.playing.len().clamp(1, ROWS) as f32 * ROW
-        };
-        BAR + middle + FOOT
+        let middle = self.middle();
+        let gap = if middle > 0. { GAP } else { 0. };
+        SKY + PAD + middle + gap + BUTTONS + PAD
     }
 }
 
@@ -199,7 +221,7 @@ impl Background {
         let handle = app.handle();
         // Linux says neither where its icon is nor when a panel under it should close.
         let panel = (cfg!(target_os = "macos") || cfg!(windows)).then(|| {
-            let size = (WIDTH + 2. * MARGIN, 248. + 2. * MARGIN);
+            let size = (WIDTH + 2. * MARGIN, 250. + 2. * MARGIN);
             let spec = OverlaySpec::new("minimoon-panel", size, view)
                 .interactive(true)
                 .options(rune::OverlayOptions {
@@ -417,46 +439,56 @@ fn beside([x, y, w, h]: [f32; 4], screen: (f32, f32), height: f32) -> (f32, f32)
 }
 
 fn view(p: &Panel, cx: &mut Cx<Panel>) -> El {
-    let dark = cx.system_dark();
+    let look = Look::new(cx.system_dark());
     let still = cx.is_reduced_motion();
-    cx.focus_ring(2., 2., Color::srgb(0x6d9bff));
-    panel(p, Look::new(dark), still)
+    cx.focus_ring(2., 2., look.accent);
+    panel(p, look, still)
 }
 
 fn panel(p: &Panel, look: Look, still: bool) -> El {
     let l = current();
     let s = &p.summary;
-    let (title, status) = match &s.code {
-        Some(code) => (
-            l.wants_to_connect(&code.request.client_name),
-            l.enter_code_in(&code.request.app),
-        ),
-        None => (s.title.clone(), s.status.clone()),
-    };
-    let mut bar = row()
-        .child(sky(s.phase, [0.12, 0.5], look))
+    let mut body = col()
         .w_full()
-        .h(BAR)
-        .px(16.)
-        .gap(12.)
-        .center_y();
-    if s.code.is_none() {
-        bar = bar.child(p.moon.view(s.phase, MOON, look, true));
+        .grow(1.)
+        .px(PAD)
+        .py(PAD)
+        .gap(GAP)
+        .fill(look.main);
+    if let Some(code) = &s.code {
+        body = body.child(
+            code_card(code, &[], 1, "panel-dismiss", look, |p: &mut Panel, id| {
+                let id = id.to_owned();
+                p.app.update(move |s, _| s.dismiss_code(&id));
+            })
+            .h(CODE),
+        );
+    } else if let [only] = &s.playing[..] {
+        let art = only.playing.art.as_ref();
+        body = body.child(now_playing(&only.playing.title, &only.device, art, look, None).h(CARD));
+    } else if !s.playing.is_empty() {
+        let rows = s.playing.iter().take(ROWS);
+        body = body.child(
+            col()
+                .w_full()
+                .px(6.)
+                .children(rows.map(|row| playing(row, look, still))),
+        );
     }
-    bar = bar.child(
-        col()
-            .grow(1.)
-            .shrink()
-            .min_w(0.)
-            .child(heading(title, look).font(display(16., 20.)).truncate())
-            .child(detail(status, look.ink.alpha(0.85)).truncate()),
-    );
-    if let Some(paused) = s.paused.filter(|_| s.code.is_none()) {
-        bar = bar.child(
-            button_for(
+
+    let mut buttons = row().w_full().h(BUTTONS).gap(8.);
+    if let Some(paused) = s.paused {
+        let (glyph, label, kind) = if paused {
+            (&icons::PLAY, l.resume(), Kind::Primary)
+        } else {
+            (&icons::PAUSE, l.pause(), Kind::Raised)
+        };
+        buttons = buttons.child(
+            button_with(
                 "panel-pause",
-                if paused { l.resume() } else { l.pause() },
-                if paused { Kind::Primary } else { Kind::Raised },
+                Some(glyph),
+                label,
+                kind,
                 look,
                 move |p: &mut Panel, _: &mut Tx| {
                     p.app.update(move |s, _| s.send(Command::Pause(!paused)))
@@ -465,29 +497,11 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
             .disabled(s.waiting),
         );
     }
-    let middle = match &s.code {
-        Some(code) => code_rows(code, look),
-        None if s.playing.is_empty() => {
-            col().center().child(detail(l.nothing_playing(), look.ink2))
-        }
-        None => {
-            let mut rows = col().px(16.);
-            for row in s.playing.iter().take(ROWS) {
-                rows = rows.child(playing(row, look, still));
-            }
-            rows
-        }
-    };
-    let foot = row()
-        .w_full()
-        .h(FOOT)
-        .px(16.)
-        .gap(8.)
-        .center_y()
-        .fill(look.side)
+    buttons = buttons
         .child(
-            button_for(
+            button_with(
                 "panel-open",
+                None,
                 l.open_window(),
                 Kind::Raised,
                 look,
@@ -499,20 +513,21 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
             )
             .grow(1.),
         )
-        .child(button_for(
+        .child(button_with(
             "panel-quit",
+            None,
             l.quit(),
-            Kind::Quiet,
+            Kind::Raised,
             look,
             |p: &mut Panel, _: &mut Tx| p.app.quit(),
         ));
+
     let card = col()
         .size(WIDTH, s.height())
-        .clip_rounded(12.)
+        .clip_rounded(14.)
         .fill(look.main)
-        .child(bar)
-        .child(middle.w_full().grow(1.).min_h(0.))
-        .child(foot);
+        .child(header(p, look))
+        .child(body.child(buttons));
     el().px(MARGIN).py(MARGIN).child(
         look.floating(el())
             .key("panel")
@@ -522,126 +537,72 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
     )
 }
 
-fn code_rows(code: &Pairing, look: Look) -> El {
-    let l = current();
-    let id = code.request.pairing_id.clone();
-    let (left, fraction) = code.left();
-    let on = look.on_gold;
-    let subtle = on.alpha(0.72);
-    let bar_w = WIDTH - 32.;
-    let dismiss = row()
-        .key("panel-dismiss")
-        .role("button")
-        .label(l.dismiss_code())
-        .focusable(true)
-        .h(24.)
-        .px(9.)
-        .center()
-        .radius(6.)
-        .fill(on.alpha(0.11))
-        .hover(on.alpha(0.19))
-        .press(on.alpha(0.28))
-        .on_press(move |p: &mut Panel, _: &mut Tx| {
-            let id = id.clone();
-            p.app.update(move |s, _| s.dismiss_code(&id));
-        })
-        .child(
-            text(l.dismiss_code())
-                .font(rune::TextStyle::new(11.5, 650.).lh(15.))
-                .color(on),
-        );
-    col()
-        .w_full()
-        .px(16.)
-        .py(10.)
-        .gap(10.)
-        .fill(look.gold)
-        .child(el().grow(1.))
-        .child(
-            text(split_code(&code.request.code))
-                .role("img")
-                .label(l.code_label(&code.request.code))
-                .font(figures(
-                    rune::TextStyle::new(36., 800.).tracking(3.).lh(40.),
-                ))
-                .color(on),
-        )
-        .child(
-            el().w_full()
-                .h(3.)
-                .clip_rounded(1.5)
-                .fill(on.alpha(0.18))
-                .a11y_hidden()
-                .child(
-                    el().absolute(0., 0.)
-                        .size(bar_w * fraction, 3.)
-                        .radius(1.5)
-                        .fill(on),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(left)
-                        .font(figures(rune::TextStyle::new(12., 650.).lh(16.)))
-                        .color(subtle)
-                        .grow(1.),
-                )
-                .child(dismiss),
-        )
-        .child(el().grow(1.))
-}
-
-fn playing(item: &Row, look: Look, still: bool) -> El {
-    let l = current();
-    let cover = look.small_tile(el().size(44., 44.).radius(7.));
-    let cover = match &item.playing.art {
-        Some(art) => cover.child(
-            el().size(44., 44.)
-                .clip_rounded(7.)
-                .pixels_fit(art, SurfaceFit::Fill)
-                .border(1., look.rim()),
-        ),
-        None => cover
-            .gradient(look.tile[0], look.tile[1])
-            .border(1., look.rim())
-            .center()
-            .child(rune::icon(&crate::icons::MUSIC, 26.).color(look.tile_ink)),
+/// The server's name under its own piece of sky.
+fn header(p: &Panel, look: Look) -> El {
+    let s = &p.summary;
+    let (left, top) = MOON_AT;
+    let centre = [(left + MOON / 2.) / WIDTH, (top + MOON / 2.) / SKY];
+    let font = if long(&s.title, 18) {
+        display(18., 22.)
+    } else {
+        display(21., 25.)
     };
     row()
         .w_full()
-        .h(ROW)
+        .h(SKY)
+        .pl(18.)
         .center_y()
-        .gap(13.)
-        .child(cover)
+        .child(sky(s.phase, centre, 220., look))
+        .child(p.moon.view(s.phase, MOON, look, true).absolute(left, top))
         .child(
             col()
-                .grow(1.)
-                .shrink()
-                .min_w(0.)
+                .w(190.)
+                .gap(2.)
                 .child(
-                    text(item.playing.title.clone())
-                        .font(NAME)
+                    text(s.title.clone())
+                        .role("heading")
+                        .font(font)
                         .color(look.ink)
-                        .truncate(),
+                        .max_lines(2),
                 )
                 .child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .center_y()
-                        .child(
-                            text(l.playing_on(&item.device))
-                                .font(DETAIL)
-                                .color(look.live)
-                                .shrink()
-                                .truncate(),
-                        )
-                        .child(meter(look.live, still)),
+                    text(s.status.clone())
+                        .font(figures(rune::TextStyle::new(12.5, 500.).lh(16.)))
+                        .color(s.color(look))
+                        .max_lines(2),
                 ),
         )
+}
+
+fn playing(item: &Row, look: Look, still: bool) -> El {
+    let art = match &item.playing.art {
+        Some(art) => picture(art, 32., 6., look),
+        None => tile(&icons::MUSIC, 32., 6., look),
+    };
+    row().w_full().h(ROW).center_y().gap(12.).child(art).child(
+        col()
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .child(
+                text(item.playing.title.clone())
+                    .font(SMALL_NAME)
+                    .color(look.ink)
+                    .truncate(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.)
+                    .center_y()
+                    .child(
+                        detail(current().playing_on(&item.device), look.live)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(meter(look.live, still)),
+            ),
+    )
 }
 
 #[cfg(test)]
@@ -653,10 +614,60 @@ mod tests {
         let screen = (1440., 900.);
         // A menu bar at the top.
         let (x, y) = beside([700., 0., 24., 24.], screen, 248.);
-        assert_eq!((x, y), (552., 30.));
+        assert_eq!((x, y), (542., 30.));
         // The right-hand corner, and a taskbar at the bottom.
-        assert_eq!(beside([1400., 0., 24., 24.], screen, 248.).0, 1112.);
+        assert_eq!(beside([1400., 0., 24., 24.], screen, 248.).0, 1092.);
         assert_eq!(beside([1400., 860., 24., 40.], screen, 248.).1, 604.);
+    }
+
+    #[test]
+    fn the_panels_height_fits_what_it_shows() {
+        use crate::i18n::{tests::LOCALE, Locale};
+        for locale in [Locale::En, Locale::De, Locale::Es, Locale::Fr, Locale::Ja] {
+            LOCALE.set(Some(locale));
+            for name in ["sharing", "first", "pairing", "paused", "failed", "busy"] {
+                let mut p = sample(name);
+                if name == "busy" {
+                    p.summary.playing = vec![p.summary.playing[0].clone(); 6];
+                }
+                let height = p.summary.height();
+                let mut rt = rune::Runtime::new(
+                    p,
+                    view,
+                    (WIDTH + 2. * MARGIN, height + 2. * MARGIN),
+                    rune::Env {
+                        system_dark: true,
+                        scale: 1.,
+                    },
+                );
+                for _ in 0..60 {
+                    rt.frame(1. / 60.);
+                }
+                let [x, y, w, h] = rt.presented("panel-quit").unwrap().0;
+                let place = [x + w, y + h];
+                let corner = [MARGIN + WIDTH - PAD, MARGIN + height - PAD];
+                assert_eq!(place, corner, "{name} in {locale:?}");
+            }
+        }
+    }
+
+    fn sample(name: &str) -> Panel {
+        crate::ui::set_up_text();
+        let scene = if name == "busy" { "sharing" } else { name };
+        let state = || crate::ui::tests::scene(scene);
+        let window = App::new(rune::AppSpec::without_init(
+            TITLE,
+            (9., 9.),
+            crate::ui::view,
+        ))
+        .with_state(state());
+        Panel {
+            summary: Summary::new(&state()),
+            app: window.handle(),
+            handle: None,
+            focused: false,
+            moon: Moon::new(MOON),
+        }
     }
 
     /// Draws the panel and the three icons into the temporary directory.
@@ -665,25 +676,15 @@ mod tests {
     fn panel_snapshot() {
         fn draw(p: &Panel, _: &mut Cx<Panel>) -> El {
             let look = Look::new(std::env::var_os("MINIMOON_SNAP_DARK").is_some());
-            el().fill(Color::srgb(0x7f8aa8)).child(panel(p, look, true))
+            el().fill(Color::srgb(0x7f8aa8))
+                .child(super::panel(p, look, true))
         }
         let name = std::env::var("MINIMOON_SNAP").unwrap_or_else(|_| "sharing".into());
-        let summary = Summary::new(&crate::ui::tests::scene(&name));
-        let size = (WIDTH + 2. * MARGIN, summary.height() + 2. * MARGIN);
-        let window = App::new(rune::AppSpec::without_init(
-            TITLE,
-            (9., 9.),
-            crate::ui::view,
-        ))
-        .with_state(crate::ui::tests::scene(&name));
+        let panel = sample(&name);
+        let height = panel.summary.height();
+        let size = (WIDTH + 2. * MARGIN, height + 2. * MARGIN);
         App::new(rune::AppSpec::without_init(TITLE, size, draw))
-            .with_state(Panel {
-                summary,
-                app: window.handle(),
-                handle: None,
-                focused: false,
-                moon: Moon::new(MOON),
-            })
+            .with_state(panel)
             .args([
                 "--snap".into(),
                 std::env::temp_dir()

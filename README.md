@@ -11,7 +11,7 @@ computer, and the server never writes to them.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/minimoon-dark.png">
-    <img src="docs/minimoon-light.png" width="890" alt="MiniMoon Media Server sharing three folders alongside live server status, paired devices, and a pairing code for Kitchen">
+    <img src="docs/minimoon-light.png" width="900" alt="MiniMoon Media Server sharing three folders alongside live server status, paired devices, and a pairing code for Kitchen">
   </picture>
 </p>
 

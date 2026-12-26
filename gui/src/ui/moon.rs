@@ -7,7 +7,7 @@ use std::{cell::Cell, f32::consts::PI, ops::Range, sync::Mutex};
 /// How long a change of phase takes, in seconds.
 const SWEEP: f64 = 1.15;
 /// How long the sky and the glow take, to finish with the moon.
-const DRIFT: Spring = Spring::new(1.1, 0.);
+pub const DRIFT: Spring = Spring::new(1.1, 0.);
 
 /// Where the light comes from, and its colour.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -161,9 +161,10 @@ fn glow(moon: El, phase: Phase, scale: f32, look: Look) -> El {
         })
 }
 
-/// The sky, filling the element it's the first child of, behind a moon centred at `centre`, a
-/// share of the way across and down. Nothing goes inside it, or it would move as slowly.
-pub fn sky(phase: Phase, centre: [f32; 2], look: Look) -> El {
+/// The sky, filling the element it's the first child of, lit to `radius` points around a moon
+/// centred at `centre`, a share of the way across and down. Nothing goes inside it, or it would
+/// move as slowly.
+pub fn sky(phase: Phase, centre: [f32; 2], radius: f32, look: Look) -> El {
     let c = Color::srgb;
     let dim = matches!(phase, Phase::Paused | Phase::New);
     let (light, haze, top, bottom) = match (look.dark, phase) {
@@ -183,8 +184,52 @@ pub fn sky(phase: Phase, centre: [f32; 2], look: Look) -> El {
         .gradient(c(top), c(bottom))
         .radial_gradient(
             centre,
-            350.,
+            radius,
             [(0., c(light)), (0.4, c(haze)), (1., c(haze).alpha(0.))],
+        )
+        .motion(DRIFT)
+}
+
+/// Moonlight falling on the near corner of the folders. By day there's none.
+pub fn spill(phase: Phase, look: Look) -> El {
+    const CENTRE: [f32; 2] = [-40., 110.];
+    const REACH: [f32; 2] = [330., 260.];
+    let light = match phase {
+        _ if !look.dark => Color::srgb(0xffffff).alpha(0.),
+        Phase::Streaming | Phase::Sharing => Color::srgb(0xf6e8c4).alpha(0.13),
+        Phase::Warning => Color::srgb(0xf6e8c4).alpha(0.07),
+        Phase::Error => Color::srgb(0xe66e50).alpha(0.10),
+        Phase::Paused | Phase::New => Color::srgb(0xf6e8c4).alpha(0.),
+    };
+    el().key("spill")
+        .absolute(CENTRE[0] - REACH[0], CENTRE[1] - REACH[1])
+        .size(2. * REACH[0], 2. * REACH[1])
+        .a11y_hidden()
+        .radial_gradient([0.5, 0.5], REACH, [(0., light), (1., light.alpha(0.))])
+        .motion(DRIFT)
+}
+
+/// The edge of the folders that faces the moon.
+pub fn rim_light(phase: Phase, look: Look) -> El {
+    let strength = match phase {
+        _ if !look.dark => 0.,
+        Phase::Streaming | Phase::Sharing => 0.75,
+        Phase::Warning => 0.4,
+        _ => 0.,
+    };
+    let light = |share: f32| Color::srgb(0xfff0cd).alpha(strength * share);
+    el().key("rim-light")
+        .absolute(0., 8.)
+        .size(1., 300.)
+        .a11y_hidden()
+        .linear_gradient(
+            std::f32::consts::PI,
+            [
+                (0., light(0.)),
+                (0.15, light(1.)),
+                (0.6, light(1.)),
+                (1., light(0.)),
+            ],
         )
         .motion(DRIFT)
 }

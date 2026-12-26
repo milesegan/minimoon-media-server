@@ -1,20 +1,18 @@
 //! The folders, the devices, and new devices' codes.
 use super::*;
-use crate::{display_path, Playing};
+use crate::{covers::Cover, display_path, Playing};
 use minimoon_media_server::{
     library::{IndexActivity, NOT_INDEXED_YET},
     settings::PairedDevice,
     volume::Unavailable,
 };
-use rune::{Pixels, SurfaceFit};
+use rune::SurfaceFit;
 use std::path::{Component, Path};
 
-const COVER: f32 = 38.;
-/// How far each cover peeks past the one in front of it.
-const PEEK: f32 = 5.;
-const ROW: f32 = 60.;
-/// With fewer folders there's room to show the drop target underneath.
-const ROOMY: usize = 4;
+/// More folders than this get smaller rows, and a line that counts what's in them.
+const FEW: usize = 4;
+/// More playing at once than this, and each gets an ordinary row.
+const STAGES: usize = 2;
 
 pub fn home(s: &State, v: &Snapshot, look: Look, cx: &mut Cx<State>, l: Locale) -> (El, El) {
     (
@@ -101,11 +99,20 @@ pub fn folder_status(f: &SharedFolderStatus, l: Locale) -> (String, bool) {
     if f.songs + f.videos == 0 {
         return (l.empty_folder().into(), false);
     }
-    (place(&f.path), false)
+    (contents(f.songs, f.videos, l), false)
+}
+
+/// "212 songs and 48 videos"
+fn contents(songs: usize, videos: usize, l: Locale) -> String {
+    match (songs, videos) {
+        (songs, 0) => l.songs(songs),
+        (0, videos) => l.videos(videos),
+        (songs, videos) => l.both(l.songs(songs), l.videos(videos)),
+    }
 }
 
 /// Where a folder is, with the home folder as `~` where that's the custom.
-fn place(path: &Path) -> String {
+pub fn place(path: &Path) -> String {
     let home = dirs::home_dir().filter(|_| !cfg!(windows));
     match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
@@ -125,85 +132,76 @@ fn progress(f: &SharedFolderStatus) -> Option<(usize, usize)> {
     }
 }
 
-/// A few covers from the folder.
-fn cover_stack(covers: &[Pixels], look: Look) -> El {
-    let mut stack = el().size(COVER + 2. * PEEK, COVER).a11y_hidden();
-    for (behind, cover) in covers.iter().take(3).enumerate().rev() {
-        let inset = behind as f32 * 4.;
-        let size = COVER - 2. * inset;
-        let left = COVER + behind as f32 * PEEK - size;
-        stack = stack.child(
-            look.small_tile(el().size(size, size).radius(6.))
-                .absolute(left, inset)
-                .child(
-                    el().size(size, size)
-                        .clip_rounded(6.)
-                        .pixels_fit(cover, SurfaceFit::Fill)
-                        .border(1., look.rim()),
-                ),
+/// A few covers from the folder, each peeking out from behind the one in front. While they're
+/// `asleep` their colour fades, as slowly as the moon turns.
+fn fan(covers: &[Cover], many: bool, asleep: bool, look: Look) -> El {
+    // The left, top and size of each, front to back.
+    let (places, width, radius) = if many {
+        ([(0., 0., 40.), (10., 2., 36.), (20., 5., 30.)], 52., 6.)
+    } else {
+        ([(0., 0., 72.), (20., 4., 64.), (38., 9., 54.)], 92., 7.)
+    };
+    let mut fan = el().size(width, places[0].2).a11y_hidden();
+    for (n, (cover, (left, top, size))) in covers.iter().zip(places).enumerate().rev() {
+        let color = el()
+            .key("awake")
+            .absolute(0., 0.)
+            .size(size, size)
+            .clip_rounded(radius)
+            .pixels_fit(&cover.awake, SurfaceFit::Fill)
+            .border(1., look.rim())
+            .opacity(if asleep { 0. } else { 1. })
+            .motion(moon::DRIFT)
+            .frame_motion(rune::Anim::INSTANT);
+        fan = fan.child(
+            picture(&cover.asleep, size, radius, look)
+                .key(format!("cover-{n}"))
+                .child(color)
+                .absolute(left, top)
+                .opacity(if n == 2 { 0.75 } else { 1. }),
         );
     }
-    stack
-}
-
-/// Right-aligned item counts for a folder row.
-fn counts(f: &SharedFolderStatus, look: Look, l: Locale) -> El {
-    let mut lines = Vec::new();
-    if f.songs > 0 {
-        lines.push(l.songs(f.songs))
-    }
-    if f.videos > 0 {
-        lines.push(l.videos(f.videos))
-    }
-    col().children(lines.into_iter().map(|line| {
-        row().w_full().child(spacer()).child(
-            text(line)
-                .font(figures(TextStyle::new(12., 500.).lh(16.)))
-                .color(if f.unavailable.is_some() {
-                    look.dim
-                } else {
-                    look.ink2
-                }),
-        )
-    }))
+    fan
 }
 
 fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
     let id = f.id;
+    let many = v.folders.len() > FEW;
     let offline = f.unavailable.is_some();
     let asleep = offline || v.paused;
     let prog = progress(f);
     let (status, warn) = folder_status(f, l);
     let covers = v.art.get(&id).map_or(&[][..], |art| &art.covers);
 
-    let mut leading = el().size(COVER + 2. * PEEK, COVER);
-    leading = leading.child(if covers.is_empty() {
+    let mut leading = if covers.is_empty() {
         let glyph = match (f.songs, f.videos) {
             (1.., 0) => &icons::MUSIC,
             (0, 1..) => &icons::FILM,
             _ => &icons::FOLDER,
         };
-        tile(glyph, look).opacity(if asleep { 0.6 } else { 1. })
-    } else if asleep {
-        cover_stack(covers, look).opacity(0.6).grayscale(1.)
+        let (width, size) = if many { (52., 40.) } else { (92., 72.) };
+        el().size(width, size).child(tile(glyph, size, 7., look))
     } else {
-        cover_stack(covers, look)
-    });
-    if warn {
-        leading = leading.child(
-            el().absolute(-4., -4.)
-                .size(12., 12.)
-                .radius(6.)
-                .fill(look.gold)
-                .border(2., look.main),
-        );
+        fan(covers, many, asleep, look)
+    };
+    if asleep {
+        leading = leading.grayscale(1.).opacity(0.65);
     }
 
-    let ink = if warn { look.warn } else { look.dim };
-    let mut second = detail(status.clone(), ink)
+    let mut second = text(status.clone())
         .key(format!("status-{id}"))
-        .truncate()
+        .font(figures(if many {
+            DETAIL
+        } else {
+            TextStyle::new(12.5, 400.).lh(18.)
+        }))
+        .color(if warn { look.warn } else { look.dim })
         .help_when_truncated(status.clone());
+    second = if many {
+        second.truncate()
+    } else {
+        second.max_lines(2)
+    };
     if !offline && f.unreadable + f.scan_errors.len() > 0 && prog.is_none() {
         second = second
             .role("button")
@@ -218,29 +216,41 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
 
     let path = f.path.clone();
     let name = f.name.clone();
-    let shown = display_path(&f.path).display().to_string();
+    let title = if s.rename == Some(id) {
+        rename(s, f, look, l)
+    } else {
+        let title = text(name.clone())
+            .color(if v.paused || offline {
+                look.ink2
+            } else {
+                look.ink
+            })
+            .help_when_truncated(name.clone());
+        if many {
+            title.font(NAME).truncate()
+        } else {
+            title
+                .font(TextStyle::new(15.5, 620.).tracking(-0.2).lh(20.))
+                .max_lines(2)
+        }
+    };
     let mut words = col()
         .grow(1.)
         .shrink()
         .min_w(0.)
-        .gap(1.)
-        .child(
-            text(name.clone())
-                .font(NAME)
-                .color(if asleep { look.ink2 } else { look.ink })
-                .truncate()
-                .help_when_truncated(name.clone()),
-        )
+        .items_start()
+        .child(title)
         .child(second);
     if let Some((done, total)) = prog {
         let share = (done as f32 / total.max(1) as f32).clamp(0.02, 1.);
         words = words.child(
             row()
                 .w_full()
+                .max_w(170.)
                 .h(3.)
-                .mt(5.)
+                .mt(if many { 3. } else { 6. })
                 .clip_rounded(1.5)
-                .fill(look.track)
+                .fill(look.edge)
                 .role("progressbar")
                 .label(status)
                 .child(el().grow(share).h(3.).radius(1.5).fill(look.accent))
@@ -248,21 +258,23 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
         );
     }
 
-    let row = row()
-        .h(ROW)
-        .mx(EDGE - 12.)
-        .px(12.)
-        .radius(8.)
-        .gap(12.)
+    row()
+        .key(id.to_string())
+        .h(if many { 56. } else { 94. })
+        .mx(8.)
+        .pl(12.)
+        .pr(4.)
+        .radius(9.)
+        .gap(if many { 12. } else { 14. })
         .center_y()
-        .hover(look.tint)
-        .child(leading.help(shown))
+        .hover(look.fill)
+        .child(leading.help(place(&f.path)))
         .child(words)
-        .child(counts(f, look, l))
         .child(options(
             s,
             format!("folder-{id}"),
             &f.name,
+            Some(place(&f.path)),
             vec![
                 ("rename", l.rename(), false),
                 ("rescan", l.scan_changes(), false),
@@ -281,77 +293,116 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
                 "remove" => s.send(Command::Remove(id)),
                 _ => {}
             },
-        ));
+        ))
+}
 
-    col().key(id.to_string()).w_full().child(row)
+/// A folder's name while it's being changed. Return, or leaving it, keeps the new name.
+fn rename(s: &State, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
+    pages::field(look)
+        .w_full()
+        .h(28.)
+        .ml(-8.)
+        .mb(2.)
+        .px(8.)
+        .child(
+            text_input(&s.folder_name, TextStyle::new(14.5, 600.))
+                .key("folder-name")
+                .label(l.rename_title(&f.name))
+                .w_full()
+                .color(look.ink)
+                .select_all_on_focus(true)
+                .on_edit(|s: &mut State| &mut s.folder_name)
+                .on_submit(|s: &mut State, _: &mut Tx| s.save_folder_name())
+                .on_focus_lost(|s: &mut State, _: &mut Tx| s.save_folder_name())
+                .on_escape(|s: &mut State, _: &mut Tx| s.rename = None),
+        )
+}
+
+/// The place an added folder will take.
+fn add_here(look: Look, l: Locale) -> El {
+    row()
+        .key("add-here")
+        .role("button")
+        .label(l.add_folder())
+        .focusable(true)
+        .h(94.)
+        .mx(8.)
+        .pl(12.)
+        .pr(4.)
+        .gap(34.)
+        .radius(9.)
+        .center_y()
+        .hover(look.fill)
+        .on_press(|_: &mut State, tx: &mut Tx| add_folder(tx))
+        .child(
+            row()
+                .size(72., 72.)
+                .center()
+                .radius(7.)
+                .border(1.5, look.edge)
+                .border_dash(4., 4.)
+                .child(icon(&icons::PLUS, 18.).color(look.dim)),
+        )
+        .child(
+            col()
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .child(
+                    text(l.drop_here())
+                        .font(TextStyle::new(14., 560.).tracking(-0.1).lh(20.))
+                        .color(look.ink2)
+                        .wrap(),
+                )
+                .child(
+                    text(l.or_choose())
+                        .font(TextStyle::new(12.5, 400.).lh(18.))
+                        .color(look.dim)
+                        .truncate(),
+                ),
+        )
 }
 
 fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
+    let many = v.folders.len() > FEW;
+    let notice = notice(s);
     let mut list = col().w_full();
     for f in &v.folders {
         list = list.child(folder(s, v, f, look, l));
     }
-    if v.folders.len() < ROOMY {
-        list = list.child(
-            row()
-                .key("add-here")
-                .role("button")
-                .label(l.add_folder())
-                .focusable(true)
-                .mx(EDGE)
-                .my(8.)
-                .h(52.)
-                .px(14.)
-                .gap(12.)
-                .radius(8.)
-                .center_y()
-                .border(1., look.dash)
-                .border_dash(4., 4.)
-                .hover(look.tint)
-                .on_press(|_: &mut State, tx: &mut Tx| add_folder(tx))
-                .child(icon(&icons::PLUS, 14.).color(look.ink2))
-                .child(
-                    col()
-                        .shrink()
-                        .min_w(0.)
-                        .child(detail(l.drop_here(), look.ink2).truncate())
-                        .child(detail(l.or_choose(), look.dim).truncate()),
-                ),
-        );
+    // What just happened takes the empty place at the bottom.
+    if v.folders.len() < FEW && notice.is_none() {
+        list = list.child(add_here(look, l));
     }
 
-    let rescan_btn = row()
-        .key("quick-rescan")
-        .role("button")
-        .label(l.look_for_new())
-        .help(l.look_for_new())
-        .focusable(true)
-        .disabled(s.pending.is_some())
-        .size(26., 26.)
-        .center()
-        .radius(6.)
-        .hover(look.tint)
-        .press(look.line)
-        .on_press(|s: &mut State, _: &mut Tx| s.send(Command::Rescan(None)))
-        .child(icon(&icons::REFRESH, 14.).color(look.ink2));
+    let rescan = icon_button(
+        "quick-rescan",
+        &icons::REFRESH,
+        14.,
+        l.look_for_new().into(),
+        look.ink2,
+        look,
+    )
+    .help(l.look_for_new())
+    .disabled(s.busy())
+    .on_press(|s: &mut State, _: &mut Tx| s.send(Command::Rescan(None)));
 
-    let count = (v.folders.len() > ROOMY).then(|| l.number(v.folders.len()));
+    let count = many.then(|| l.number(v.folders.len()));
     let bar = head_with_count(l.folders(), count, look)
-        .child(rescan_btn)
+        .child(rescan)
         .child(adder("add", l.add_folder(), look, |_, tx| add_folder(tx)).help(l.can_drop()));
 
-    let words = if v.folders.len() == 1 {
-        l.files_stay().to_owned()
-    } else {
-        library_summary(v, l)
-    };
-
-    main_section(l.folders(), look)
+    let mut section = main_section(l.folders())
         .key("folders")
         .child(bar)
-        .child(middle("folder-list", list))
-        .child(spacer())
-        .child(notice(s, look, note(&words, look)))
+        .child(middle("folder-list", list).scroll_edge_fade(32.))
+        .child(spacer());
+    if let Some(notice) = notice {
+        section = section.child(notice);
+    } else if many {
+        section = section.child(note(&library_summary(v, l), look).key("total"));
+    }
+    section
 }
 
 /// What a device looks like, as far as its app says.
@@ -377,26 +428,14 @@ fn device_row(
     still: bool,
 ) -> El {
     let leading = match playing.and_then(|p| p.art.as_ref()) {
-        Some(art) => look
-            .small_tile(el().size(COVER, COVER).radius(6.))
-            .a11y_hidden()
-            .child(
-                el().size(COVER, COVER)
-                    .clip_rounded(6.)
-                    .pixels_fit(art, SurfaceFit::Fill)
-                    .border(1., look.rim()),
-            ),
+        Some(art) => picture(art, 32., 6., look),
         None => row()
-            .size(COVER, COVER)
+            .size(32., 32.)
             .center()
-            .radius(7.)
-            .fill(look.tint)
+            .radius(8.)
+            .fill(look.fill)
             .a11y_hidden()
-            .child(icon(glyph, 22.).color(if playing.is_some() {
-                look.live
-            } else {
-                look.tile_ink
-            })),
+            .child(icon(glyph, 19.).color(look.ink2)),
     };
     let ink = if playing.is_some() {
         look.live
@@ -414,22 +453,22 @@ fn device_row(
     }
     row()
         .h(54.)
-        .mx(EDGE - 12.)
-        .px(12.)
-        .radius(8.)
+        .mx(8.)
+        .pl(12.)
+        .pr(4.)
+        .radius(9.)
         .center_y()
         .gap(12.)
-        .hover(look.tint)
+        .hover(look.fill)
         .child(leading)
         .child(
             col()
                 .grow(1.)
                 .shrink()
                 .min_w(0.)
-                .gap(1.)
                 .child(
                     text(name.clone())
-                        .font(NAME)
+                        .font(SMALL_NAME)
                         .color(look.ink)
                         .truncate()
                         .help_when_truncated(name),
@@ -438,142 +477,67 @@ fn device_row(
         )
 }
 
-fn paired(s: &State, v: &Snapshot, d: &PairedDevice, look: Look, still: bool, l: Locale) -> El {
-    let playing = v
-        .playing
-        .iter()
-        .find(|p| p.client.as_deref() == Some(&d.client_id));
+/// A device that has a code of its own, and what it's playing. `staged` gives that more room.
+fn paired(
+    s: &State,
+    d: &PairedDevice,
+    playing: Option<&Playing>,
+    staged: bool,
+    look: Look,
+    still: bool,
+    l: Locale,
+) -> El {
     let id = d.client_id.clone();
-    device_row(
-        d.client_name.clone(),
-        device_glyph(&d.client_name, &d.platform),
-        match playing {
-            Some(p) => l.playing(&p.title),
-            None => l.app_on(&d.app, &d.platform),
-        },
-        playing,
-        look,
-        still,
-    )
-    .key(id.clone())
-    .child(options(
-        s,
-        format!("device-{id}"),
-        &d.client_name,
-        vec![("revoke", l.disconnect(), true)],
-        look,
-        move |s, pick, _| {
-            if pick == "revoke" {
-                s.disconnecting = Some(id.clone())
-            }
-        },
-    ))
+    let menu = |look: Look| {
+        let id = id.clone();
+        options(
+            s,
+            format!("device-{id}"),
+            &d.client_name,
+            None,
+            vec![("revoke", l.disconnect(), true)],
+            look,
+            move |s, pick, tx| {
+                if pick == "revoke" {
+                    s.disconnecting = Some(id.clone());
+                    tx.focus_when_shown("cancel", false)
+                }
+            },
+        )
+    };
+    let el = match playing {
+        Some(p) if staged => {
+            let more = menu(look.on_stage()).mr(-6.);
+            stage(&p.title, &d.client_name, p, look, Some(more))
+        }
+        _ => device_row(
+            d.client_name.clone(),
+            device_glyph(&d.client_name, &d.platform),
+            match playing {
+                Some(p) => l.playing(&p.title),
+                None => l.app_on(app_name(&d.app), &d.platform),
+            },
+            playing,
+            look,
+            still,
+        )
+        .child(menu(look)),
+    };
+    el.key(id)
 }
 
-/// A new device's code, in gold over everything else on its side of the window.
-fn pairing_plate(p: &Pairing, waiting: &[Pairing], look: Look, l: Locale) -> El {
-    let r = &p.request;
-    let id = r.pairing_id.clone();
-    let (left, fraction) = p.left();
-    let on = look.on_gold;
-    let subtle = on.alpha(0.76);
-    let line = |words: String, font: TextStyle, color: Color| {
-        text(words.clone())
-            .font(font)
-            .color(color)
-            .truncate()
-            .help_when_truncated(words)
-    };
-
-    let dismiss = row()
-        .key("dismiss")
-        .role("button")
-        .label(l.dismiss_code())
-        .help(l.not_yours())
-        .focusable(true)
-        .h(24.)
-        .px(9.)
-        .center()
-        .radius(6.)
-        .fill(on.alpha(0.10))
-        .hover(on.alpha(0.18))
-        .press(on.alpha(0.26))
-        .on_press(move |s: &mut State, _: &mut Tx| s.dismiss_code(&id))
-        .child(
-            text(l.dismiss_code())
-                .font(TextStyle::new(12., 600.).lh(16.))
-                .color(on),
-        );
-
-    let mut plate = col()
-        .key(r.pairing_id.clone())
-        .role("alert")
-        .w_full()
-        .px(EDGE)
-        .pt(14.)
-        .fill(look.gold)
-        .child(line(
-            l.wants_to_connect(&r.client_name),
-            TextStyle::new(14.5, 650.).tracking(-0.1).lh(20.),
-            on,
-        ))
-        .child(line(l.enter_code_in(&r.app), DETAIL, subtle))
-        .child(
-            text(split_code(&r.code))
-                .role("img")
-                .label(l.code_label(&r.code))
-                .font(figures(TextStyle::new(38., 700.).tracking(1.5).lh(46.)))
-                .color(on)
-                .mt(4.),
-        )
-        .child(
-            row()
-                .w_full()
-                .mt(6.)
-                .center_y()
-                .gap(8.)
-                .child(line(left, figures(DETAIL), subtle).grow(1.).shrink())
-                .child(dismiss),
-        );
-
-    for other in waiting.iter().take(2) {
-        plate = plate.child(
-            row()
-                .w_full()
-                .pt(7.)
-                .mt(8.)
-                .gap(8.)
-                .border_sides([1., 0., 0., 0.], on.alpha(0.14))
-                .child(
-                    text(other.request.client_name.clone())
-                        .font(TextStyle::new(12., 600.).lh(16.))
-                        .color(on)
-                        .grow(1.)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    text(split_code(&other.request.code))
-                        .font(figures(TextStyle::new(13., 750.).tracking(1.2).lh(16.)))
-                        .color(on),
-                ),
-        );
-    }
-
-    // The time left drains along the bottom edge.
-    plate.child(
-        row()
-            .h(3.)
-            .mt(10.)
-            .mx(-EDGE)
-            .fill(on.alpha(0.18))
-            .a11y_hidden()
-            .child(el().grow(fraction).h(3.).fill(on))
-            .child(el().grow(1. - fraction)),
-    )
+fn stage(title: &str, device: &str, p: &Playing, look: Look, more: Option<El>) -> El {
+    now_playing(title, device, p.art.as_ref(), look, more)
+        .mx(12.)
+        .mb(8.)
 }
 
 fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
+    let playing = |d: &PairedDevice| {
+        v.playing
+            .iter()
+            .find(|p| p.client.as_deref() == Some(&d.client_id))
+    };
     let strangers: Vec<&Playing> = v
         .playing
         .iter()
@@ -588,103 +552,122 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
         return connect(s, v, !nobody, look, l);
     }
 
-    let mut list = col().w_full();
-    for d in &v.devices {
-        list = list.child(paired(s, v, d, look, still, l));
+    // A code needs the room.
+    let staged = v.playing.len() <= STAGES && s.pairings.is_empty();
+    let device = |d: &PairedDevice| {
+        if s.disconnecting.as_ref() == Some(&d.client_id) {
+            disconnect(s, v, d, look, l)
+        } else {
+            paired(s, d, playing(d), staged, look, still, l)
+        }
+    };
+    let (busy, idle): (Vec<_>, Vec<_>) = v.devices.iter().partition(|d| playing(d).is_some());
+    let mut list = col().w_full().children(busy.into_iter().map(device));
+    for (n, p) in strangers.into_iter().enumerate() {
+        let name = l.device_at(p.address.map(|a| a.to_string()).unwrap_or_default());
+        let el = if staged {
+            stage(&p.title, &name, p, look, None)
+        } else {
+            let line = l.playing(&p.title);
+            device_row(name, &icons::PHONE, line, Some(p), look, still)
+        };
+        list = list.child(el.key(format!("stranger-{n}")));
     }
-    for p in strangers {
-        let address = p.address.map(|a| a.to_string()).unwrap_or_default();
-        list = list.child(device_row(
-            l.device_at(address),
-            &icons::PHONE,
-            l.playing(&p.title),
-            Some(p),
-            look,
-            still,
-        ));
-    }
+    list = list.children(idle.into_iter().map(device));
 
     let mut bay = side_section(l.devices(), look).key("devices");
-    if let Some(pairing) = s.code() {
-        bay = bay.child(pairing_plate(pairing, &s.pairings[1..], look, l));
-    }
-
-    let mut devices_head = head(l.devices(), look);
-    if s.pairings.is_empty() {
-        devices_head = devices_head.child(adder("connect", l.connect_button(), look, |s, _| {
+    let mut bar = head(l.devices(), look);
+    if let Some(code) = s.code() {
+        let dismiss = |s: &mut State, id: &str| s.dismiss_code(id);
+        bay = bay.child(
+            code_card(code, &s.pairings[1..], 2, "dismiss", look, dismiss)
+                .mx(8.)
+                .mt(8.)
+                .mb(4.),
+        );
+    } else {
+        bar = bar.child(adder("connect", l.connect_button(), look, |s, _| {
             s.connect_open = true
         }));
     }
-
-    bay.child(devices_head)
-        .child(middle("device-list", list))
+    bay.child(bar)
+        .child(middle("device-list", list).scroll_edge_fade(32.))
         .child(spacer())
-        .child(ask_code_row(v, look, l))
+        .child(ask_code_row(s, v, look, l))
 }
 
-fn disconnect(v: &Snapshot, d: &PairedDevice, look: Look, l: Locale) -> El {
+/// Takes the device's place until it's decided.
+fn disconnect(s: &State, v: &Snapshot, d: &PairedDevice, look: Look, l: Locale) -> El {
     let id = d.client_id.clone();
+    let title = l.disconnect_title(&d.client_name);
     let hint = if v.pairing {
         l.needs_new_code()
     } else {
         l.connects_without_code()
     };
     col()
-        .w_full()
-        .child(heading(l.disconnect_title(&d.client_name), look).wrap())
-        .child(detail(hint, look.ink2).wrap().mt(4.))
+        .key(format!("leaving-{id}"))
+        .role("alertdialog")
+        .label(title.clone())
+        .mx(12.)
+        .mb(8.)
+        .px(12.)
+        .py(12.)
+        .radius(10.)
+        .fill(look.fill)
+        .border(1., look.edge)
+        .on_escape(|s: &mut State, _: &mut Tx| s.disconnecting = None)
+        .child(lines(title, hint, look))
         .child(
             row()
                 .w_full()
-                .mt(18.)
+                .mt(10.)
                 .gap(8.)
-                .child(spacer())
-                .child(button("cancel", l.cancel(), Kind::Quiet, look, |s, _| {
-                    s.disconnecting = None
-                }))
-                .child(button(
-                    "confirm",
-                    l.disconnect_ok(),
-                    Kind::Danger,
-                    look,
-                    move |s, _| s.send(Command::Revoke(id.clone())),
-                )),
+                .child(
+                    button("cancel", l.cancel(), Kind::Raised, look, |s, _| {
+                        s.disconnecting = None
+                    })
+                    .grow(1.),
+                )
+                .child(
+                    button(
+                        "confirm",
+                        l.disconnect_ok(),
+                        Kind::Danger,
+                        look,
+                        move |s, _| s.send(Command::Revoke(id.clone())),
+                    )
+                    .grow(1.)
+                    .disabled(s.busy()),
+                ),
         )
 }
 
-fn ask_code_row(v: &Snapshot, look: Look, l: Locale) -> El {
+fn ask_code_row(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
     let on = v.pairing;
+    let mut words = col().grow(1.).shrink().min_w(0.).child(
+        text(l.ask_code())
+            .font(TextStyle::new(12.5, 600.).lh(17.))
+            .color(look.ink)
+            .wrap(),
+    );
+    // With a code in view there's no need to say where it will be.
+    if s.pairings.is_empty() {
+        let hint = if on {
+            l.code_shown_here()
+        } else {
+            l.anyone_connects()
+        };
+        words = words.child(detail(hint, look.dim).wrap());
+    }
     row()
         .mx(EDGE)
-        .pt(12.)
+        .pt(11.)
         .pb(14.)
         .center_y()
         .gap(12.)
         .border_sides([1., 0., 0., 0.], look.line)
-        .child(
-            col()
-                .grow(1.)
-                .shrink()
-                .min_w(0.)
-                .gap(1.)
-                .child(
-                    text(l.ask_code())
-                        .font(TextStyle::new(12.5, 600.).lh(17.))
-                        .color(look.ink)
-                        .wrap(),
-                )
-                .child(
-                    detail(
-                        if on {
-                            l.code_shown_here()
-                        } else {
-                            l.anyone_connects()
-                        },
-                        look.dim,
-                    )
-                    .wrap(),
-                ),
-        )
+        .child(words)
         .child(switch("pairing", l.ask_code(), on, look, move |s, _| {
             s.send(Command::Pairing(!on))
         }))
@@ -710,45 +693,65 @@ pub fn copy_button(s: &State, key: &str, what: String, look: Look, l: Locale) ->
 }
 
 /// A numbered step.
-pub fn step(n: usize, title: String, hint: &str, look: Look) -> El {
+pub fn step(n: usize, title: String, hint: &str, font: TextStyle, look: Look) -> El {
     row()
         .w_full()
         .px(EDGE)
-        .py(9.)
-        .center_y()
-        .gap(12.)
+        .py(if font == NAME { 11. } else { 9. })
+        .items_start()
+        .gap(13.)
         .child(
             row()
-                .size(22., 22.)
-                .radius(11.)
+                .size(24., 24.)
+                .mt(1.)
+                .radius(12.)
                 .center()
-                .fill(look.tint)
+                .fill(look.fill)
                 .child(
                     text(n.to_string())
-                        .font(figures(TextStyle::new(11.5, 700.).lh(14.)))
-                        .color(look.accent),
+                        .font(figures(TextStyle::new(12., 650.).lh(16.)))
+                        .color(look.ink2),
                 ),
         )
-        .child(lines(title, hint, look))
+        .child(lines_in(font, title, hint, look))
+}
+
+/// The address, to read or to copy.
+pub fn address_line(s: &State, address: String, look: Look, l: Locale) -> El {
+    row()
+        .w_full()
+        .mt(6.)
+        .center_y()
+        .gap(8.)
+        .child(
+            text(address.clone())
+                .key("address")
+                .grow(1.)
+                .shrink()
+                .font(figures(TextStyle::new(13., 600.).lh(18.)))
+                .color(look.ink)
+                .selectable(true),
+        )
+        .child(copy_button(s, "copy", address, look, l))
 }
 
 fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
     let mut title = head(l.connect_device(), look);
     if closes {
-        title = title.child(
-            button("connect-done", l.done(), Kind::Raised, look, |s, _| {
-                s.connect_open = false
-            })
-            .h(26.)
-            .px(11.)
-            .mr(8.),
-        );
+        title = title.child(button(
+            "connect-done",
+            l.done(),
+            Kind::Raised,
+            look,
+            |s, _| s.connect_open = false,
+        ));
     }
     let last = if v.pairing {
         (l.step_code(), l.step_code_hint())
     } else {
         (l.step_play(), l.step_play_hint())
     };
+    let step = |n, title: String, hint| step(n, title, hint, SMALL_NAME, look);
     let mut section = side_section(l.connect_device(), look)
         .key("connect-panel")
         .child(title)
@@ -756,34 +759,19 @@ fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
             "steps",
             col()
                 .w_full()
-                .child(step(1, l.step_open().into(), l.step_open_hint(), look))
-                .child(step(
-                    2,
-                    l.choose_server(&v.name),
-                    l.step_choose_hint(),
-                    look,
-                ))
-                .child(step(3, last.0.into(), last.1, look)),
+                .child(step(1, l.step_open().into(), l.step_open_hint()))
+                .child(step(2, l.choose_server(&v.name), l.step_choose_hint()))
+                .child(step(3, last.0.into(), last.1)),
         ));
     if let Some(address) = address(v) {
         section = section.child(spacer()).child(
-            foot()
+            col()
+                .mx(EDGE)
+                .pt(12.)
                 .pb(14.)
-                .child(
-                    col()
-                        .grow(1.)
-                        .shrink()
-                        .min_w(0.)
-                        .child(detail(l.type_this(), look.dim).wrap())
-                        .child(
-                            text(address.clone())
-                                .key("address")
-                                .font(figures(TextStyle::new(13., 600.).lh(18.)))
-                                .color(look.ink)
-                                .selectable(true),
-                        ),
-                )
-                .child(copy_button(s, "copy", address, look, l)),
+                .border_sides([1., 0., 0., 0.], look.line)
+                .child(detail(l.type_this(), look.dim).wrap())
+                .child(address_line(s, address, look, l)),
         );
     }
     section
@@ -792,60 +780,12 @@ fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
 /// The card over the window, if one is open.
 pub fn dialogs(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> Option<El> {
     let v = s.server.as_ref()?;
-    let find = |id: Uuid| v.folders.iter().find(|f| f.id == id);
-    if let Some(f) = s.rename.and_then(find) {
-        return Some(dialog(rename(s, f, look, l), look, cx, |s| s.rename = None));
-    }
-    let leaving = s
-        .disconnecting
-        .as_ref()
-        .and_then(|id| v.devices.iter().find(|d| d.client_id == *id));
-    if let Some(d) = leaving {
-        return Some(dialog(disconnect(v, d, look, l), look, cx, |s| {
-            s.disconnecting = None
-        }));
-    }
-    let f = s.files_open.and_then(find)?;
+    let f = s
+        .files_open
+        .and_then(|id| v.folders.iter().find(|f| f.id == id))?;
     Some(dialog(files(v, f, look, l), look, cx, |s| {
         s.files_open = None
     }))
-}
-
-fn rename(s: &State, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
-    let id = f.id;
-    let save = move |s: &mut State, _: &mut Tx| {
-        if !s.folder_name.text.trim().is_empty() {
-            s.send(Command::Rename(id, s.folder_name.text.clone()));
-        }
-    };
-    col()
-        .w_full()
-        .gap(14.)
-        .child(heading(l.rename_title(&f.name), look).truncate())
-        .child(
-            pages::field(look).w_full().child(
-                text_input(&s.folder_name, pages::INPUT)
-                    .key("folder-name")
-                    .label(l.folder_name_label())
-                    .w_full()
-                    .color(look.ink)
-                    .on_edit(|s: &mut State| &mut s.folder_name)
-                    .on_submit(save),
-            ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.)
-                .child(spacer())
-                .child(button("cancel", l.cancel(), Kind::Quiet, look, |s, _| {
-                    s.rename = None
-                }))
-                .child(
-                    button("save", l.save(), Kind::Primary, look, save)
-                        .disabled(s.folder_name.text.trim().is_empty()),
-                ),
-        )
 }
 
 fn files(v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale) -> El {

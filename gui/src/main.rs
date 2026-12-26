@@ -632,6 +632,7 @@ fn main() -> Result<()> {
     let (commands, rx) = mpsc::unbounded_channel();
     let mut state = State::new(data_dir, commands.clone());
     state.send(Command::Start);
+    ui::set_up_text();
     let mut app = App::new(AppSpec {
         min_size: Some((ui::WIDTH, 140.)),
         poll: Some(ui::poll),

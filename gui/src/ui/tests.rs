@@ -1,10 +1,13 @@
 use super::*;
-use crate::{covers::FolderArt, Playing};
+use crate::{
+    covers::{Cover, FolderArt},
+    Playing,
+};
 use minimoon_media_server::{
     library::IndexActivity, scan::ScanError, server::BindError, settings::PairedDevice,
     volume::Unavailable,
 };
-use rune::{Env, Pixels, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -27,6 +30,7 @@ fn sample() -> (State, mpsc::UnboundedReceiver<Command>) {
 }
 
 fn window(state: State, size: (f32, f32)) -> Runtime<State> {
+    set_up_text();
     Runtime::new(
         state,
         view,
@@ -50,6 +54,33 @@ fn press(rt: &mut Runtime<State>, key: &str) {
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
+    rt.frame(0.02);
+}
+
+fn removed_folder() -> RemovedFolder {
+    let data = tempfile::tempdir().unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let mut options = minimoon_media_server::LibraryOptions::new(data.path());
+    options.watch = false;
+    let library = minimoon_media_server::Library::start(options).unwrap();
+    let id = library.add_shared_folder(media.path(), None).unwrap();
+    library.remove_shared_folder(id).unwrap()
+}
+
+/// A press that lasts long enough to be drawn.
+fn slow_press(rt: &mut Runtime<State>, key: &str) {
+    settle(rt);
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    settle(rt);
+    rt.pointer_up(x, y);
+    rt.frame(0.02);
+}
+
+fn strike(rt: &mut Runtime<State>, key: Key) {
+    let mods = Mods::default();
+    rt.key(KeyEvent { key, mods });
     rt.frame(0.02);
 }
 
@@ -114,7 +145,7 @@ fn device(id: &str, name: &str, app: &str, platform: &str) -> PairedDevice {
 }
 
 fn phone(id: &str) -> PairedDevice {
-    device(id, "Maya’s iPhone", "MiniMoon", "iOS")
+    device(id, "Maya’s iPhone", "minimoon", "iOS")
 }
 
 fn playing(client: Option<&str>, title: &str) -> Playing {
@@ -131,7 +162,7 @@ fn request() -> PairingRequest {
         pairing_id: "pair-1".into(),
         code: "521864".into(),
         client_name: "Kitchen".into(),
-        app: "MiniMoon".into(),
+        app: "minimoon".into(),
         platform: "iOS".into(),
         expires_in: std::time::Duration::from_secs(120),
     }
@@ -171,9 +202,9 @@ fn window_follows_content_until_the_display_limit() {
     rt.update(|_, tx| tx.scroll_to_bottom("folder-list"));
     settle(&mut rt);
     assert!(rt.scroll_offset_f64("folder-list").unwrap().1 > 0.);
-    assert_eq!(rt.presented("folders").unwrap().0[1], 0.);
-    let [_, y, _, h] = rt.presented("notice").unwrap().0;
-    assert!(y > top && y + h <= 360.5, "footer at {y}, height {h}");
+    assert_eq!(rt.presented("folders").unwrap().0[1], GAP);
+    let [_, y, _, h] = rt.presented("total").unwrap().0;
+    assert!(y > top && y + h <= 360.5 - GAP, "footer at {y}, height {h}");
 }
 
 #[test]
@@ -189,9 +220,9 @@ fn a_full_screen_window_fills_with_folders() {
         }
         settle(&mut rt);
         let inset = if full { 48. } else { 0. };
-        assert_eq!(rt.presented("folders").unwrap().0[1], inset);
-        let [_, y, _, h] = rt.presented("notice").unwrap().0;
-        assert!((y + h - 700.).abs() < 1., "footer ends at {}", y + h);
+        assert_eq!(rt.presented("folders").unwrap().0[1], inset + GAP);
+        let [_, y, _, h] = rt.presented("total").unwrap().0;
+        assert!((y + h - 700. + GAP).abs() < 1., "footer ends at {}", y + h);
         // Every folder shows, one under the other, across the whole section.
         let place = |n| rt.presented(&Uuid::from_u128(n).to_string()).unwrap().0;
         for n in 1..6 {
@@ -319,8 +350,10 @@ fn folder_menus_rename_and_rescan() {
         );
         rt.update(|s, _| s.finish(Ok(Done::Nothing)));
         pick(&mut rt, &key, "rename");
-        rt.update(|s, _| s.folder_name = TextEdit::new("Records"));
-        press(&mut rt, "save");
+        settle(&mut rt);
+        assert!(rt.state.folder_name.focused);
+        rt.update(|s, _| s.folder_name.text = "Records".into());
+        strike(&mut rt, Key::Enter);
         assert_eq!(
             commands.try_recv().unwrap(),
             Command::Rename(Uuid::nil(), "Records".into())
@@ -329,6 +362,149 @@ fn folder_menus_rename_and_rescan() {
         rt.update(|s, _| s.finish(Ok(Done::Nothing)));
         assert!(rt.state.rename.is_none());
     }
+}
+
+#[test]
+fn leaving_a_folders_name_keeps_it_and_escape_does_not() {
+    let id = Uuid::nil();
+    for (typed, escapes, sent) in [
+        ("Records", false, true),
+        ("Records", true, false),
+        ("Music", false, false),
+        ("  ", false, false),
+    ] {
+        let (state, mut commands) = sample();
+        let mut rt = window(state, (WIDTH, HEIGHT));
+        pick(&mut rt, &format!("folder-{id}"), "rename");
+        settle(&mut rt);
+        rt.update(|s, _| s.folder_name.text = typed.into());
+        if escapes {
+            strike(&mut rt, Key::Escape);
+        } else {
+            rt.window_focus(false);
+        }
+        settle(&mut rt);
+        let command = commands.try_recv().ok();
+        let expected = sent.then(|| Command::Rename(id, "Records".into()));
+        assert_eq!(command, expected, "{typed}, escape: {escapes}");
+        assert_eq!(rt.state.rename.is_some(), sent);
+    }
+}
+
+#[test]
+fn a_click_that_ends_typing_still_counts() {
+    let id = Uuid::nil();
+    let renamed = Command::Rename(id, "Records".into());
+    let removed = removed_folder();
+    for (key, clicked) in [
+        ("pause", Command::Pause(true)),
+        ("quick-rescan", Command::Rescan(None)),
+        ("undo", Command::Restore(removed.clone())),
+    ] {
+        let (mut state, mut commands) = sample();
+        state.removed = Some(removed.clone());
+        let mut rt = window(state, (WIDTH, HEIGHT));
+        pick(&mut rt, &format!("folder-{id}"), "rename");
+        settle(&mut rt);
+        rt.update(|s, _| s.folder_name.text = "Records".into());
+        slow_press(&mut rt, key);
+        assert_eq!(commands.try_recv().unwrap(), renamed, "{key}");
+        assert_eq!(commands.try_recv().ok(), Some(clicked), "{key}");
+        rt.update(|s, _| s.finish(Ok(Done::Nothing)));
+        assert!(rt.state.rename.is_none() && rt.state.busy());
+        rt.update(|s, _| s.finish(Ok(Done::Nothing)));
+        assert!(!rt.state.busy());
+    }
+}
+
+#[test]
+fn news_takes_the_empty_place_under_the_folders() {
+    let (state, _commands) = sample();
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    rt.core_mut().host.set_fit_height(true);
+    settle(&mut rt);
+    assert!(rt.find("add-here").is_some() && rt.find("notice").is_none());
+    let folders = (0..3).map(|n| folder(n, "Folk", 12, 0)).collect();
+    rt.update(|s, _| {
+        s.server.as_mut().unwrap().folders = folders;
+        s.error = Some("The disk is full. ".repeat(4));
+    });
+    settle(&mut rt);
+    assert!(rt.find("add-here").is_none() && rt.find("notice").is_some());
+    assert_eq!(rt.content_height(), HEIGHT, "the window doesn't jump");
+    press(&mut rt, "dismiss-error");
+    settle(&mut rt);
+    assert!(rt.find("add-here").is_some() && rt.find("notice").is_none());
+}
+
+#[test]
+fn apps_go_by_their_public_names() {
+    assert_eq!(app_name("matinee"), "Matinee");
+    assert_eq!(app_name("minimoon-tv"), "MiniMoon");
+    assert_eq!(app_name("Jellyfin"), "Jellyfin");
+    assert_eq!(app_name("日本語"), "日本語");
+}
+
+#[test]
+fn a_finished_rename_leaves_another_folders_name_open() {
+    // Hold on to the receiver, or nothing can be sent.
+    let (mut state, _commands) = sample();
+    let first = state.server.as_ref().unwrap().folders[0].id;
+    let ids = [first, Uuid::from_u128(99)];
+    state.rename = Some(ids[0]);
+    state.folder_name = TextEdit::new("Evenings");
+    state.save_folder_name();
+    state.rename = Some(ids[1]);
+    state.finish(Ok(Done::Nothing));
+    assert_eq!(state.rename, Some(ids[1]));
+}
+
+#[test]
+fn escape_keeps_a_device() {
+    let (mut state, mut commands) = sample();
+    state.server.as_mut().unwrap().devices = vec![phone("first")];
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    pick(&mut rt, "device-first", "revoke");
+    settle(&mut rt);
+    assert!(rt.find("device-first").is_none());
+    strike(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(rt.find("confirm").is_none() && rt.find("device-first").is_some());
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn a_dragged_folder_has_somewhere_to_land() {
+    let (state, _commands) = sample();
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    rt.update(|s, _| s.dropping = true);
+    settle(&mut rt);
+    let [x, y, w, h] = rt.presented("landing").unwrap().0;
+    assert_eq!([x, y], [LEFT, GAP]);
+    assert_eq!([x + w, y + h], [WIDTH - GAP - SIDE, HEIGHT - GAP]);
+}
+
+#[test]
+fn many_playing_devices_share_the_room() {
+    let (mut state, _commands) = sample();
+    let v = state.server.as_mut().unwrap();
+    v.devices = (0..4).map(|n| phone(&n.to_string())).collect();
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    let height = |rt: &mut Runtime<State>, playing_on: &[&str]| {
+        rt.state.server.as_mut().unwrap().playing = playing_on
+            .iter()
+            .map(|id| playing(Some(id), "Cello Suite No. 1"))
+            .collect();
+        rt.update(|_, _| {});
+        settle(rt);
+        rt.presented(playing_on[0]).unwrap().0[3]
+    };
+    let alone = height(&mut rt, &["2"]);
+    // What plays comes first.
+    let y = |id: &str| rt.presented(id).unwrap().0[1];
+    assert!(y("2") < y("0") && y("0") < y("1"));
+    assert_eq!(alone, height(&mut rt, &["2", "1"]));
+    assert!(height(&mut rt, &["0", "1", "2"]) < alone);
 }
 
 #[tokio::test]
@@ -430,14 +606,19 @@ fn a_new_name_is_saved_on_leaving_settings() {
     rt.set_system_dark(true);
     settle(&mut rt);
     assert_eq!(rt.state.name.text, "Draft");
-    // Another command is still running, so the name waits its turn.
+    // Another command is still running, so the name goes behind it.
     press(&mut rt, "awake");
     assert_eq!(commands.try_recv().unwrap(), Command::Awake(true));
     press(&mut rt, "done");
     assert!(!rt.state.settings_open);
-    assert!(commands.try_recv().is_err());
-    rt.update(|s, _| s.finish(Ok(Done::Nothing)));
     assert_eq!(commands.try_recv().unwrap(), Command::Name("Draft".into()));
+    // The last one counts, even when it's the first again.
+    for name in ["Studio", "Studio", "Draft"] {
+        rt.update(|s, _| s.send(Command::Name(name.into())));
+    }
+    assert_eq!(commands.try_recv().unwrap(), Command::Name("Studio".into()));
+    assert_eq!(commands.try_recv().unwrap(), Command::Name("Draft".into()));
+    assert!(commands.try_recv().is_err());
 }
 
 #[test]
@@ -449,18 +630,19 @@ fn closing_the_window_keeps_a_new_name_and_leaves_dialogs() {
     state.window_closed();
     assert_eq!(commands.try_recv().unwrap(), Command::Name("Draft".into()));
     assert!(!state.settings_open && state.disconnecting.is_none());
+
+    state.rename = Some(Uuid::nil());
+    state.folder_name = TextEdit::new("Records");
+    state.window_closed();
+    let renamed = Command::Rename(Uuid::nil(), "Records".into());
+    assert_eq!(commands.try_recv().unwrap(), renamed);
+    assert!(state.rename.is_none());
 }
 
 #[test]
 fn a_failed_undo_can_be_tried_again() {
     let (mut state, mut commands) = sample();
-    let data = tempfile::tempdir().unwrap();
-    let media = tempfile::tempdir().unwrap();
-    let mut options = minimoon_media_server::LibraryOptions::new(data.path());
-    options.watch = false;
-    let library = minimoon_media_server::Library::start(options).unwrap();
-    let id = library.add_shared_folder(media.path(), None).unwrap();
-    let removed = library.remove_shared_folder(id).unwrap();
+    let removed = removed_folder();
     state.send(Command::Restore(removed.clone()));
     commands.try_recv().unwrap();
     state.finish(Err(anyhow::anyhow!("disk full").into()));
@@ -528,8 +710,10 @@ fn folder_status_tracks_work_and_availability() {
     let l = Locale::En;
     let status = |f: &SharedFolderStatus| home::folder_status(f, l);
     let mut f = music();
-    let path = crate::display_path(&f.path).display().to_string();
-    assert_eq!(status(&f), (path, false));
+    assert_eq!(status(&f), ("634 songs".into(), false));
+    f.videos = 1;
+    assert_eq!(status(&f), ("634 songs and 1 video".into(), false));
+    f.videos = 0;
     f.songs = 0;
     assert_eq!(status(&f), ("No music or videos".into(), false));
     f.unreadable = 3;
@@ -690,7 +874,7 @@ fn controls(scene: &str) -> &'static [&'static str] {
         "connect" => &["pause", "settings", "add", "copy"],
         "pairing" => &["pause", "settings", "add", "dismiss"],
         "files" => &["show-files", "files-done"],
-        "rename" => &["folder-name", "cancel", "save"],
+        "rename" => &["folder-name"],
         "disconnect" => &["cancel", "confirm"],
         "settings" => &[
             "done",
@@ -709,7 +893,7 @@ fn controls(scene: &str) -> &'static [&'static str] {
     }
 }
 
-const SCENES: [&str; 13] = [
+const SCENES: [&str; 17] = [
     "sharing",
     "first",
     "connect",
@@ -723,10 +907,14 @@ const SCENES: [&str; 13] = [
     "failed",
     "running",
     "many",
+    "long",
+    "removed",
+    "update",
+    "landing",
 ];
 
 /// The sample covers: a sheet of 4 by 3 square pictures named by `MINIMOON_SNAP_COVERS`.
-fn covers() -> Vec<Pixels> {
+fn covers() -> Vec<Cover> {
     let Some(sheet) = std::env::var_os("MINIMOON_SNAP_COVERS") else {
         return vec![];
     };
@@ -735,7 +923,7 @@ fn covers() -> Vec<Pixels> {
     (0..12)
         .map(|n| {
             let cell = image::imageops::crop_imm(&sheet, n % 4 * side, n / 4 * side, side, side);
-            Pixels::from_rgba(side, side, cell.to_image().into_raw())
+            Cover::new(side, side, cell.to_image().into_raw())
         })
         .collect()
 }
@@ -764,11 +952,11 @@ pub fn scene(name: &str) -> State {
     }
     v.devices = vec![
         phone("phone"),
-        device("tv", "Bedroom TV", "Matinee", "tvOS"),
-        device("ipad", "Study iPad", "MiniMoon", "iOS"),
+        device("tv", "Bedroom TV", "matinee", "tvOS"),
+        device("ipad", "Study iPad", "minimoon", "iOS"),
     ];
     v.playing = vec![Playing {
-        art: sheet.get(3).cloned(),
+        art: sheet.get(3).map(|cover| cover.awake.clone()),
         ..playing(Some("phone"), "Cello Suite No. 1")
     }];
     match name {
@@ -842,6 +1030,28 @@ pub fn scene(name: &str) -> State {
                     .insert(Uuid::from_u128(n), art(&[n as usize % 11 + 1]));
             }
         }
+        "long" => {
+            v.name = "Musikzimmer im Dachgeschoss".into();
+            v.folders[0].name = "Kammermusik und Liederabende".into();
+            v.folders[1].name = "Familienvideos".into();
+            v.art.remove(&Uuid::from_u128(2));
+            v.devices[0].client_name = "Maximilians iPhone 17 Pro Max".into();
+            v.devices[1].client_name = "Fernseher im Schlafzimmer".into();
+            v.playing[0].title =
+                "Brandenburgisches Konzert Nr. 3 G-Dur, BWV 1048: I. Allegro moderato".into();
+        }
+        "removed" => state.error = Some("The folder “Concerts” is already shared.".into()),
+        "update" => {
+            use crate::updates::{Offer, Phase};
+            state.update = Some(Offer {
+                version: semver::Version::new(1, 2, 0),
+                #[cfg(feature = "self-update")]
+                phase: Phase::Ready,
+                #[cfg(not(feature = "self-update"))]
+                phase: Phase::Manual,
+            })
+        }
+        "landing" => state.dropping = true,
         other => panic!("no scene {other}"),
     }
     state
@@ -852,6 +1062,7 @@ pub fn scene(name: &str) -> State {
 #[test]
 #[ignore = "manual visual check"]
 fn snapshot() {
+    set_up_text();
     fn night(s: &State, cx: &mut Cx<State>) -> El {
         themed_view(s, cx, true)
     }

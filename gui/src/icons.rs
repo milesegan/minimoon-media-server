@@ -41,6 +41,20 @@ glyph!(
     "M6 5h12a1.5 1.5 0 0 1 1.5 1.5V16h-15V6.5A1.5 1.5 0 0 1 6 5zM2.5 19h19"
 );
 
+glyph!(LAND, 24., "1.8", "M12 4v12M6.5 11l5.5 5.5L17.5 11M5 20h14");
+
+pub static PAUSE: Icon = Icon {
+    name: "minimoon-pause",
+    view: 12.,
+    body: r#"<g fill="currentColor"><rect x="1.5" y="1" width="3" height="10" rx="1"/><rect x="7.5" y="1" width="3" height="10" rx="1"/></g>"#,
+};
+
+pub static PLAY: Icon = Icon {
+    name: "minimoon-play",
+    view: 12.,
+    body: r#"<path fill="currentColor" d="M2.5 1.7v8.6c0 .6.6.9 1.1.6l6.8-4.3c.5-.3.5-1 0-1.3L3.6 1.1c-.5-.3-1.1 0-1.1.6z"/>"#,
+};
+
 pub static DOTS: Icon = Icon {
     name: "minimoon-options",
     view: 18.,

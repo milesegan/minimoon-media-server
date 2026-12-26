@@ -1,53 +1,44 @@
 //! First launch, settings, and what to do when the server can't start.
-use super::home::{address, copy_button, step};
+use super::home::{self, address, copy_button, step};
 use super::*;
 use minimoon_media_server::server::BindError;
 use rune::Icon;
-use std::path::Path;
 
-pub const INPUT: TextStyle = TextStyle::new(13.5, 400.);
+const INPUT: TextStyle = TextStyle::new(13., 400.);
 
-/// The input field inside Settings and Rename dialog.
+/// Around a text input.
 pub fn field(look: Look) -> El {
     row()
         .h(32.)
         .center_y()
-        .px(10.)
+        .px(11.)
         .radius(7.)
         .fill(look.input)
-        .border(1., look.input_edge)
+        .border(1., look.edge)
 }
 
 fn setting(title: &str, hint: &str, look: Look, control: El) -> El {
     row()
         .w_full()
-        .min_h(56.)
+        .min_h(60.)
         .px(EDGE)
-        .py(9.)
+        .py(11.)
         .center_y()
-        .gap(12.)
+        .gap(14.)
         .child(lines(title, hint, look))
         .child(control)
-}
-
-/// `~/Music` for a folder in the user's home.
-fn short_path(path: &Path) -> String {
-    match dirs::home_dir().and_then(|home| Some(path.strip_prefix(home).ok()?.to_owned())) {
-        Some(rest) if !cfg!(windows) => format!("~/{}", rest.display()),
-        _ => crate::display_path(path).display().to_string(),
-    }
 }
 
 pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     let offer = |glyph: &'static Icon, title: &str, hint: String, action: El| {
         row()
             .w_full()
-            .min_h(60.)
+            .min_h(70.)
             .px(EDGE)
-            .py(9.)
+            .py(8.)
             .center_y()
             .gap(12.)
-            .child(tile(glyph, look))
+            .child(tile(glyph, 44., 10., look))
             .child(lines(title, hint, look))
             .child(action)
     };
@@ -57,7 +48,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
         ("share-videos", &icons::FILM, l.videos_folder(), &s.videos),
     ] {
         let Some(path) = path.clone() else { continue };
-        let hint = short_path(&path);
+        let hint = home::place(&path);
         choices = choices.child(offer(
             glyph,
             title,
@@ -66,8 +57,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
                 s.send(Command::Add(vec![path.clone()]))
             })
             .label(format!("{} {title}", l.share()))
-            .px(13.)
-            .disabled(s.pending.is_some()),
+            .disabled(s.busy()),
         ));
     }
     choices = choices.child(offer(
@@ -78,17 +68,16 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
             add_folder(tx)
         }),
     ));
-    let main = main_section(l.choose_what(), look)
+    let main = main_section(l.choose_what())
         .key("first-launch")
         .child(head(l.choose_what(), look))
         .child(middle("choices", choices))
         .child(spacer())
-        .child(notice(s, look, note(l.files_stay_here(), look)));
+        .child(notice(s).unwrap_or_else(|| note(l.files_stay_here(), look)));
 
     let mut access = col()
         .w_full()
-        .px(14.)
-        .py(4.)
+        .px(12.)
         .gap(8.)
         .role("radiogroup")
         .label(l.who_connects());
@@ -114,19 +103,10 @@ fn choice(
     hint: &'static str,
     look: Look,
 ) -> El {
-    let dot = el().size(16., 16.).mt(2.).radius(8.).border(
+    let dot = el().size(16., 16.).mt(1.).radius(8.).border(
         if on { 5. } else { 1.5 },
         if on { look.accent } else { look.dim },
     );
-    let dot = if on {
-        dot.fill(if look.dark {
-            look.main
-        } else {
-            Color::srgb(0xffffff)
-        })
-    } else {
-        dot
-    };
     let row = row()
         .key(key.to_owned())
         .role("radio")
@@ -135,28 +115,36 @@ fn choice(
         .focusable(true)
         .w_full()
         .items_start()
-        .px(12.)
+        .px(11.)
         .py(11.)
-        .gap(10.)
-        .radius(8.)
-        .border(1., if on { look.accent } else { look.line })
+        .gap(9.)
+        .radius(10.)
+        .border(
+            if on { 1.5 } else { 1. },
+            if on { look.accent } else { look.line },
+        )
         .on_press(move |s: &mut State, _: &mut Tx| {
             if !on {
                 s.send(Command::Pairing(asks))
             }
         })
         .child(dot)
-        .child(lines(title, hint, look));
+        .child(lines_in(
+            TextStyle::new(13., 600.).lh(18.),
+            title,
+            hint,
+            look,
+        ));
     if on {
-        row.fill(look.pick)
+        row.fill(look.fill)
     } else {
-        row.hover(look.tint)
+        row.hover(look.fill)
     }
 }
 
 pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     let save = |s: &mut State, _: &mut Tx| s.save_name();
-    let name = field(look).w(166.).child(
+    let name = field(look).w(150.).child(
         text_input(&s.name, INPUT)
             .key("server-name")
             .label(l.name())
@@ -189,6 +177,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         }),
     ));
     let version = foot()
+        .min_h(56.)
         .child(
             detail(l.this_version(env!("CARGO_PKG_VERSION")), look.dim)
                 .key("version")
@@ -216,20 +205,18 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
             )
             .disabled(s.checking),
         );
-    let main = main_section(l.settings(), look)
+    let main = main_section(l.settings())
         .key("settings-page")
-        .child(
-            head(l.settings(), look).pr(EDGE).child(
-                button("done", l.done(), Kind::Raised, look, |s, _| {
-                    s.close_settings()
-                })
-                .h(26.)
-                .px(11.),
-            ),
-        )
+        .child(head(l.settings(), look).child(button(
+            "done",
+            l.done(),
+            Kind::Raised,
+            look,
+            |s, _| s.close_settings(),
+        )))
         .child(middle("settings-list", rows))
         .child(spacer())
-        .child(notice(s, look, version));
+        .child(notice(s).unwrap_or(version));
 
     let mut help = col().w_full();
     if let Some(address) = address(v) {
@@ -237,33 +224,16 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
             col()
                 .w_full()
                 .px(EDGE)
-                .pt(9.)
-                .pb(16.)
-                .gap(8.)
+                .py(11.)
                 .child(lines(l.cant_find(), l.type_address(), look))
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(8.)
-                        .child(
-                            text(address.clone())
-                                .key("address")
-                                .grow(1.)
-                                .shrink()
-                                .font(figures(TextStyle::new(13., 600.).lh(18.)))
-                                .color(look.ink)
-                                .selectable(true),
-                        )
-                        .child(copy_button(s, "copy", address, look, l)),
-                ),
+                .child(home::address_line(s, address, look, l)),
         );
     }
     help = help.child(
         col()
             .w_full()
             .px(EDGE)
-            .py(9.)
+            .py(11.)
             .gap(10.)
             .child(lines(l.something_wrong(), l.something_wrong_hint(), look))
             .child(
@@ -290,12 +260,12 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         .child(head(l.troubleshooting(), look))
         .child(middle("help", help))
         .child(spacer())
-        .child(foot().child(data_folder(look, l)));
+        .child(foot().min_h(56.).child(data_folder(look, l)));
     (main, side)
 }
 
 fn data_folder(look: Look, l: Locale) -> El {
-    button("data", l.show_data_folder(), Kind::Quiet, look, |s, _| {
+    button("data", l.show_data_folder(), Kind::Raised, look, |s, _| {
         s.send(Command::Open(s.data_dir.clone()))
     })
 }
@@ -315,7 +285,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
     let mut n = 0;
     let mut add = |steps: El, title: String, hint: &str| {
         n += 1;
-        steps.child(step(n, title, hint, look))
+        steps.child(step(n, title, hint, NAME, look))
     };
     match (bind, &reason) {
         _ if failure.already_running => {
@@ -349,6 +319,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
                 },
                 l.another_port().into(),
                 l.another_port_hint(),
+                NAME,
                 look,
             )
             .child(
@@ -359,17 +330,26 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
                     look,
                     move |s, _| s.send(Command::Port(port)),
                 )
-                .disabled(s.pending.is_some()),
+                .disabled(s.busy()),
             ),
         );
     }
-    let main = main_section(&title, look)
+    let main = main_section(&title)
         .key("failure")
         .role("alert")
-        .child(head(title.clone(), look))
+        .child(
+            row().w_full().px(EDGE).pt(14.).pb(8.).window_drag().child(
+                text(title.clone())
+                    .role("heading")
+                    .font(TextStyle::new(18., 660.).tracking(-0.35).lh(24.))
+                    .color(look.ink)
+                    .shrink()
+                    .wrap(),
+            ),
+        )
         .child(middle("failure-steps", steps))
         .child(spacer())
-        .child(notice(s, look, note(l.saved_note(), look)));
+        .child(notice(s).unwrap_or_else(|| note(l.saved_note(), look)));
 
     let cause = failure.error.root_cause().to_string();
     let mut facts = vec![
@@ -402,13 +382,9 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
         );
     }
     let side = side_section(l.details(), look)
-        .child(
-            head(l.details(), look)
-                .pr(EDGE)
-                .child(copy_button(s, "copy-details", all, look, l).h(26.).px(11.)),
-        )
+        .child(head(l.details(), look).child(copy_button(s, "copy-details", all, look, l)))
         .child(middle("details", list))
         .child(spacer())
-        .child(foot().child(data_folder(look, l)));
+        .child(foot().min_h(56.).child(data_folder(look, l)));
     (main, side)
 }

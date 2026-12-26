@@ -7,6 +7,7 @@ mod pages;
 pub mod tests;
 
 pub use look::*;
+use moon::{rim_light, spill, stars};
 pub use moon::{sky, Moon};
 
 use crate::{
@@ -25,6 +26,7 @@ use rune::{
     TextEdit, TextStyle, Tx,
 };
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -32,18 +34,20 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
-pub const WIDTH: f32 = 890.;
+pub const WIDTH: f32 = 900.;
 pub const HEIGHT: f32 = 460.;
-const LEFT: f32 = 240.;
+const LEFT: f32 = 278.;
 /// The moon's width, and its left and top. It sets behind the folders.
-const MOON: f32 = 210.;
-const MOON_AT: (f32, f32) = (42., 12.);
-const SIDE: f32 = 286.;
+const MOON: f32 = 250.;
+const MOON_AT: (f32, f32) = (47., 14.);
+const SIDE: f32 = 278.;
+/// The sky that shows around the folders and devices.
+const GAP: f32 = 8.;
 /// Beyond this the lists scroll.
 const TALLEST: f32 = 600.;
 pub const CHROME: rune::Chrome = rune::Chrome {
     full_size_content: true,
-    traffic_lights: Some((18., (HEAD - rune::Chrome::TRAFFIC_LIGHT) / 2.)),
+    traffic_lights: Some((18., 18.)),
     drag_regions: true,
 };
 
@@ -72,6 +76,7 @@ type Pick = Rc<dyn Fn(&mut State, &str, &mut Tx)>;
 /// A menu drawn in the window, where the system has none to offer.
 struct OpenMenu {
     key: String,
+    header: Option<String>,
     items: Vec<(String, String, bool)>,
     pick: Pick,
 }
@@ -95,7 +100,8 @@ pub struct State {
     height_limit: f32,
     pub update: Option<crate::updates::Offer>,
     pub checking: bool,
-    pending: Option<Command>,
+    /// What the server hasn't finished, oldest first.
+    pending: VecDeque<Command>,
     native_menus: bool,
     menu: Option<OpenMenu>,
     settings_open: bool,
@@ -105,8 +111,6 @@ pub struct State {
     /// The folder whose unreadable files are listed.
     files_open: Option<Uuid>,
     name: TextEdit,
-    /// The name was edited while another command was running.
-    name_waiting: bool,
     rename: Option<Uuid>,
     folder_name: TextEdit,
     pairings: Vec<Pairing>,
@@ -138,7 +142,7 @@ impl State {
             height_limit: 740.,
             update: None,
             checking: !cfg!(debug_assertions),
-            pending: None,
+            pending: VecDeque::new(),
             native_menus: rune::popup_menu_supported(),
             menu: None,
             settings_open: false,
@@ -146,7 +150,6 @@ impl State {
             disconnecting: None,
             files_open: None,
             name: TextEdit::new(""),
-            name_waiting: false,
             rename: None,
             folder_name: TextEdit::new(""),
             pairings: vec![],
@@ -157,29 +160,31 @@ impl State {
         }
     }
 
+    /// Runs one command at a time. A typed name waits its turn and holds nothing up: leaving its
+    /// field is what saves it, so the press that did so has a command of its own.
     pub fn send(&mut self, command: Command) {
-        if self.pending.is_some() {
+        let name = is_name(&command);
+        if self.pending.back() == Some(&command) || !name && self.busy() {
             return;
         }
         self.error = None;
         self.message = None;
-        self.removed = None;
+        if !name {
+            self.removed = None;
+        }
         if let Err(e) = self.commands.send(command.clone()) {
             self.error = Some(e.to_string())
         } else {
-            self.pending = Some(command)
+            self.pending.push_back(command)
         }
     }
 
     pub fn finish(&mut self, result: Outcome) {
-        let pending = self.pending.take();
-        let starting = matches!(
-            pending,
-            Some(Command::Start | Command::Pause(false) | Command::Port(_))
-        );
-        // An error shows in the window, where a dialog would cover it.
+        let pending = self.pending.pop_front();
+        let starting = pending.as_ref().is_some_and(is_start);
         match &pending {
-            Some(Command::Rename(..)) => self.rename = None,
+            // Another folder's name may be open by now.
+            Some(Command::Rename(id, _)) if self.rename == Some(*id) => self.rename = None,
             Some(Command::Revoke(_)) => self.disconnecting = None,
             _ => {}
         }
@@ -204,9 +209,6 @@ impl State {
                 }
                 self.error = Some(format!("{:#}", failure.error))
             }
-        }
-        if std::mem::take(&mut self.name_waiting) {
-            self.save_name()
         }
         self.sync();
     }
@@ -295,6 +297,7 @@ impl State {
             self.close_settings();
         }
         self.menu = None;
+        self.save_folder_name();
         self.rename = None;
         self.files_open = None;
         self.disconnecting = None;
@@ -328,7 +331,7 @@ impl State {
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.iter().any(|command| !is_name(command))
     }
 
     /// The server's name, or the app's until something is shared.
@@ -374,7 +377,20 @@ impl State {
         }
     }
 
+    /// Keeps the folder name being typed, unless it's empty or the same.
+    fn save_folder_name(&mut self) {
+        let Some(id) = self.rename else { return };
+        let name = self.folder_name.text.trim();
+        let folders = self.server.as_ref().map_or(&[][..], |v| &v.folders);
+        if name.is_empty() || folders.iter().any(|f| f.id == id && f.name == name) {
+            self.rename = None;
+        } else {
+            self.send(Command::Rename(id, name.to_owned()));
+        }
+    }
+
     fn open_settings(&mut self) {
+        self.save_folder_name();
         let name = self.server.as_ref().and_then(|v| v.custom_name.clone());
         self.name = TextEdit::new(name.unwrap_or_default());
         self.settings_open = true;
@@ -391,11 +407,7 @@ impl State {
         if self.name.text.trim() == v.custom_name.as_deref().unwrap_or_default() {
             return;
         }
-        if self.pending.is_some() {
-            self.name_waiting = true;
-        } else {
-            self.send(Command::Name(self.name.text.clone()));
-        }
+        self.send(Command::Name(self.name.text.clone()));
     }
 
     fn just_copied(&self) -> bool {
@@ -461,6 +473,17 @@ impl State {
     }
 }
 
+fn is_name(command: &Command) -> bool {
+    matches!(command, Command::Name(_) | Command::Rename(..))
+}
+
+fn is_start(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Start | Command::Pause(false) | Command::Port(_)
+    )
+}
+
 fn add_folder(tx: &mut Tx) {
     tx.open_folder(
         Default::default(),
@@ -472,30 +495,30 @@ fn add_folder(tx: &mut Tx) {
     )
 }
 
-/// The "…" beside a folder or device.
+/// The "…" beside a folder or device, and the menu it opens under an optional `header`.
 fn options(
     s: &State,
     key: String,
     name: &str,
+    header: Option<String>,
     items: Vec<(&'static str, &'static str, bool)>,
     look: Look,
     pick: impl Fn(&mut State, &str, &mut Tx) + 'static,
 ) -> El {
-    let trigger = row()
-        .key(key.clone())
-        .role("button")
-        .label(current().options_for(name))
-        .focusable(true)
-        .size(26., 28.)
-        .mr(-4.)
-        .center()
-        .radius(6.)
-        .hover(look.tint)
-        .press(look.line)
-        .child(icon(&icons::DOTS, 16.).color(look.dim));
+    let trigger = icon_button(
+        &key,
+        &icons::DOTS,
+        16.,
+        current().options_for(name),
+        look.dim,
+        look,
+    );
     let pick: Pick = Rc::new(pick);
     if s.native_menus {
         let mut menu = PopupMenu::new();
+        if let Some(header) = header {
+            menu = menu.item(PopupItem::new("header", header).enabled(false));
+        }
         for (id, label, destructive) in &items {
             if *destructive && items.len() > 1 {
                 menu = menu.separator();
@@ -519,6 +542,7 @@ fn options(
     trigger.on_press(move |s: &mut State, _: &mut Tx| {
         s.menu = Some(OpenMenu {
             key: key.clone(),
+            header: header.clone(),
             items: items
                 .iter()
                 .map(|(id, label, destructive)| (id.to_string(), label.to_string(), *destructive))
@@ -529,7 +553,16 @@ fn options(
 }
 
 fn open_menu(menu: &OpenMenu, look: Look) -> El {
-    let mut list = look.floating(col()).w(200.).px(5.).py(5.);
+    let mut list = look.floating(col()).w(220.).px(5.).py(5.).radius(10.);
+    if let Some(header) = &menu.header {
+        list = list.child(
+            detail(header.clone(), look.dim)
+                .px(10.)
+                .pt(4.)
+                .pb(6.)
+                .truncate(),
+        );
+    }
     for (id, label, destructive) in &menu.items {
         let pick = menu.pick.clone();
         let id = id.clone();
@@ -544,7 +577,7 @@ fn open_menu(menu: &OpenMenu, look: Look) -> El {
                 .px(10.)
                 .center_y()
                 .radius(6.)
-                .hover(look.tint)
+                .hover(look.fill)
                 .child(
                     text(label.clone())
                         .font(TextStyle::new(13., 400.))
@@ -581,118 +614,140 @@ fn dialog(card: El, look: Look, cx: &mut Cx<State>, dismiss: fn(&mut State)) -> 
         )
 }
 
-/// The last row under the folders or settings: what just happened, or else a quiet note.
-fn notice(s: &State, look: Look, otherwise: El) -> El {
+/// What just happened, or a new version, on a small raised card under the folders or settings.
+fn notice(s: &State) -> Option<El> {
     let l = current();
+    // It reads the same by day and by night.
+    let look = Look::new(true);
     let words = |words: String| {
-        detail(words, look.ink)
+        text(words)
+            .font(TextStyle::new(13., 450.).lh(17.))
+            .color(look.ink)
             .grow(1.)
             .shrink()
             .min_w(0.)
             .wrap_anywhere()
             .selectable(true)
     };
-    let foot = foot()
-        .key("notice")
-        .border_sides([1., 0., 0., 0.], look.line);
+    let action = |key: &str, label: &str, act: fn(&mut State, &mut Tx)| {
+        row()
+            .key(key.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .focusable(true)
+            .h(28.)
+            .px(9.)
+            .center()
+            .radius(6.)
+            .hover(look.fill)
+            .press(look.edge)
+            .on_press(act)
+            .child(
+                text(label.to_owned())
+                    .font(TextStyle::new(12.5, 620.).lh(17.))
+                    .color(look.accent),
+            )
+    };
+    let card = |inside: El| {
+        inside
+            .key("notice")
+            .role("status")
+            .min_h(44.)
+            .mx(12.)
+            .mt(4.)
+            .mb(12.)
+            .py(8.)
+            .pl(14.)
+            .pr(8.)
+            .radius(10.)
+            .fill(Color::srgb(0x2a3358))
+            .border(1., Color::srgb(0xffffff).alpha(0.10))
+            .shadow(6., 18., Color::srgb(0x050716).alpha(0.35))
+    };
     if let Some(e) = s.error.as_ref().or(s.message.as_ref()) {
-        return foot.role("status").child(words(e.clone())).child(button(
-            "dismiss-error",
-            l.dismiss(),
-            Kind::Raised,
-            look,
-            |s, _| {
-                s.error = None;
-                s.message = None
-            },
+        return Some(card(
+            row()
+                .center_y()
+                .gap(8.)
+                .child(words(e.clone()))
+                .child(action("dismiss-error", l.dismiss(), |s, _| {
+                    s.error = None;
+                    s.message = None
+                })),
         ));
     }
     if let Some(folder) = &s.removed {
-        return foot
-            .role("status")
-            .child(words(l.stopped_sharing(folder.name())))
-            .child(button("undo", l.undo(), Kind::Raised, look, |s, _| {
-                if let Some(folder) = s.removed.clone() {
-                    s.send(Command::Restore(folder))
-                }
-            }));
+        return Some(card(
+            row()
+                .center_y()
+                .gap(8.)
+                .child(words(l.stopped_sharing(folder.name())))
+                .child(action("undo", l.undo(), |s, _| {
+                    if let Some(folder) = s.removed.clone() {
+                        s.send(Command::Restore(folder))
+                    }
+                })),
+        ));
     }
-    let Some(offer) = &s.update else {
-        return otherwise.key("notice");
-    };
-    let mut foot = foot
-        .fill(look.gold.alpha(if look.dark { 0.10 } else { 0.18 }))
+    let offer = s.update.as_ref()?;
+    let mut top = row()
+        .w_full()
+        .min_h(28.)
+        .center_y()
+        .gap(8.)
         .child(words(l.update_ready(&offer.version)));
+    let mut actions = row().w_full().min_h(28.).center_y().gap(8.);
+    if !offer.busy() {
+        top = top.child(action("dismiss-update", l.dismiss(), |s, _| {
+            s.update = None
+        }));
+        actions = actions.child(
+            action("release", l.releases(), |s, tx| {
+                if let Err(e) = tx.open_url(crate::updates::RELEASES) {
+                    s.error = Some(e.to_string())
+                }
+            })
+            .ml(-9.),
+        );
+    }
     #[cfg(feature = "self-update")]
     {
         use crate::updates::Phase;
-        foot = match offer.phase {
-            Phase::Manual => foot,
-            Phase::Ready => foot.child(
-                button(
-                    "install",
-                    l.install_update(),
-                    Kind::Primary,
-                    look,
-                    |s, _| {
-                        if let Some(offer) = &mut s.update {
-                            if !s.checking
-                                && offer.phase == Phase::Ready
-                                && s.commands
-                                    .send(Command::Install(offer.version.clone()))
-                                    .is_ok()
-                            {
-                                offer.phase = Phase::Installing;
-                            }
-                        }
-                    },
-                )
-                .disabled(s.checking),
+        let install = |s: &mut State, _: &mut Tx| {
+            let Some(offer) = &mut s.update else { return };
+            if !s.checking
+                && offer.phase == Phase::Ready
+                && s.commands
+                    .send(Command::Install(offer.version.clone()))
+                    .is_ok()
+            {
+                offer.phase = Phase::Installing;
+            }
+        };
+        actions = match offer.phase {
+            Phase::Manual => actions,
+            Phase::Ready => actions.child(spacer()).child(
+                button("install", l.install_update(), Kind::Primary, look, install)
+                    .disabled(s.checking),
             ),
-            Phase::Installing => foot.child(detail(l.installing(), look.ink2)),
+            Phase::Installing => actions.child(detail(l.installing(), look.ink2)),
             Phase::Installed => {
                 let playing = s.server.as_ref().is_some_and(|v| v.streams > 0);
-                foot.child(
-                    button(
-                        "restart",
-                        if playing {
-                            l.wait_for_idle()
-                        } else {
-                            l.restart()
-                        },
-                        Kind::Primary,
-                        look,
-                        |s, _| {
-                            let _ = s.commands.send(Command::Restart);
-                        },
-                    )
+                let label = if playing {
+                    l.wait_for_idle()
+                } else {
+                    l.restart()
+                };
+                actions.child(spacer()).child(
+                    button("restart", label, Kind::Primary, look, |s, _| {
+                        let _ = s.commands.send(Command::Restart);
+                    })
                     .disabled(playing),
                 )
             }
         };
     }
-    if !offer.busy() {
-        foot = foot
-            .child(button(
-                "release",
-                l.releases(),
-                Kind::Raised,
-                look,
-                |s, tx| {
-                    if let Err(e) = tx.open_url(crate::updates::RELEASES) {
-                        s.error = Some(e.to_string())
-                    }
-                },
-            ))
-            .child(button(
-                "dismiss-update",
-                l.dismiss(),
-                Kind::Quiet,
-                look,
-                |s, _| s.update = None,
-            ));
-    }
-    foot
+    Some(card(col().child(top).child(actions)))
 }
 
 fn note(words: &str, look: Look) -> El {
@@ -700,7 +755,7 @@ fn note(words: &str, look: Look) -> El {
 }
 
 /// The middle of the window: folders, settings, or what went wrong.
-fn main_section(label: &str, look: Look) -> El {
+fn main_section(label: &str) -> El {
     col()
         .role("region")
         .label(label.to_owned())
@@ -708,7 +763,6 @@ fn main_section(label: &str, look: Look) -> El {
         .shrink()
         .min_w(0.)
         .min_h(0.)
-        .fill(look.main)
 }
 
 /// The right of the window: devices and codes, or help.
@@ -730,6 +784,88 @@ fn middle(key: &str, content: El) -> El {
         .min_h(0.)
         .frame_motion(rune::Anim::INSTANT)
         .scroll(ScrollSpec::default())
+}
+
+/// The folders and devices on one sheet, floating over the sky with the moon behind its edge.
+fn sheet(phase: Phase, main: El, side: El, look: Look) -> El {
+    let shadow = if look.dark {
+        rune::Shadow {
+            x: -18.,
+            blur: 50.,
+            color: Color::srgb(0x050716).alpha(0.42),
+            ..Default::default()
+        }
+    } else {
+        rune::Shadow {
+            x: -14.,
+            blur: 44.,
+            color: Color::srgb(0x28468c).alpha(0.20),
+            ..Default::default()
+        }
+    };
+    row()
+        .grow(1.)
+        .shrink()
+        .min_w(0.)
+        .min_h(0.)
+        .items_stretch()
+        .mt(GAP)
+        .mr(GAP)
+        .mb(GAP)
+        .radius(10.)
+        .box_shadow(shadow)
+        .box_shadow(rune::Shadow {
+            spread: 1.,
+            color: look.line,
+            ..Default::default()
+        })
+        .child(
+            row()
+                .key("sheet")
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .min_h(0.)
+                .items_stretch()
+                .clip_rounded(10.)
+                .fill(look.main)
+                .child(spill(phase, look))
+                .child(main)
+                .child(side)
+                .child(rim_light(phase, look)),
+        )
+}
+
+/// Over the folders while something is dragged across the window.
+fn landing_place(look: Look, l: Locale) -> El {
+    col()
+        .key("landing")
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .px(GAP)
+        .py(GAP)
+        .raise()
+        .child(
+            col()
+                .w_full()
+                .grow(1.)
+                .center()
+                .radius(9.)
+                .fill(look.main)
+                .border(2., look.accent)
+                .child(landing(look).mb(14.))
+                .child(
+                    text(l.drop_here())
+                        .font(TextStyle::new(17., 640.).tracking(-0.2).lh(24.))
+                        .color(look.ink),
+                )
+                .child(
+                    text(l.files_stay())
+                        .font(TextStyle::new(13., 400.).lh(18.))
+                        .color(look.dim),
+                ),
+        )
 }
 
 /// Everything shared, counted.
@@ -761,27 +897,14 @@ fn library_summary(v: &Snapshot, l: Locale) -> String {
 }
 
 /// The left of the window: the moon, the server under it, and what to do with it.
-fn server(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
+fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
     let (status, color) = s.status(look);
-    let playing = s.failure.is_none()
-        && s.server
-            .as_ref()
-            .is_some_and(|v| !v.paused && !v.playing.is_empty());
-    // A short display leaves less sky.
-    let size = if s.height_limit < HEIGHT {
-        MOON * 0.6
-    } else {
-        MOON
-    };
-    let left = MOON_AT.0 + (MOON - size) * 0.8;
-    let centre = [left + size / 2., MOON_AT.1 + size / 2.];
-    let height = cx.window_height().max(1.);
-
+    let playing = s.phase() == Phase::Streaming;
     let mut status = row().w_full().items_start().gap(7.).child(
         text(status)
             .key("status")
             .role("status")
-            .font(figures(TextStyle::new(12.5, 500.).lh(17.)))
+            .font(figures(TextStyle::new(13., 500.).lh(18.)))
             .color(color)
             .shrink()
             .wrap(),
@@ -793,17 +916,23 @@ fn server(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
                 .child(meter(look.live, cx.is_reduced_motion())),
         );
     }
+    let name = s.title();
+    let font = if long(name, 22) {
+        display(22., 26.)
+    } else {
+        display(28., 33.)
+    };
     let mut identity = col()
         .w_full()
-        .mb(14.)
-        .gap(3.)
+        .gap(4.)
         .child(
-            text(s.title().to_owned())
+            text(name.to_owned())
                 .key("title")
                 .role("heading")
-                .font(display(22., 27.))
+                .font(font)
                 .color(look.ink)
-                .wrap(),
+                .max_lines(2)
+                .help_when_truncated(name.to_owned()),
         )
         .child(status);
     let address = s
@@ -815,20 +944,16 @@ fn server(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
         identity = identity.child(copy_address(s, address, look, l));
     }
 
-    let action = |key: &str, label: &str, kind, act: fn(&mut State, &mut Tx)| {
-        button(key, label, kind, look, act)
-            .grow(1.)
-            .h(32.)
-            .px(8.)
-            .disabled(s.pending.is_some())
-    };
+    let action =
+        |key, glyph: Option<&'static rune::Icon>, label, kind, act: fn(&mut State, &mut Tx)| {
+            big_button(key, glyph.map(|glyph| (glyph, 12.)), label, kind, look, act)
+                .grow(1.)
+                .disabled(s.busy())
+        };
     let main = if s.failure.is_some() {
-        let busy = matches!(
-            s.pending,
-            Some(Command::Start | Command::Pause(false) | Command::Port(_))
-        );
-        let label = if busy { l.starting() } else { l.retry() };
-        Some(action("retry", label, Kind::Primary, |s, _| {
+        let starting = s.pending.iter().any(is_start);
+        let label = if starting { l.starting() } else { l.retry() };
+        Some(action("retry", None, label, Kind::Primary, |s, _| {
             s.send(if s.server.is_some() {
                 Command::Pause(false)
             } else {
@@ -841,53 +966,54 @@ fn server(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
             .filter(|v| !v.folders.is_empty())
             .map(|v| {
                 if !v.paused {
-                    action("pause", l.pause_sharing(), Kind::Raised, |s, _| {
-                        s.send(Command::Pause(true))
-                    })
+                    action(
+                        "pause",
+                        Some(&icons::PAUSE),
+                        l.pause_sharing(),
+                        Kind::Glass,
+                        |s, _| s.send(Command::Pause(true)),
+                    )
                 } else {
-                    let label = if s.pending == Some(Command::Pause(false)) {
+                    let label = if s.pending.contains(&Command::Pause(false)) {
                         l.starting()
                     } else {
                         l.resume_sharing()
                     };
-                    action("pause", label, Kind::Primary, |s, _| {
+                    action("pause", Some(&icons::PLAY), label, Kind::Primary, |s, _| {
                         s.send(Command::Pause(false))
                     })
                 }
             })
     };
-    let mut controls = row().w_full().gap(8.);
+    let mut controls = row().w_full().mt(20.).gap(8.);
     let alone = main.is_none();
     if let Some(main) = main {
         controls = controls.child(main);
     }
     if s.server.is_some() {
         let label = if alone { l.settings() } else { "" };
-        let mut settings = button("settings", label, Kind::Raised, look, |s, _| {
+        let glyph = Some((&icons::SETTINGS, 17.));
+        let mut settings = big_button("settings", glyph, label, Kind::Glass, look, |s, _| {
             if s.settings_open {
                 s.close_settings()
             } else {
                 s.open_settings()
             }
         })
-        .label(l.settings())
-        .h(32.)
-        .child(icon(&icons::SETTINGS, 16.).color(if s.settings_open {
-            look.accent
-        } else {
-            look.ink2
-        }));
+        .label(l.settings());
         settings = if alone {
             settings.grow(1.)
         } else {
-            settings.w(36.).px(0.).help(l.settings())
+            settings.w(38.).px(0.).help(l.settings())
         };
         controls = controls.child(settings);
     }
 
-    let mut column = col().child(sky(s.phase(), [centre[0] / LEFT, centre[1] / height], look));
+    let [left, top] = moon_at(size);
+    let mut column = col();
     if look.dark {
-        column = column.child(moon::stars([LEFT, 250.], centre, size));
+        let centre = [left + size / 2., top + size / 2.];
+        column = column.child(stars([LEFT, 300.], centre, size));
     }
     column
         .key("server")
@@ -895,18 +1021,24 @@ fn server(s: &State, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
         .label(s.title().to_owned())
         .w(LEFT)
         .min_h(0.)
-        .px(EDGE)
+        .pl(24.)
+        .pr(20.)
         .pt(HEAD)
-        .pb(16.)
+        .pb(20.)
         .window_drag()
         .child(
             s.moon
                 .view(s.phase(), size, look, cx.is_reduced_motion())
-                .absolute(left, MOON_AT.1),
+                .absolute(left, top),
         )
         .child(spacer())
         .child(identity)
         .child(controls)
+}
+
+/// Where a moon `size` points wide goes: a smaller one keeps to the right of the window's buttons.
+fn moon_at(size: f32) -> [f32; 2] {
+    [MOON_AT.0 + (MOON - size) * 0.8, MOON_AT.1]
 }
 
 /// The server's address, which copies itself.
@@ -923,14 +1055,14 @@ fn copy_address(s: &State, address: String, look: Look, l: Locale) -> El {
             .role("button")
             .label(l.copy())
             .focusable(true)
-            .h(24.)
+            .h(22.)
             .px(6.)
             .ml(-6.)
             .gap(6.)
             .center_y()
             .radius(6.)
-            .hover(look.tint)
-            .press(look.line)
+            .hover(look.fill)
+            .press(look.edge)
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 tx.copy(address.clone());
                 s.copied = Some(Instant::now());
@@ -944,6 +1076,11 @@ fn copy_address(s: &State, address: String, look: Look, l: Locale) -> El {
             )
             .child(icon(glyph, 13.).color(color)),
     )
+}
+
+/// Keeps a hint's last word from standing alone. Call before anything is drawn.
+pub fn set_up_text() {
+    rune::text::set_pretty_wrap(true);
 }
 
 /// Runs at the start of each frame, and again after any change to the state.
@@ -975,22 +1112,43 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             home::home(s, v, look, cx, l)
         }
     } else {
-        (main_section(TITLE, look), side_section("", look))
+        (main_section(TITLE), side_section("", look))
     };
+    let main = if s.dropping {
+        main.child(landing_place(look, l))
+    } else {
+        main
+    };
+    // A short display leaves less sky.
+    let size = if s.height_limit < HEIGHT {
+        MOON * 0.6
+    } else {
+        MOON
+    };
+    let [left, top] = moon_at(size);
+    let centre = [left + size / 2., top + size / 2.];
+    let inset = cx.full_screen_top_inset();
     let mut body = row()
         .key("body")
         .w_full()
         .items_stretch()
         .min_h(HEIGHT)
         .shrink()
-        .child(server(s, look, cx, l))
-        .child(main)
-        .child(side);
+        .child(server(s, size, look, cx, l))
+        .child(sheet(s.phase(), main, side, look));
     let mut root = col()
         .key("root")
         .w_full()
-        .fill(look.side)
-        .pt(cx.full_screen_top_inset());
+        .child(sky(
+            s.phase(),
+            [
+                centre[0] / cx.window_width().max(1.),
+                (centre[1] + inset) / cx.window_height().max(1.),
+            ],
+            420.,
+            look,
+        ))
+        .pt(inset);
     if fills {
         body = body.grow(1.).min_h(0.);
         root = root.h(cx.window_height());
@@ -1008,16 +1166,6 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             })
             .accepts_files(|path| path.is_dir())
             .on_drop_hover(|s: &mut State, over, _| s.dropping = over);
-    }
-    if s.dropping {
-        root = root.child(
-            el().absolute(8., 8.)
-                .size(cx.window_width() - 16., cx.window_height() - 16.)
-                .radius(10.)
-                .fill(look.accent.alpha(0.12))
-                .border(2., look.accent)
-                .raise(),
-        );
     }
     if let Some(menu) = &s.menu {
         root = root.child(open_menu(menu, look));

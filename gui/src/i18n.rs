@@ -224,15 +224,6 @@ impl Locale {
             Self::Ja => "デバイス",
         }
     }
-    pub fn folder_name_label(self) -> &'static str {
-        match self {
-            Self::En => "Folder name",
-            Self::De => "Ordnername",
-            Self::Es => "Nombre de la carpeta",
-            Self::Fr => "Nom du dossier",
-            Self::Ja => "フォルダ名",
-        }
-    }
     pub fn rename(self) -> &'static str {
         match self {
             Self::En => "Rename",
@@ -262,16 +253,6 @@ impl Locale {
     }
 }
 impl Locale {
-    pub fn save(self) -> &'static str {
-        match self {
-            Self::En => "Save",
-            Self::De => "Speichern",
-            Self::Es => "Guardar",
-            Self::Fr => "Enregistrer",
-            Self::Ja => "保存",
-        }
-    }
-
     pub fn number(self, n: usize) -> String {
         let separator = match self {
             Self::Fr => ' ',
@@ -523,10 +504,10 @@ words! {
     paused_status: "Paused. Devices can’t play until you resume.", "Pausiert. Geräte können erst wieder abspielen, wenn Sie fortsetzen.", "En pausa. Los dispositivos no pueden reproducir hasta que reanudes.", "En pause. Reprenez pour que les appareils puissent lire.", "一時停止中。再開するまで再生できません。";
     sharing_status: "Sharing on this network", "Freigabe in diesem Netzwerk", "Compartiendo en esta red", "Partage sur ce réseau", "このネットワークで共有中";
     pause: "Pause", "Pausieren", "Pausar", "Pause", "一時停止";
+    enter_code: "Enter this code on that device.", "Code auf dem Gerät eingeben.", "Introduce este código en ese dispositivo.", "Saisissez ce code sur cet appareil.", "このコードをデバイスに入力します。";
     resume: "Resume", "Fortsetzen", "Reanudar", "Reprendre", "再開";
     open_window: "Open window", "Fenster öffnen", "Abrir ventana", "Ouvrir la fenêtre", "ウインドウを開く";
     quit: "Quit", "Beenden", "Salir", "Quitter", "終了";
-    nothing_playing: "Nothing is playing.", "Zurzeit wird nichts abgespielt.", "No se está reproduciendo nada.", "Aucune lecture en cours.", "再生中のものはありません。";
     saved_note: "Your folders and paired devices are saved.", "Ihre Ordner und Geräte bleiben gespeichert.", "Tus carpetas y dispositivos están guardados.", "Vos dossiers et appareils sont enregistrés.", "フォルダとデバイスの設定は保存されています。";
     port: "Port", "Port", "Puerto", "Port", "ポート";
     error: "Error", "Fehler", "Error", "Erreur", "エラー";
@@ -575,7 +556,6 @@ phrases! {
     disconnect_title(name): "Disconnect {name}?", "{name} trennen?", "¿Desconectar {name}?", "Déconnecter {name} ?", "{name}の接続を解除しますか？";
     choose_server(name): "Choose {name}", "{name} auswählen", "Elige {name}", "Choisissez {name}", "{name}を選ぶ";
     wants_to_connect(name): "{name} wants to connect", "{name} möchte sich verbinden", "{name} quiere conectarse", "{name} veut se connecter", "{name}が接続を求めています";
-    enter_code_in(app): "Enter this code in {app}.", "Geben Sie diesen Code in {app} ein.", "Introduce este código en {app}.", "Saisissez ce code dans {app}.", "{app}にこのコードを入力してください。";
     code_label(code): "Code {code}", "Code {code}", "Código {code}", "Code {code}", "コード {code}";
     time_left(time): "{time} left", "Noch {time}", "Quedan {time}", "Encore {time}", "残り{time}";
     rest_is_shared(name): "Everything else in {name} is shared.", "Alles andere in {name} ist freigegeben.", "Todo lo demás de {name} se comparte.", "Tout le reste de {name} est partagé.", "{name}のその他はすべて共有されています。";
@@ -656,15 +636,15 @@ impl Locale {
     }
     pub fn devices_playing(self, n: usize) -> String {
         match self {
-            Self::En if n == 1 => "Sharing, 1 device playing".into(),
-            Self::En => format!("Sharing, {n} devices playing"),
-            Self::De if n == 1 => "Freigabe aktiv, 1 Gerät spielt ab".into(),
-            Self::De => format!("Freigabe aktiv, {n} Geräte spielen ab"),
-            Self::Es if n == 1 => "Compartiendo, 1 dispositivo reproduce".into(),
-            Self::Es => format!("Compartiendo, {n} dispositivos reproducen"),
-            Self::Fr if n == 1 => "Partage actif, 1 appareil en lecture".into(),
-            Self::Fr => format!("Partage actif, {n} appareils en lecture"),
-            Self::Ja => format!("共有中、{n}台で再生中"),
+            Self::En if n == 1 => "Playing on 1 device".into(),
+            Self::En => format!("Playing on {n} devices"),
+            Self::De if n == 1 => "Wiedergabe auf 1 Gerät".into(),
+            Self::De => format!("Wiedergabe auf {n} Geräten"),
+            Self::Es if n == 1 => "Reproduciendo en 1 dispositivo".into(),
+            Self::Es => format!("Reproduciendo en {n} dispositivos"),
+            Self::Fr if n == 1 => "Lecture sur 1 appareil".into(),
+            Self::Fr => format!("Lecture sur {n} appareils"),
+            Self::Ja => format!("{n}台で再生中"),
         }
     }
 }
