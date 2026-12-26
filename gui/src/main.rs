@@ -205,10 +205,7 @@ fn starts_at_login() -> Option<bool> {
         // macOS says this of an app that has never been a login item, and of one that can't be:
         // a program outside a bundle.
         LoginItemStatus::NotFound if cfg!(target_os = "macos") => std::env::current_exe()
-            .is_ok_and(|exe| {
-                exe.parent()
-                    .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
-            })
+            .is_ok_and(|exe| macos_app_bundle(&exe).is_some())
             .then_some(false),
         _ => None,
     }
@@ -335,7 +332,7 @@ async fn serve(
                 {
                     continue;
                 }
-                ui.update(|_, tx| tx.quit());
+                ui.quit();
                 break Exit::Restart;
             }
             Some(Command::Check) => {
@@ -476,6 +473,122 @@ fn parse_args() -> Result<Args> {
     Ok(parsed)
 }
 
+/// Returns the enclosing `.app` bundle when `exe` is `<bundle>.app/Contents/MacOS/<bin>`.
+fn macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos = exe
+        .parent()
+        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("MacOS")))?;
+    let contents = macos
+        .parent()
+        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("Contents")))?;
+    let bundle = contents.parent()?;
+    bundle
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        .then(|| bundle.to_path_buf())
+}
+
+/// Launch arguments to carry across an update restart.
+///
+/// Drops `--hidden` (the user asked for the restart interactively, so the window comes back)
+/// and macOS LaunchServices process serial numbers (`-psn_*`).
+#[cfg(any(feature = "self-update", test))]
+fn restart_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    args.into_iter()
+        .filter(|arg| arg != "--hidden" && !arg.as_encoded_bytes().starts_with(b"-psn_"))
+        .collect()
+}
+
+/// Detached macOS helper that waits for this process and its LaunchServices registration to
+/// finish exiting before asking LaunchServices to open the replaced `.app` bundle cleanly.
+#[cfg(all(target_os = "macos", any(feature = "self-update", test)))]
+const MACOS_BUNDLE_RELAUNCH_SCRIPT: &str = r#"
+pid="$1"
+bundle="$2"
+shift 2
+i=0
+while kill -0 "$pid" 2>/dev/null; do
+    if [ "$i" -ge 1500 ]; then
+        exit 1
+    fi
+    sleep 0.02
+    i=$((i + 1))
+done
+if [ -x /usr/bin/lsappinfo ]; then
+    j=0
+    while [ "$j" -lt 100 ]; do
+        case "$(/usr/bin/lsappinfo find "pid=$pid" 2>/dev/null)" in
+            *ASN:*)
+                sleep 0.02
+                j=$((j + 1))
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+fi
+if kill -0 "$pid" 2>/dev/null; then
+    exit 1
+fi
+k=0
+while [ "$k" -lt 10 ]; do
+    if [ "$#" -gt 0 ]; then
+        /usr/bin/open "$bundle" --args "$@" && exit 0
+    else
+        /usr/bin/open "$bundle" && exit 0
+    fi
+    sleep 0.1
+    k=$((k + 1))
+done
+exit 1
+"#;
+
+#[cfg(all(target_os = "macos", any(feature = "self-update", test)))]
+fn build_macos_bundle_relaunch_command(
+    pid: u32,
+    bundle: &Path,
+    args: &[std::ffi::OsString],
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(MACOS_BUNDLE_RELAUNCH_SCRIPT)
+        .arg("minimoon-relaunch")
+        .arg(pid.to_string())
+        .arg(bundle)
+        .args(args)
+        .current_dir("/")
+        .env_remove("RUNE_RELAUNCH_AFTER")
+        .env_remove("RUNE_INSTANCE_HANDED")
+        .env_remove("RUNE_INSPECT_SOCKET")
+        .env_remove("RUNE_INSPECT_BACKGROUND")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
+#[cfg(feature = "self-update")]
+fn restart_after_update() -> Result<()> {
+    let args = restart_args(std::env::args_os().skip(1));
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| macos_app_bundle(&exe))
+    {
+        build_macos_bundle_relaunch_command(std::process::id(), &bundle, &args)
+            .spawn()
+            .with_context(|| format!("couldn't relaunch {}", bundle.display()))?;
+        return Ok(());
+    }
+    match self_update::restart::restart_with(args)? {}
+}
+
 /// Copies with their own data directories run side by side.
 fn instance_id(data_dir: &Path) -> String {
     use std::hash::{Hash, Hasher};
@@ -559,6 +672,9 @@ fn main() -> Result<()> {
     }
     let runtime = tokio::runtime::Runtime::new()?;
     let worker = std::thread::spawn(move || runtime.block_on(serve(options, handle, rx)));
+    // Rune defaults to fast_exit (`_exit(0)` inside `try_run`), which would skip server shutdown
+    // and the post-update relaunch below.
+    rune::orderly_exit();
     let result = app.try_run();
     let _ = commands.send(Command::Quit);
     let exit = worker
@@ -570,9 +686,10 @@ fn main() -> Result<()> {
         #[cfg(feature = "self-update")]
         Exit::Restart => {
             rune::release_instance();
-            // Someone asked for this restart in the window, so it comes back.
-            let args = std::env::args_os().skip(1).filter(|arg| arg != "--hidden");
-            match self_update::restart::restart_with(args)? {}
+            if rune::session_ending() {
+                return Ok(());
+            }
+            restart_after_update()
         }
     }
 }
@@ -638,5 +755,84 @@ mod tests {
             strip_verbatim_prefix(Path::new(r"C:\Users\me\Music")),
             PathBuf::from(r"C:\Users\me\Music")
         );
+    }
+
+    #[test]
+    fn detects_macos_app_bundles() {
+        assert_eq!(
+            macos_app_bundle(Path::new(
+                "/Applications/MiniMoon Media Server.app/Contents/MacOS/minimoon-media-server-gui"
+            )),
+            Some(PathBuf::from("/Applications/MiniMoon Media Server.app"))
+        );
+        assert_eq!(
+            macos_app_bundle(Path::new(
+                "/Applications/MiniMoon.APP/Contents/MacOS/minimoon-media-server-gui"
+            )),
+            Some(PathBuf::from("/Applications/MiniMoon.APP"))
+        );
+        assert_eq!(
+            macos_app_bundle(Path::new(
+                "/Users/me/target/release/minimoon-media-server-gui"
+            )),
+            None
+        );
+        assert_eq!(
+            macos_app_bundle(Path::new(
+                "/Applications/MiniMoon/Contents/MacOS/minimoon-media-server-gui"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn restart_args_drop_hidden_and_psn_flags() {
+        let args = restart_args(
+            [
+                "--hidden",
+                "-psn_0_123456",
+                "--data-dir",
+                "/tmp/minimoon",
+                "--port",
+                "41326",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        );
+        assert_eq!(
+            args,
+            ["--data-dir", "/tmp/minimoon", "--port", "41326"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bundle_relaunch_command_and_script_are_valid() {
+        let bundle = Path::new("/Applications/MiniMoon Media Server.app");
+        let forwarded = [
+            std::ffi::OsString::from("--port"),
+            std::ffi::OsString::from("41326"),
+        ];
+        let cmd = build_macos_bundle_relaunch_command(4242, bundle, &forwarded);
+        assert_eq!(cmd.get_program(), "/bin/sh");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args[0], "-c");
+        assert_eq!(args[1], MACOS_BUNDLE_RELAUNCH_SCRIPT);
+        assert_eq!(args[2], "minimoon-relaunch");
+        assert_eq!(args[3], "4242");
+        assert_eq!(args[4], bundle.as_os_str());
+        assert_eq!(args[5], "--port");
+        assert_eq!(args[6], "41326");
+
+        let syntax = std::process::Command::new("/bin/sh")
+            .arg("-n")
+            .arg("-c")
+            .arg(MACOS_BUNDLE_RELAUNCH_SCRIPT)
+            .status()
+            .expect("sh syntax check");
+        assert!(syntax.success());
     }
 }
