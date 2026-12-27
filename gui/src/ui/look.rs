@@ -54,6 +54,12 @@ pub struct Look {
 /// Moonlight, from the top of a button to the bottom, and the ink on it.
 const GOLD: [u32; 2] = [0xf8dc92, 0xecc365];
 const ON_GOLD: u32 = 0x1d1730;
+/// The button that does what can't be undone.
+const RED: u32 = 0xb83b2b;
+/// Behind what's playing, from left to right.
+const STAGE: [u32; 3] = [0x1c5a68, 0x173450, 0x1b2747];
+/// Behind a notice.
+const NOTICE: u32 = 0x2a3358;
 
 impl Look {
     pub fn new(dark: bool) -> Self {
@@ -134,40 +140,75 @@ impl Look {
         }
     }
 
+    /// The shadow the sheet casts on the sky.
+    pub fn sheet_shadow(self) -> Shadow {
+        let (x, blur, alpha) = if self.dark {
+            (-18., 50., 0.42)
+        } else {
+            (-14., 44., 0.16)
+        };
+        Shadow {
+            x,
+            blur,
+            color: self.shade.alpha(alpha),
+            ..Default::default()
+        }
+    }
+
+    /// A small raised card for what just happened.
+    pub fn notice(self, el: El) -> El {
+        el.radius(CARD_ROUND)
+            .fill(Color::srgb(NOTICE))
+            .border(1., self.rim())
+            .shadow(6., 18., self.shade.alpha(0.35))
+    }
+
     pub fn floating(self, el: El) -> El {
         let shadow = if self.dark { 0.6 } else { 0.22 };
-        el.fill(self.menu).radius(14.).border(1., self.line).shadow(
-            12.,
-            32.,
-            self.shade.alpha(shadow),
-        )
+        el.fill(self.menu)
+            .radius(CARD_ROUND)
+            .border(1., self.line)
+            .shadow(12., 32., self.shade.alpha(shadow))
     }
 }
 
-/// Headings and digits.
-pub fn display(size: f32, line: f32) -> TextStyle {
-    TextStyle::new(size, 680.).tracking(-0.025 * size).lh(line)
-}
-/// How far a section's words are from its edge.
-pub const EDGE: f32 = 20.;
-/// The height of a section's head.
-pub const HEAD: f32 = 50.;
-pub const NAME: TextStyle = TextStyle::new(14., 600.).tracking(-0.1).lh(19.);
-pub const SMALL_NAME: TextStyle = TextStyle::new(13., 600.).lh(17.);
-pub const DETAIL: TextStyle = TextStyle::new(12., 400.).lh(16.);
+// Three sizes. Weight and color tell the rest apart.
+/// The server's name, and the digits of a code.
+pub const DISPLAY: TextStyle = TextStyle::new(26., 600.).lh(31.);
+pub const HEADING: TextStyle = TextStyle::new(16., 600.).lh(20.);
+/// The first line of a row.
+pub const NAME: TextStyle = TextStyle::new(13., 600.).lh(17.);
+/// On buttons, and what the server is doing.
+pub const LABEL: TextStyle = TextStyle::new(13., 500.).lh(17.);
+pub const BODY: TextStyle = TextStyle::new(13., 400.).lh(17.);
+/// Digits of one width, for numbers that change in place.
 pub fn figures(style: TextStyle) -> TextStyle {
     style.features("'tnum' 1")
 }
 
+// Gaps are 4, 8, 12, 16 or 20.
+/// How far cards, and the highlight under a row, are from a section's edge.
+pub const INSET: f32 = 8.;
+/// Inside a card or a row, and above and below what's in a list.
+pub const PAD: f32 = 12.;
+/// How far a section's words are from its edge, in a card or not.
+pub const EDGE: f32 = INSET + PAD;
+/// The height of a section's head, and of its foot.
+pub const HEAD: f32 = 28. + 2. * PAD;
+/// The corners of buttons, covers and rows.
+pub const ROUND: f32 = 8.;
+/// The corners of cards, and of the sheet they're on.
+pub const CARD_ROUND: f32 = 12.;
+
 pub fn heading(title: impl Into<String>, look: Look) -> El {
     text(title.into())
         .role("heading")
-        .font(display(16., 21.))
+        .font(HEADING)
         .color(look.ink)
 }
 
 pub fn detail(words: impl Into<String>, color: Color) -> El {
-    text(words.into()).font(figures(DETAIL)).color(color)
+    text(words.into()).font(BODY).color(color)
 }
 
 pub fn spacer() -> El {
@@ -176,20 +217,11 @@ pub fn spacer() -> El {
 
 /// A bold line over a quiet one, taking the space its neighbours leave.
 pub fn lines(title: impl Into<String>, hint: impl Into<String>, look: Look) -> El {
-    lines_in(NAME, title, hint, look)
-}
-
-pub fn lines_in(
-    font: TextStyle,
-    title: impl Into<String>,
-    hint: impl Into<String>,
-    look: Look,
-) -> El {
     col()
         .grow(1.)
         .shrink()
         .min_w(0.)
-        .child(text(title.into()).font(font).color(look.ink).wrap())
+        .child(text(title.into()).font(NAME).color(look.ink).wrap())
         .child(detail(hint, look.dim).wrap())
 }
 
@@ -201,23 +233,18 @@ pub fn head(title: impl Into<String>, look: Look) -> El {
 pub fn head_with_count(title: impl Into<String>, count: Option<String>, look: Look) -> El {
     let title = text(title.into())
         .role("heading")
-        .font(TextStyle::new(15., 640.).tracking(-0.15).lh(20.))
+        .font(HEADING)
         .color(look.ink)
         .shrink()
         .truncate();
-    let mut words = row().grow(1.).shrink().min_w(0.).gap(7.).child(title);
+    let mut words = row().grow(1.).shrink().min_w(0.).gap(8.).child(title);
     if let Some(count) = count {
-        words = words.child(
-            text(count)
-                .font(figures(TextStyle::new(15., 450.).lh(20.)))
-                .color(look.dim),
-        );
+        words = words.child(text(count).font(HEADING).color(look.dim));
     }
     row()
         .w_full()
         .h(HEAD)
-        .pl(EDGE)
-        .pr(16.)
+        .px(EDGE)
         .center_y()
         .gap(4.)
         .window_drag()
@@ -226,7 +253,13 @@ pub fn head_with_count(title: impl Into<String>, count: Option<String>, look: Lo
 
 /// A section's last row.
 pub fn foot() -> El {
-    row().w_full().min_h(42.).px(EDGE).py(8.).center_y().gap(8.)
+    row()
+        .w_full()
+        .min_h(HEAD)
+        .px(EDGE)
+        .py(PAD)
+        .center_y()
+        .gap(8.)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -263,7 +296,7 @@ impl Kind {
                 .gradient(c(GOLD[0]), c(GOLD[1]))
                 .box_shadow(top(0.55))
                 .shadow(1., 2., look.shade.alpha(0.28)),
-            (Self::Danger, _) => button.fill(c(0xb83b2b)).box_shadow(top(0.16)),
+            (Self::Danger, _) => button.fill(c(RED)).box_shadow(top(0.16)),
             (Self::Raised, true) => button.fill(look.fill).border(1., look.line),
             (Self::Raised, false) => button.fill(white).border(1., look.edge),
             (Self::Glass, true) => button
@@ -311,18 +344,14 @@ pub fn button_with<S: 'static>(
     let label = label.into();
     let mut button = pressable(key, label.clone(), action)
         .h(28.)
-        .px(11.)
-        .gap(7.)
-        .radius(7.);
+        .px(12.)
+        .gap(4.)
+        .radius(ROUND);
     if let Some(glyph) = glyph {
-        button = button.child(icon(glyph, 11.).color(kind.ink(look)));
+        button = button.pl(8.).child(icon(glyph, 12.).color(kind.ink(look)));
     }
     kind.dress(
-        button.child(
-            text(label)
-                .font(TextStyle::new(12., 580.).lh(16.))
-                .color(kind.ink(look)),
-        ),
+        button.child(text(label).font(LABEL).color(kind.ink(look))),
         look,
     )
 }
@@ -347,17 +376,17 @@ pub fn big_button(
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let mut button = pressable(key, label.to_owned(), action)
-        .h(34.)
+        .h(36.)
         .px(8.)
         .gap(8.)
-        .radius(9.);
+        .radius(ROUND);
     if let Some((glyph, size)) = glyph {
         button = button.child(icon(glyph, size).color(kind.ink(look)));
     }
     if !label.is_empty() {
         button = button.child(
             text(label.to_owned())
-                .font(TextStyle::new(13., 580.).lh(18.))
+                .font(LABEL)
                 .color(kind.ink(look))
                 .shrink()
                 .truncate(),
@@ -382,7 +411,7 @@ pub fn icon_button(
         .focusable(true)
         .size(28., 28.)
         .center()
-        .radius(7.)
+        .radius(ROUND)
         .hover(look.fill)
         .press(look.edge)
         .child(icon(glyph, size).color(ink))
@@ -399,18 +428,14 @@ pub fn adder(
     pressable(key, label.clone(), action)
         .h(28.)
         .pl(8.)
-        .pr(10.)
-        .gap(5.)
-        .radius(7.)
+        .pr(12.)
+        .gap(4.)
+        .radius(ROUND)
         .fill(look.fill)
         .hover(look.fill)
         .press(look.edge)
         .child(icon(&icons::PLUS, 12.).color(look.ink2))
-        .child(
-            text(label)
-                .font(TextStyle::new(12., 580.).lh(16.))
-                .color(look.ink),
-        )
+        .child(text(label).font(LABEL).color(look.ink))
 }
 
 pub fn switch(
@@ -441,11 +466,11 @@ pub fn switch(
 }
 
 /// A picture tile with an icon in it, where there's no cover to show.
-pub fn tile(glyph: &'static Icon, size: f32, radius: f32, look: Look) -> El {
+pub fn tile(glyph: &'static Icon, size: f32, look: Look) -> El {
     look.small_tile(
         row()
             .size(size, size)
-            .radius(radius)
+            .radius(ROUND)
             .center()
             .gradient(look.tile[0], look.tile[1])
             .border(1., look.rim())
@@ -455,18 +480,18 @@ pub fn tile(glyph: &'static Icon, size: f32, radius: f32, look: Look) -> El {
 }
 
 /// A square picture.
-pub fn picture(art: &Pixels, size: f32, radius: f32, look: Look) -> El {
-    look.small_tile(el().size(size, size).radius(radius))
+pub fn picture(art: &Pixels, size: f32, look: Look) -> El {
+    look.small_tile(el().size(size, size).radius(ROUND))
         .a11y_hidden()
         .child(
             el().size(size, size)
-                .clip_rounded(radius)
+                .clip_rounded(ROUND)
                 .pixels_fit(art, SurfaceFit::Fill)
                 .border(1., look.rim()),
         )
 }
 
-/// What a device is playing, as a small stage of its own. `more` goes after the device's name.
+/// What a device is playing, as a small stage of its own, with `more` at its end.
 pub fn now_playing(
     title: &str,
     device: &str,
@@ -478,39 +503,26 @@ pub fn now_playing(
     let white = c(0xffffff);
     // The stage is dark whatever is around it.
     let art = match art {
-        Some(art) => picture(art, 76., 7., Look::new(true)),
+        Some(art) => picture(art, 72., Look::new(true)),
         None => row()
-            .size(76., 76.)
-            .radius(7.)
+            .size(72., 72.)
+            .radius(ROUND)
             .center()
             .fill(white.alpha(0.08))
             .border(1., white.alpha(0.08))
             .a11y_hidden()
             .child(icon(&icons::MUSIC, 32.).color(now_ink())),
     };
-    let has_more = more.is_some();
-    let mut under = row().w_full().center_y().child(
-        text(device.to_owned())
-            .font(DETAIL)
-            .color(now_ink())
-            .grow(1.)
-            .shrink()
-            .truncate()
-            .help_when_truncated(device.to_owned()),
-    );
-    if let Some(more) = more {
-        under = under.child(more);
-    }
-    row()
-        .px(11.)
-        .py(11.)
-        .gap(13.)
+    let stage = row()
+        .px(PAD)
+        .py(PAD)
+        .gap(12.)
         .center_y()
-        .radius(11.)
-        .fill(c(0x173450))
+        .radius(CARD_ROUND)
+        .fill(c(STAGE[1]))
         .linear_gradient(
             PI * 100. / 180.,
-            [(0., c(0x1c5a68)), (0.6, c(0x173450)), (1., c(0x1b2747))],
+            [(0., c(STAGE[0])), (0.6, c(STAGE[1])), (1., c(STAGE[2]))],
         )
         .border(1., white.alpha(0.09))
         .shadow(1., 3., look.shade.alpha(0.2))
@@ -522,16 +534,23 @@ pub fn now_playing(
                 .grow(1.)
                 .shrink()
                 .min_w(0.)
-                .gap(if has_more { 0. } else { 3. })
                 .child(
                     text(title.to_owned())
-                        .font(TextStyle::new(14.5, 620.).tracking(-0.1).lh(18.))
-                        .color(c(0xf4f3ee))
+                        .font(NAME)
+                        .color(Look::new(true).ink)
                         .max_lines(2)
                         .help_when_truncated(title.to_owned()),
                 )
-                .child(under),
-        )
+                .child(
+                    detail(device, now_ink())
+                        .truncate()
+                        .help_when_truncated(device.to_owned()),
+                ),
+        );
+    match more {
+        Some(more) => stage.child(more),
+        None => stage,
+    }
 }
 
 /// The quieter ink on [`now_playing`].
@@ -559,7 +578,7 @@ pub fn code_card<S: 'static>(
 
     let mut digits = row()
         .w_full()
-        .mt(10.)
+        .mt(8.)
         .gap(4.)
         .role("img")
         .label(l.code_label(split_code(&r.code)));
@@ -571,15 +590,11 @@ pub fn code_card<S: 'static>(
                 .min_w(0.)
                 .h(44.)
                 .center()
-                .radius(7.)
-                .ml(if n == half { 9. } else { 0. })
+                .radius(ROUND)
+                .ml(if n == half { 8. } else { 0. })
                 .fill(white.alpha(0.42))
                 .border(1., on.alpha(0.09))
-                .child(
-                    text(digit.to_string())
-                        .font(figures(TextStyle::new(25., 680.).lh(30.)))
-                        .color(on),
-                ),
+                .child(text(digit.to_string()).font(figures(DISPLAY)).color(on)),
         );
     }
 
@@ -589,23 +604,18 @@ pub fn code_card<S: 'static>(
     })
     .help(l.not_yours())
     .h(24.)
-    .px(9.)
-    .radius(6.)
+    .px(8.)
+    .radius(ROUND)
     .fill(on.alpha(0.09))
     .hover(on.alpha(0.09))
     .press(on.alpha(0.18))
-    .child(
-        text(l.dismiss_code())
-            .font(TextStyle::new(12., 600.).lh(16.))
-            .color(on),
-    );
+    .child(text(l.dismiss_code()).font(LABEL).color(on));
 
     // The time left, draining towards its words. At the card's edge it looked like a shadow.
     let drain = row()
         .w_full()
         .h(4.)
-        .mt(10.)
-        .mb(7.)
+        .my(8.)
         .radius(2.)
         .fill(white.alpha(0.5))
         .a11y_hidden()
@@ -614,11 +624,11 @@ pub fn code_card<S: 'static>(
 
     let mut words = col()
         .w_full()
-        .px(14.)
-        .py(14.)
+        .px(PAD)
+        .py(PAD)
         .child(
             text(l.wants_to_connect(&r.client_name))
-                .font(TextStyle::new(14.5, 620.).tracking(-0.1).lh(18.))
+                .font(NAME)
                 .color(on)
                 .max_lines(title_lines)
                 .help_when_truncated(l.wants_to_connect(&r.client_name)),
@@ -631,20 +641,27 @@ pub fn code_card<S: 'static>(
                 .w_full()
                 .center_y()
                 .gap(8.)
-                .child(detail(left, subtle).grow(1.).shrink().truncate())
+                .child(
+                    text(left)
+                        .font(figures(BODY))
+                        .color(subtle)
+                        .grow(1.)
+                        .shrink()
+                        .truncate(),
+                )
                 .child(dismiss),
         );
     for other in waiting.iter().take(2) {
         words = words.child(
             row()
                 .w_full()
-                .pt(7.)
+                .pt(8.)
                 .mt(8.)
                 .gap(8.)
                 .border_sides([1., 0., 0., 0.], on.alpha(0.14))
                 .child(
                     text(other.request.client_name.clone())
-                        .font(TextStyle::new(12., 600.).lh(16.))
+                        .font(LABEL)
                         .color(on)
                         .grow(1.)
                         .shrink()
@@ -652,7 +669,7 @@ pub fn code_card<S: 'static>(
                 )
                 .child(
                     text(split_code(&other.request.code))
-                        .font(figures(TextStyle::new(13., 700.).tracking(0.8).lh(16.)))
+                        .font(figures(NAME))
                         .color(on),
                 ),
         );
@@ -660,16 +677,16 @@ pub fn code_card<S: 'static>(
     let glow = if look.dark { 0.16 } else { 0.30 };
     el().key(r.pairing_id.clone())
         .role("alert")
-        .radius(11.)
-        .shadow(8., 24., c(0xecbe5a).alpha(glow))
+        .radius(CARD_ROUND)
+        .shadow(8., 24., c(GOLD[1]).alpha(glow))
         .child(
             col()
                 .w_full()
-                .clip_rounded(11.)
-                .fill(c(0xedc466))
+                .clip_rounded(CARD_ROUND)
+                .fill(c(GOLD[1]))
                 .linear_gradient(
                     PI * 165. / 180.,
-                    [(0., c(0xfbe5a6)), (0.75, c(0xedc466)), (1., c(0xedc466))],
+                    [(0., c(GOLD[0])), (0.75, c(GOLD[1])), (1., c(GOLD[1]))],
                 )
                 .child(words),
         )
@@ -685,13 +702,6 @@ pub fn landing(look: Look) -> El {
             .gradient(Color::srgb(GOLD[0]), Color::srgb(GOLD[1]))
             .child(icon(&icons::LAND, 28.).color(Color::srgb(ON_GOLD))),
     )
-}
-
-/// Whether a server's name is too long for `letters` of the larger size.
-pub fn long(name: &str, letters: usize) -> bool {
-    // Japanese is twice as wide.
-    let width = |c| if c > '\u{2e7f}' { 2 } else { 1 };
-    name.chars().map(width).sum::<usize>() > letters
 }
 
 /// What to call an app. Ours send `matinee` and `minimoon-tv`; others go by whatever they say.

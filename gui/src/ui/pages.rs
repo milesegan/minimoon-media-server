@@ -4,15 +4,13 @@ use super::*;
 use minimoon_media_server::server::BindError;
 use rune::Icon;
 
-const INPUT: TextStyle = TextStyle::new(13., 400.);
-
 /// Around a text input.
 pub fn field(look: Look) -> El {
     row()
-        .h(32.)
+        .h(28.)
         .center_y()
-        .px(11.)
-        .radius(7.)
+        .px(8.)
+        .radius(ROUND)
         .fill(look.input)
         .border(1., look.edge)
 }
@@ -20,11 +18,10 @@ pub fn field(look: Look) -> El {
 fn setting(title: &str, hint: &str, look: Look, control: El) -> El {
     row()
         .w_full()
-        .min_h(60.)
         .px(EDGE)
-        .py(11.)
+        .py(PAD)
         .center_y()
-        .gap(14.)
+        .gap(12.)
         .child(lines(title, hint, look))
         .child(control)
 }
@@ -33,12 +30,11 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
     let offer = |glyph: &'static Icon, title: &str, hint: String, action: El| {
         row()
             .w_full()
-            .min_h(70.)
             .px(EDGE)
-            .py(8.)
+            .py(PAD)
             .center_y()
             .gap(12.)
-            .child(tile(glyph, 44., 10., look))
+            .child(tile(glyph, 44., look))
             .child(lines(title, hint, look))
             .child(action)
     };
@@ -77,7 +73,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
 
     let mut access = col()
         .w_full()
-        .px(12.)
+        .px(INSET)
         .gap(8.)
         .role("radiogroup")
         .label(l.who_connects());
@@ -115,10 +111,10 @@ fn choice(
         .focusable(true)
         .w_full()
         .items_start()
-        .px(11.)
-        .py(11.)
-        .gap(9.)
-        .radius(10.)
+        .px(PAD)
+        .py(PAD)
+        .gap(8.)
+        .radius(CARD_ROUND)
         .border(
             if on { 1.5 } else { 1. },
             if on { look.accent } else { look.line },
@@ -129,12 +125,7 @@ fn choice(
             }
         })
         .child(dot)
-        .child(lines_in(
-            TextStyle::new(13., 600.).lh(18.),
-            title,
-            hint,
-            look,
-        ));
+        .child(lines(title, hint, look));
     if on {
         row.fill(look.fill)
     } else {
@@ -144,8 +135,8 @@ fn choice(
 
 pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     let save = |s: &mut State, _: &mut Tx| s.save_name();
-    let name = field(look).w(150.).child(
-        text_input(&s.name, INPUT)
+    let name = field(look).w(136.).child(
+        text_input(&s.name, BODY)
             .key("server-name")
             .label(l.name())
             .placeholder(default_server_name(), look.dim)
@@ -177,7 +168,6 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         }),
     ));
     let version = foot()
-        .min_h(56.)
         .child(
             detail(l.this_version(env!("CARGO_PKG_VERSION")), look.dim)
                 .key("version")
@@ -217,7 +207,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
             col()
                 .w_full()
                 .px(EDGE)
-                .py(11.)
+                .py(PAD)
                 .child(lines(l.cant_find(), l.type_address(), look))
                 .child(home::address_line(s, address, look, l)),
         );
@@ -226,8 +216,8 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         col()
             .w_full()
             .px(EDGE)
-            .py(11.)
-            .gap(10.)
+            .py(PAD)
+            .gap(8.)
             .child(lines(l.something_wrong(), l.something_wrong_hint(), look))
             .child(
                 row()
@@ -253,7 +243,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         .child(head(l.troubleshooting(), look))
         .child(middle("help", help))
         .child(spacer())
-        .child(foot().min_h(56.).child(data_folder(look, l)));
+        .child(foot().child(data_folder(look, l)));
     (main, side)
 }
 
@@ -278,7 +268,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
     let mut n = 0;
     let mut add = |steps: El, title: String, hint: &str| {
         n += 1;
-        steps.child(step(n, title, hint, NAME, look))
+        steps.child(step(n, title, hint, look))
     };
     match (bind, &reason) {
         _ if failure.already_running => {
@@ -290,7 +280,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
             steps = add(steps, l.quit_port_app(e.port), l.then_retry());
         }
         (Some(_), Some((_, advice))) => {
-            steps = steps.child(detail(*advice, look.ink2).wrap().px(EDGE).py(9.));
+            steps = steps.child(detail(*advice, look.ink2).wrap().px(EDGE).py(PAD));
         }
         _ => {
             steps = steps.child(
@@ -298,43 +288,35 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
                     .wrap_anywhere()
                     .selectable(true)
                     .px(EDGE)
-                    .py(9.),
+                    .py(PAD),
             );
         }
     }
     if let Some(port) = failure.other_port {
-        steps = steps.child(
-            step(
-                if bind.is_some_and(|e| e.kind == ErrorKind::AddrInUse) {
-                    3
-                } else {
-                    1
-                },
-                l.another_port().into(),
-                l.another_port_hint(),
-                NAME,
-                look,
-            )
-            .child(
-                button(
-                    "other-port",
-                    l.use_port(port),
-                    Kind::Raised,
-                    look,
-                    move |s, _| s.send(Command::Port(port)),
-                )
-                .disabled(s.busy()),
-            ),
-        );
+        let (title, hint) = (l.another_port(), l.another_port_hint());
+        let change = button(
+            "other-port",
+            l.use_port(port),
+            Kind::Raised,
+            look,
+            move |s, _| s.send(Command::Port(port)),
+        )
+        .disabled(s.busy());
+        // A number only helps when there are other steps.
+        steps = steps.child(if n > 0 {
+            step(n + 1, title.into(), hint, look).child(change)
+        } else {
+            setting(title, hint, look, change)
+        });
     }
     let main = main_section(&title)
         .key("failure")
         .role("alert")
         .child(
-            row().w_full().px(EDGE).pt(14.).pb(8.).window_drag().child(
+            row().w_full().px(EDGE).py(16.).window_drag().child(
                 text(title.clone())
                     .role("heading")
-                    .font(TextStyle::new(18., 660.).tracking(-0.35).lh(24.))
+                    .font(HEADING)
                     .color(look.ink)
                     .shrink()
                     .wrap(),
@@ -363,11 +345,11 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
             col()
                 .w_full()
                 .px(EDGE)
-                .py(7.)
+                .py(PAD)
                 .child(detail(name, look.dim))
                 .child(
                     text(value)
-                        .font(TextStyle::new(13., 500.).lh(18.))
+                        .font(BODY)
                         .color(look.ink)
                         .wrap_anywhere()
                         .selectable(true),
@@ -378,6 +360,6 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
         .child(head(l.details(), look).child(copy_button(s, "copy-details", all, look, l)))
         .child(middle("details", list))
         .child(spacer())
-        .child(foot().min_h(56.).child(data_folder(look, l)));
+        .child(foot().child(data_folder(look, l)));
     (main, side)
 }

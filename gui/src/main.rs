@@ -636,6 +636,7 @@ fn main() -> Result<()> {
     let mut app = App::new(AppSpec {
         min_size: Some((ui::WIDTH, 140.)),
         poll: Some(ui::poll),
+        families: ui::FONTS,
         ..AppSpec::without_init(TITLE, (ui::WIDTH, ui::HEIGHT), ui::view)
     })
     .chrome(ui::CHROME)

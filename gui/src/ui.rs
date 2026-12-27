@@ -23,7 +23,7 @@ use minimoon_media_server::{
 };
 use rune::{
     col, el, icon, row, text, text_input, Color, Cx, El, PopupItem, PopupMenu, ScrollSpec,
-    TextEdit, TextStyle, Tx,
+    TextEdit, Tx,
 };
 use std::{
     collections::VecDeque,
@@ -47,7 +47,7 @@ const GAP: f32 = 8.;
 const TALLEST: f32 = 600.;
 pub const CHROME: rune::Chrome = rune::Chrome {
     full_size_content: true,
-    traffic_lights: Some((18., 18.)),
+    traffic_lights: Some((EDGE, EDGE)),
     drag_regions: true,
 };
 
@@ -541,7 +541,9 @@ fn options(
         current().options_for(name),
         look.dim,
         look,
-    );
+    )
+    // The dots are well inside it.
+    .ml(-8.);
     let pick: Pick = Rc::new(pick);
     if s.native_menus {
         let mut menu = PopupMenu::new();
@@ -582,15 +584,9 @@ fn options(
 }
 
 fn open_menu(menu: &OpenMenu, look: Look) -> El {
-    let mut list = look.floating(col()).w(220.).px(5.).py(5.).radius(10.);
+    let mut list = look.floating(col()).w(220.).px(4.).py(4.);
     if let Some(header) = &menu.header {
-        list = list.child(
-            detail(header.clone(), look.dim)
-                .px(10.)
-                .pt(4.)
-                .pb(6.)
-                .truncate(),
-        );
+        list = list.child(detail(header.clone(), look.dim).px(8.).py(4.).truncate());
     }
     for (id, label, destructive) in &menu.items {
         let pick = menu.pick.clone();
@@ -603,15 +599,15 @@ fn open_menu(menu: &OpenMenu, look: Look) -> El {
                 .focusable(true)
                 .w_full()
                 .h(28.)
-                .px(10.)
+                .px(8.)
                 .center_y()
-                .radius(6.)
+                .radius(ROUND)
                 .hover(look.fill)
-                .child(
-                    text(label.clone())
-                        .font(TextStyle::new(13., 400.))
-                        .color(if *destructive { look.danger } else { look.ink }),
-                )
+                .child(text(label.clone()).font(BODY).color(if *destructive {
+                    look.danger
+                } else {
+                    look.ink
+                }))
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     s.menu = None;
                     pick(s, &id, tx)
@@ -636,8 +632,7 @@ fn dialog(card: El, look: Look, cx: &mut Cx<State>, dismiss: fn(&mut State)) -> 
                 .w(380.)
                 .max_h((cx.window_height() - 48.).max(120.))
                 .px(20.)
-                .pt(18.)
-                .pb(16.)
+                .py(20.)
                 .child(card.shrink().min_h(0.))
                 .modal(true, dismiss),
         )
@@ -650,7 +645,7 @@ fn notice(s: &State) -> Option<El> {
     let look = Look::new(true);
     let words = |words: String| {
         text(words)
-            .font(TextStyle::new(13., 450.).lh(17.))
+            .font(BODY)
             .color(look.ink)
             .grow(1.)
             .shrink()
@@ -665,33 +660,25 @@ fn notice(s: &State) -> Option<El> {
             .label(label.to_owned())
             .focusable(true)
             .h(28.)
-            .px(9.)
+            .px(8.)
             .center()
-            .radius(6.)
+            .radius(ROUND)
             .hover(look.fill)
             .press(look.edge)
             .on_press(act)
-            .child(
-                text(label.to_owned())
-                    .font(TextStyle::new(12.5, 620.).lh(17.))
-                    .color(look.accent),
-            )
+            .child(text(label.to_owned()).font(LABEL).color(look.accent))
     };
     let card = |inside: El| {
-        inside
+        look.notice(inside)
             .key("notice")
             .role("status")
             .min_h(44.)
-            .mx(12.)
+            .mx(INSET)
             .mt(4.)
-            .mb(12.)
+            .mb(INSET)
             .py(8.)
-            .pl(14.)
+            .pl(PAD)
             .pr(8.)
-            .radius(10.)
-            .fill(Color::srgb(0x2a3358))
-            .border(1., Color::srgb(0xffffff).alpha(0.10))
-            .shadow(6., 18., Color::srgb(0x050716).alpha(0.35))
     };
     if let Some(e) = s.error.as_ref().or(s.message.as_ref()) {
         return Some(card(
@@ -736,7 +723,7 @@ fn notice(s: &State) -> Option<El> {
                     s.error = Some(e.to_string())
                 }
             })
-            .ml(-9.),
+            .ml(-8.),
         );
     }
     #[cfg(feature = "self-update")]
@@ -817,21 +804,6 @@ fn middle(key: &str, content: El) -> El {
 
 /// The folders and devices on one sheet, floating over the sky with the moon behind its edge.
 fn sheet(phase: Phase, main: El, side: El, look: Look) -> El {
-    let shadow = if look.dark {
-        rune::Shadow {
-            x: -18.,
-            blur: 50.,
-            color: Color::srgb(0x050716).alpha(0.42),
-            ..Default::default()
-        }
-    } else {
-        rune::Shadow {
-            x: -14.,
-            blur: 44.,
-            color: Color::srgb(0x28468c).alpha(0.20),
-            ..Default::default()
-        }
-    };
     row()
         .grow(1.)
         .shrink()
@@ -841,8 +813,8 @@ fn sheet(phase: Phase, main: El, side: El, look: Look) -> El {
         .mt(GAP)
         .mr(GAP)
         .mb(GAP)
-        .radius(10.)
-        .box_shadow(shadow)
+        .radius(CARD_ROUND)
+        .box_shadow(look.sheet_shadow())
         .box_shadow(rune::Shadow {
             spread: 1.,
             color: look.line,
@@ -856,7 +828,7 @@ fn sheet(phase: Phase, main: El, side: El, look: Look) -> El {
                 .min_w(0.)
                 .min_h(0.)
                 .items_stretch()
-                .clip_rounded(10.)
+                .clip_rounded(CARD_ROUND)
                 .fill(look.main)
                 .child(spill(phase, look))
                 .child(main)
@@ -880,20 +852,12 @@ fn landing_place(look: Look, l: Locale) -> El {
                 .w_full()
                 .grow(1.)
                 .center()
-                .radius(9.)
+                .radius(ROUND)
                 .fill(look.main)
                 .border(2., look.accent)
-                .child(landing(look).mb(14.))
-                .child(
-                    text(l.drop_here())
-                        .font(TextStyle::new(17., 640.).tracking(-0.2).lh(24.))
-                        .color(look.ink),
-                )
-                .child(
-                    text(l.files_stay())
-                        .font(TextStyle::new(13., 400.).lh(18.))
-                        .color(look.dim),
-                ),
+                .child(landing(look).mb(16.))
+                .child(text(l.drop_here()).font(HEADING).color(look.ink))
+                .child(text(l.files_stay()).font(BODY).color(look.dim)),
         )
 }
 
@@ -929,28 +893,19 @@ fn library_summary(v: &Snapshot, l: Locale) -> String {
 fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
     let (status, color) = s.status(look);
     let playing = s.phase() == Phase::Streaming;
-    let mut status = row().w_full().items_start().gap(7.).child(
+    let mut status = row().w_full().items_start().gap(8.).child(
         text(status)
             .key("status")
             .role("status")
-            .font(figures(TextStyle::new(13., 500.).lh(18.)))
+            .font(LABEL)
             .color(color)
             .shrink()
             .wrap(),
     );
     if playing {
-        status = status.child(
-            row()
-                .pt(2.5)
-                .child(meter(look.live, cx.is_reduced_motion())),
-        );
+        status = status.child(row().pt(3.).child(meter(look.live, cx.is_reduced_motion())));
     }
     let name = s.title();
-    let font = if long(name, 22) {
-        display(22., 26.)
-    } else {
-        display(28., 33.)
-    };
     let mut identity = col()
         .w_full()
         .gap(4.)
@@ -958,7 +913,7 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
             text(name.to_owned())
                 .key("title")
                 .role("heading")
-                .font(font)
+                .font(DISPLAY)
                 .color(look.ink)
                 .max_lines(2)
                 .help_when_truncated(name.to_owned()),
@@ -1033,7 +988,7 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
         settings = if alone {
             settings.grow(1.)
         } else {
-            settings.w(38.).px(0.).help(l.settings())
+            settings.w(36.).px(0.).help(l.settings())
         };
         controls = controls.child(settings);
     }
@@ -1050,10 +1005,9 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
         .label(s.title().to_owned())
         .w(LEFT)
         .min_h(0.)
-        .pl(24.)
-        .pr(20.)
+        .px(EDGE)
         .pt(HEAD)
-        .pb(20.)
+        .pb(EDGE)
         .window_drag()
         .child(
             s.moon
@@ -1084,28 +1038,34 @@ fn copy_address(s: &State, address: String, look: Look, l: Locale) -> El {
             .role("button")
             .label(l.copy())
             .focusable(true)
-            .h(22.)
-            .px(6.)
-            .ml(-6.)
-            .gap(6.)
+            .h(24.)
+            .px(8.)
+            .ml(-8.)
+            .gap(8.)
             .center_y()
-            .radius(6.)
+            .radius(ROUND)
             .hover(look.fill)
             .press(look.edge)
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 tx.copy(address.clone());
                 s.copied = Some(Instant::now());
             })
-            .child(
-                text(words)
-                    .font(figures(TextStyle::new(12.5, 450.).lh(16.)))
-                    .color(color)
-                    .shrink()
-                    .truncate(),
-            )
+            .child(text(words).font(BODY).color(color).shrink().truncate())
             .child(icon(glyph, 13.).color(color)),
     )
 }
+
+/// The system's own font, or the toolkit's Inter where that could be anything.
+pub const FONTS: (&str, &str) = (
+    if cfg!(target_os = "macos") {
+        "system-ui"
+    } else if cfg!(windows) {
+        "Segoe UI Variable, Segoe UI"
+    } else {
+        "Inter"
+    },
+    "ui-monospace",
+);
 
 /// Keeps a hint's last word from standing alone. Call before anything is drawn.
 pub fn set_up_text() {

@@ -4,8 +4,8 @@ use crate::{
     i18n::current,
     icons,
     ui::{
-        button_with, code_card, detail, display, figures, long, meter, now_playing, picture, sky,
-        tile, Kind, Look, Moon, Pairing, Phase, State, SMALL_NAME,
+        button_with, code_card, detail, meter, now_playing, picture, sky, tile, Kind, Look, Moon,
+        Pairing, Phase, State, CARD_ROUND, DISPLAY, LABEL, NAME, PAD,
     },
     Command, Playing, TITLE,
 };
@@ -22,13 +22,12 @@ const MARGIN: f32 = 24.;
 const SKY: f32 = 104.;
 const MOON: f32 = 128.;
 const MOON_AT: (f32, f32) = (WIDTH - MOON + 14., 6.);
-const PAD: f32 = 12.;
-const GAP: f32 = 10.;
+const GAP: f32 = 12.;
 const BUTTONS: f32 = 28.;
 /// One thing playing gets a card; more get a row each.
-const CARD: f32 = 98.;
-const ROW: f32 = 46.;
-const CODE: f32 = 161.;
+const CARD: f32 = 96.;
+const ROW: f32 = 48.;
+const CODE: f32 = 154.;
 /// Rows beyond this only show in the window.
 const ROWS: usize = 4;
 
@@ -478,7 +477,7 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
         body = body.child(
             col()
                 .w_full()
-                .px(6.)
+                .px(PAD)
                 .children(rows.map(|row| playing(row, look, still))),
         );
     }
@@ -531,7 +530,7 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
 
     let card = col()
         .size(WIDTH, s.height())
-        .clip_rounded(14.)
+        .clip_rounded(CARD_ROUND)
         .fill(look.main)
         .child(header(p, look))
         .child(body.child(buttons));
@@ -549,32 +548,27 @@ fn header(p: &Panel, look: Look) -> El {
     let s = &p.summary;
     let (left, top) = MOON_AT;
     let centre = [(left + MOON / 2.) / WIDTH, (top + MOON / 2.) / SKY];
-    let font = if long(&s.title, 18) {
-        display(18., 22.)
-    } else {
-        display(21., 25.)
-    };
     row()
         .w_full()
         .h(SKY)
-        .pl(18.)
+        .pl(2. * PAD)
         .center_y()
         .child(sky(s.phase, centre, 220., look))
         .child(p.moon.view(s.phase, MOON, look, true).absolute(left, top))
         .child(
             col()
-                .w(190.)
-                .gap(2.)
+                .w(200.)
+                .gap(4.)
                 .child(
                     text(s.title.clone())
                         .role("heading")
-                        .font(font)
+                        .font(DISPLAY)
                         .color(look.ink)
                         .max_lines(2),
                 )
                 .child(
                     text(s.status.clone())
-                        .font(figures(rune::TextStyle::new(12.5, 500.).lh(16.)))
+                        .font(LABEL)
                         .color(s.color(look))
                         .max_lines(2),
                 ),
@@ -583,8 +577,8 @@ fn header(p: &Panel, look: Look) -> El {
 
 fn playing(item: &Row, look: Look, still: bool) -> El {
     let art = match &item.playing.art {
-        Some(art) => picture(art, 32., 6., look),
-        None => tile(&icons::MUSIC, 32., 6., look),
+        Some(art) => picture(art, 32., look),
+        None => tile(&icons::MUSIC, 32., look),
     };
     row().w_full().h(ROW).center_y().gap(12.).child(art).child(
         col()
@@ -593,14 +587,14 @@ fn playing(item: &Row, look: Look, still: bool) -> El {
             .min_w(0.)
             .child(
                 text(item.playing.title.clone())
-                    .font(SMALL_NAME)
+                    .font(NAME)
                     .color(look.ink)
                     .truncate(),
             )
             .child(
                 row()
                     .w_full()
-                    .gap(6.)
+                    .gap(8.)
                     .center_y()
                     .child(
                         detail(current().playing_on(&item.device), look.live)
@@ -615,6 +609,7 @@ fn playing(item: &Row, look: Look, still: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::FONTS;
 
     #[test]
     fn the_panel_opens_beside_its_icon_and_stays_on_screen() {
@@ -647,6 +642,7 @@ mod tests {
                         scale: 1.,
                     },
                 );
+                rt.update(|_, tx| tx.set_font_families(FONTS.0, FONTS.1));
                 for _ in 0..60 {
                     rt.frame(1. / 60.);
                 }
@@ -690,7 +686,11 @@ mod tests {
         let panel = sample(&name);
         let height = panel.summary.height();
         let size = (WIDTH + 2. * MARGIN, height + 2. * MARGIN);
-        App::new(rune::AppSpec::without_init(TITLE, size, draw))
+        let spec = rune::AppSpec {
+            families: FONTS,
+            ..rune::AppSpec::without_init(TITLE, size, draw)
+        };
+        App::new(spec)
             .with_state(panel)
             .args([
                 "--snap".into(),

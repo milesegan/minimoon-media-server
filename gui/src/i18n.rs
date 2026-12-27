@@ -152,7 +152,7 @@ impl Locale {
 
     pub fn cant_run_opener(self, opener: &str) -> String {
         match self {
-            Self::En => format!("Couldn't run {opener}."),
+            Self::En => format!("Couldn’t run {opener}."),
             Self::De => format!("{opener} konnte nicht ausgeführt werden."),
             Self::Es => format!("No se pudo ejecutar {opener}."),
             Self::Fr => format!("Impossible d’exécuter {opener}."),
@@ -162,7 +162,7 @@ impl Locale {
 
     pub fn cant_open_path(self, path: &str) -> String {
         match self {
-            Self::En => format!("Couldn't open {path}."),
+            Self::En => format!("Couldn’t open {path}."),
             Self::De => format!("{path} konnte nicht geöffnet werden."),
             Self::Es => format!("No se pudo abrir {path}."),
             Self::Fr => format!("Impossible d’ouvrir {path}."),
@@ -290,7 +290,7 @@ impl Locale {
 
     pub fn check_updates_failed(self, error: &dyn std::fmt::Display) -> String {
         match self {
-            Self::En => format!("Couldn't check for updates.\n\n{error}"),
+            Self::En => format!("Couldn’t check for updates.\n\n{error}"),
             Self::De => format!("Nach Updates konnte nicht gesucht werden.\n\n{error}"),
             Self::Es => format!("No se pudieron buscar actualizaciones.\n\n{error}"),
             Self::Fr => format!("Impossible de rechercher des mises à jour.\n\n{error}"),
@@ -322,7 +322,7 @@ impl Locale {
             ),
             (ErrorKind::AddrInUse, Self::De) => (
                 format!("Port {port} wird bereits verwendet"),
-                "Möglicherweise läuft MiniMoon Media Server bereits. Beende die andere Instanz oder die App, die diesen Port verwendet, und versuche es erneut.",
+                "Möglicherweise läuft MiniMoon Media Server bereits. Beenden Sie die andere Instanz oder die App, die diesen Port verwendet, und versuchen Sie es erneut.",
             ),
             (ErrorKind::AddrInUse, Self::Es) => (
                 format!("El puerto {port} ya está en uso"),
@@ -338,43 +338,43 @@ impl Locale {
             ),
             (ErrorKind::PermissionDenied, Self::En) => (
                 format!("Access to port {port} was denied"),
-                "Check that MiniMoon Media Server is allowed to listen on this port, or restart it with a different --port value.",
+                "This computer doesn’t let the app use that port. Check its security settings, then choose Try again.",
             ),
             (ErrorKind::PermissionDenied, Self::De) => (
                 format!("Zugriff auf Port {port} verweigert"),
-                "Prüfe die Berechtigungen oder starte den Server mit einem anderen Wert für --port neu.",
+                "Dieser Computer lässt die App diesen Port nicht verwenden. Prüfen Sie die Sicherheitseinstellungen und wählen Sie dann „Erneut versuchen“.",
             ),
             (ErrorKind::PermissionDenied, Self::Es) => (
                 format!("Acceso denegado al puerto {port}"),
-                "Comprueba los permisos o reinicia el servidor con otro valor de --port.",
+                "Este ordenador no permite que la app use ese puerto. Comprueba los ajustes de seguridad y elige Volver a intentarlo.",
             ),
             (ErrorKind::PermissionDenied, Self::Fr) => (
                 format!("Accès au port {port} refusé"),
-                "Vérifiez les autorisations ou redémarrez le serveur avec une autre valeur pour --port.",
+                "Cet ordinateur ne permet pas à l’app d’utiliser ce port. Vérifiez les réglages de sécurité, puis choisissez Réessayer.",
             ),
             (ErrorKind::PermissionDenied, Self::Ja) => (
                 format!("ポート {port} へのアクセスが拒否されました"),
-                "権限を確認するか、--port に別の値を指定してサーバーを再起動してください。",
+                "このコンピュータでは、アプリがこのポートを使用できません。セキュリティ設定を確認してから「再試行」を選んでください。",
             ),
             (_, Self::En) => (
                 format!("Can’t open port {port}"),
-                "Check your network settings and try again. Expand the details to see the system error.",
+                "Check your network settings, then choose Try again. The details show the system error.",
             ),
             (_, Self::De) => (
                 format!("Port {port} kann nicht geöffnet werden"),
-                "Prüfe die Netzwerkeinstellungen und versuche es erneut. Die Details zeigen den Systemfehler.",
+                "Prüfen Sie die Netzwerkeinstellungen und wählen Sie dann „Erneut versuchen“. Die Details zeigen den Systemfehler.",
             ),
             (_, Self::Es) => (
                 format!("No se puede abrir el puerto {port}"),
-                "Comprueba la configuración de red e inténtalo de nuevo. Consulta los detalles del error.",
+                "Comprueba los ajustes de red y elige Volver a intentarlo. Los detalles muestran el error del sistema.",
             ),
             (_, Self::Fr) => (
                 format!("Impossible d’ouvrir le port {port}"),
-                "Vérifiez les réglages réseau et réessayez. Affichez les détails pour consulter l’erreur système.",
+                "Vérifiez les réglages réseau, puis choisissez Réessayer. Les détails indiquent l’erreur système.",
             ),
             (_, Self::Ja) => (
                 format!("ポート {port} を開けません"),
-                "ネットワーク設定を確認し、再試行してください。詳細でシステムエラーを確認できます。",
+                "ネットワーク設定を確認してから「再試行」を選んでください。システムエラーは技術情報に表示されます。",
             ),
         }
     }
@@ -457,7 +457,7 @@ words! {
     disconnect_ok: "Disconnect", "Trennen", "Desconectar", "Déconnecter", "接続を解除";
     disconnect: "Disconnect…", "Trennen …", "Desconectar…", "Déconnecter…", "接続を解除…";
     ask_code: "Ask new devices for a code", "Code von neuen Geräten verlangen", "Pedir un código a los nuevos", "Demander un code aux nouveaux", "新しいデバイスにコードを要求";
-    code_shown_here: "You’ll see it in this window.", "Er erscheint in diesem Fenster.", "Aparecerá en esta ventana.", "Il s’affiche dans cette fenêtre.", "このウインドウに表示されます。";
+    code_shown_here: "You’ll see it in this window.", "Er erscheint in diesem Fenster.", "Aparecerá en esta ventana.", "Il s’affiche dans cette fenêtre.", "ウインドウに表示されます。";
     anyone_connects: "Anyone here can connect.", "Jeder hier kann sich verbinden.", "Cualquiera aquí puede conectarse.", "Tout le monde ici peut se connecter.", "誰でも接続できます。";
     step_open: "Open MiniMoon or Matinee", "MiniMoon oder Matinee öffnen", "Abre MiniMoon o Matinee", "Ouvrez MiniMoon ou Matinee", "MiniMoonかMatineeを開く";
     step_open_hint: "On a device on this network.", "Auf einem Gerät in diesem Netzwerk.", "En un dispositivo de esta red.", "Sur un appareil de ce réseau.", "このネットワーク上のデバイスで。";
@@ -476,14 +476,14 @@ words! {
     music: "Music", "Musik", "Música", "Musique", "ミュージック";
     share: "Share", "Freigeben", "Compartir", "Partager", "共有";
     another_folder: "Another folder", "Anderer Ordner", "Otra carpeta", "Un autre dossier", "別のフォルダ";
-    another_folder_hint: "Choose it, or drop it in this window.", "Auswählen oder in dieses Fenster ziehen.", "Elígela o suéltala en esta ventana.", "Choisissez-le ou déposez-le ici.", "選択するか、ここにドロップします。";
+    another_folder_hint: "Choose it, or drop it in this window.", "Auswählen oder hierher ziehen.", "Elígela o suéltala en esta ventana.", "Choisissez-le ou déposez-le ici.", "選択するか、ここにドロップします。";
     choose: "Choose…", "Auswählen …", "Elegir…", "Choisir…", "選択…";
     files_stay_here: "Your files stay on this computer.", "Ihre Dateien bleiben auf diesem Computer.", "Tus archivos se quedan en este ordenador.", "Vos fichiers restent sur cet ordinateur.", "ファイルはこのコンピュータに残ります。";
     who_connects: "Who can connect?", "Wer darf sich verbinden?", "¿Quién puede conectarse?", "Qui peut se connecter ?", "接続できるデバイス";
     anyone: "Anyone on this network", "Jeder in diesem Netzwerk", "Cualquiera en esta red", "Tout le monde sur ce réseau", "このネットワークの全員";
     anyone_hint: "Devices connect without a code.", "Geräte verbinden sich ohne Code.", "Los dispositivos se conectan sin código.", "Les appareils se connectent sans code.", "コードなしで接続できます。";
     approved: "Only devices I approve", "Nur zugelassene Geräte", "Solo los que apruebe", "Seulement ceux que j’approuve", "許可したデバイスのみ";
-    approved_hint: "Each enters a code once.", "Jedes gibt einmal einen Code ein.", "Cada uno introduce un código una vez.", "Chacun saisit un code une fois.", "最初に一度だけコードを入力します。";
+    approved_hint: "Each enters a code once.", "Jedes gibt einmal einen Code ein.", "Cada uno introduce un código una vez.", "Chacun saisit un code une fois.", "コードを一度だけ入力します。";
     change_any_time: "You can change this at any time.", "Sie können dies jederzeit ändern.", "Puedes cambiarlo cuando quieras.", "Modifiable à tout moment.", "いつでも変更できます。";
     name: "Name", "Name", "Nombre", "Nom", "名前";
     name_hint: "Devices see this name.", "Geräte sehen diesen Namen.", "Los dispositivos ven este nombre.", "Les appareils voient ce nom.", "デバイスに表示される名前です。";
@@ -498,13 +498,13 @@ words! {
     something_wrong: "Something’s missing or wrong", "Etwas fehlt oder stimmt nicht", "Falta algo o está mal", "Il manque quelque chose", "不足や間違いがある";
     something_wrong_hint: "Look for new files, or read every file again to fix titles and covers.", "Nach neuen Dateien suchen oder alle neu einlesen, um Titel und Cover zu korrigieren.", "Busca archivos nuevos o vuelve a leerlos todos para corregir títulos y carátulas.", "Cherchez les nouveaux fichiers ou relisez tout pour corriger titres et pochettes.", "新しいファイルを探すか、すべて読み直してタイトルとカバーを修正します。";
     look_for_new: "Look for new", "Neue suchen", "Buscar nuevos", "Nouveaux", "新規を検索";
-    read_all: "Read all again", "Alle neu einlesen", "Leer todos", "Tout relire", "すべて再読込";
+    read_all: "Read all again", "Neu einlesen", "Leer todos", "Tout relire", "すべて再読込";
     not_running: "Not running", "Läuft nicht", "No está en marcha", "Arrêté", "停止しています";
     nothing_shared: "Nothing shared yet", "Noch nichts freigegeben", "Aún no compartes nada", "Rien n’est partagé", "まだ何も共有していません";
     paused_status: "Paused. Devices can’t play until you resume.", "Pausiert. Geräte können erst wieder abspielen, wenn Sie fortsetzen.", "En pausa. Los dispositivos no pueden reproducir hasta que reanudes.", "En pause. Reprenez pour que les appareils puissent lire.", "一時停止中。再開するまで再生できません。";
     sharing_status: "Sharing on this network", "Freigabe in diesem Netzwerk", "Compartiendo en esta red", "Partage sur ce réseau", "このネットワークで共有中";
     pause: "Pause", "Pausieren", "Pausar", "Pause", "一時停止";
-    enter_code: "Enter this code on that device.", "Code auf dem Gerät eingeben.", "Introduce este código en ese dispositivo.", "Saisissez ce code sur cet appareil.", "このコードをデバイスに入力します。";
+    enter_code: "Enter this code on that device.", "Code auf dem Gerät eingeben.", "Introduce allí este código.", "Saisissez ce code sur cet appareil.", "このコードをデバイスに入力します。";
     resume: "Resume", "Fortsetzen", "Reanudar", "Reprendre", "再開";
     open_window: "Open window", "Fenster öffnen", "Abrir ventana", "Ouvrir la fenêtre", "ウインドウを開く";
     quit: "Quit", "Beenden", "Salir", "Quitter", "終了";

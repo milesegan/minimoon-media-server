@@ -31,7 +31,7 @@ fn sample() -> (State, mpsc::UnboundedReceiver<Command>) {
 
 fn window(state: State, size: (f32, f32)) -> Runtime<State> {
     set_up_text();
-    Runtime::new(
+    let mut rt = Runtime::new(
         state,
         view,
         size,
@@ -39,7 +39,9 @@ fn window(state: State, size: (f32, f32)) -> Runtime<State> {
             system_dark: false,
             scale: 1.,
         },
-    )
+    );
+    rt.update(|_, tx| tx.set_font_families(FONTS.0, FONTS.1));
+    rt
 }
 
 fn settle(rt: &mut Runtime<State>) {
@@ -912,13 +914,13 @@ fn controls(scene: &str) -> &'static [&'static str] {
             "reindex",
             "data",
         ],
-        "failed" => &["retry", "other-port", "copy-details", "data"],
+        "failed" | "denied" => &["retry", "other-port", "copy-details", "data"],
         "running" => &["retry", "copy-details", "data"],
         _ => &["pause", "settings", "add", "connect", "pairing"],
     }
 }
 
-const SCENES: [&str; 17] = [
+const SCENES: [&str; 18] = [
     "sharing",
     "first",
     "connect",
@@ -930,6 +932,7 @@ const SCENES: [&str; 17] = [
     "disconnect",
     "settings",
     "failed",
+    "denied",
     "running",
     "many",
     "long",
@@ -1034,6 +1037,16 @@ pub fn scene(name: &str) -> State {
             state.name = TextEdit::new("Living Room");
         }
         "failed" => state.failure = Some(port_taken(false)),
+        "denied" => {
+            let kind = std::io::ErrorKind::PermissionDenied;
+            state.failure = Some(Failure {
+                other_port: Some(41326),
+                ..Failure::from(
+                    anyhow::Error::new(std::io::Error::from(kind))
+                        .context(BindError { port: 41325, kind }),
+                )
+            })
+        }
         "running" => state.failure = Some(port_taken(true)),
         "many" => {
             v.folders.extend(
@@ -1101,11 +1114,10 @@ fn snapshot() {
     let dark = std::env::var_os("MINIMOON_SNAP_DARK").is_some();
     let height = if name == "many" { TALLEST } else { HEIGHT };
     let theme = if dark { "dark" } else { "light" };
-    rune::App::new(rune::AppSpec::without_init(
-        TITLE,
-        (WIDTH, height),
-        if dark { night } else { day },
-    ))
+    rune::App::new(rune::AppSpec {
+        families: FONTS,
+        ..rune::AppSpec::without_init(TITLE, (WIDTH, height), if dark { night } else { day })
+    })
     .with_state(scene(&name))
     .chrome(CHROME)
     .args([

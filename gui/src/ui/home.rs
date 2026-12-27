@@ -136,10 +136,10 @@ fn progress(f: &SharedFolderStatus) -> Option<(usize, usize)> {
 /// `asleep` their colour fades, as slowly as the moon turns.
 fn fan(covers: &[Cover], many: bool, asleep: bool, look: Look) -> El {
     // The left, top and size of each, front to back.
-    let (places, width, radius) = if many {
-        ([(0., 0., 40.), (10., 2., 36.), (20., 5., 30.)], 52., 6.)
+    let (places, width) = if many {
+        ([(0., 0., 40.), (10., 2., 36.), (20., 5., 30.)], 52.)
     } else {
-        ([(0., 0., 72.), (20., 4., 64.), (38., 9., 54.)], 92., 7.)
+        ([(0., 0., 72.), (20., 4., 64.), (38., 9., 54.)], 92.)
     };
     let mut fan = el().size(width, places[0].2).a11y_hidden();
     for (n, (cover, (left, top, size))) in covers.iter().zip(places).enumerate().rev() {
@@ -147,14 +147,14 @@ fn fan(covers: &[Cover], many: bool, asleep: bool, look: Look) -> El {
             .key("awake")
             .absolute(0., 0.)
             .size(size, size)
-            .clip_rounded(radius)
+            .clip_rounded(ROUND)
             .pixels_fit(&cover.awake, SurfaceFit::Fill)
             .border(1., look.rim())
             .opacity(if asleep { 0. } else { 1. })
             .motion(moon::DRIFT)
             .frame_motion(rune::Anim::INSTANT);
         fan = fan.child(
-            picture(&cover.asleep, size, radius, look)
+            picture(&cover.asleep, size, look)
                 .key(format!("cover-{n}"))
                 .child(color)
                 .absolute(left, top)
@@ -180,7 +180,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
             _ => &icons::FOLDER,
         };
         let (width, size) = if many { (52., 40.) } else { (92., 72.) };
-        el().size(width, size).child(tile(glyph, size, 7., look))
+        el().size(width, size).child(tile(glyph, size, look))
     } else {
         fan(covers, many, asleep, look)
     };
@@ -190,11 +190,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
 
     let mut second = text(status.clone())
         .key(format!("status-{id}"))
-        .font(figures(if many {
-            DETAIL
-        } else {
-            TextStyle::new(12.5, 400.).lh(18.)
-        }))
+        .font(if prog.is_some() { figures(BODY) } else { BODY })
         .color(if warn { look.warn } else { look.dim })
         .help_when_truncated(status.clone());
     second = if many {
@@ -226,12 +222,11 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
                 look.ink
             })
             .help_when_truncated(name.clone());
+        let title = title.font(NAME);
         if many {
-            title.font(NAME).truncate()
+            title.truncate()
         } else {
-            title
-                .font(TextStyle::new(15.5, 620.).tracking(-0.2).lh(20.))
-                .max_lines(2)
+            title.max_lines(2)
         }
     };
     let mut words = col()
@@ -247,25 +242,25 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
             row()
                 .w_full()
                 .max_w(170.)
-                .h(3.)
-                .mt(if many { 3. } else { 6. })
-                .clip_rounded(1.5)
+                .h(4.)
+                .mt(if many { 4. } else { 8. })
+                .clip_rounded(2.)
                 .fill(look.edge)
                 .role("progressbar")
                 .label(status)
-                .child(el().grow(share).h(3.).radius(1.5).fill(look.accent))
+                .child(el().grow(share).h(4.).radius(2.).fill(look.accent))
                 .child(el().grow(1. - share)),
         );
     }
 
     row()
         .key(id.to_string())
-        .h(if many { 56. } else { 94. })
-        .mx(8.)
-        .pl(12.)
+        .h(if many { 56. } else { 96. })
+        .mx(INSET)
+        .pl(PAD)
         .pr(4.)
-        .radius(9.)
-        .gap(if many { 12. } else { 14. })
+        .radius(ROUND)
+        .gap(12.)
         .center_y()
         .hover(look.fill)
         .child(leading.help(place(&f.path)))
@@ -298,24 +293,18 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
 
 /// A folder's name while it's being changed. Return, or leaving it, keeps the new name.
 fn rename(s: &State, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
-    pages::field(look)
-        .w_full()
-        .h(28.)
-        .ml(-8.)
-        .mb(2.)
-        .px(8.)
-        .child(
-            text_input(&s.folder_name, TextStyle::new(14.5, 600.))
-                .key("folder-name")
-                .label(l.rename_title(&f.name))
-                .w_full()
-                .color(look.ink)
-                .select_all_on_focus(true)
-                .on_edit(|s: &mut State| &mut s.folder_name)
-                .on_submit(|s: &mut State, _: &mut Tx| s.save_folder_name())
-                .on_focus_lost(|s: &mut State, _: &mut Tx| s.save_folder_name())
-                .on_escape(|s: &mut State, _: &mut Tx| s.rename = None),
-        )
+    pages::field(look).w_full().ml(-8.).mb(4.).child(
+        text_input(&s.folder_name, NAME)
+            .key("folder-name")
+            .label(l.rename_title(&f.name))
+            .w_full()
+            .color(look.ink)
+            .select_all_on_focus(true)
+            .on_edit(|s: &mut State| &mut s.folder_name)
+            .on_submit(|s: &mut State, _: &mut Tx| s.save_folder_name())
+            .on_focus_lost(|s: &mut State, _: &mut Tx| s.save_folder_name())
+            .on_escape(|s: &mut State, _: &mut Tx| s.rename = None),
+    )
 }
 
 /// The place an added folder will take.
@@ -325,12 +314,12 @@ fn add_here(look: Look, l: Locale) -> El {
         .role("button")
         .label(l.add_folder())
         .focusable(true)
-        .h(94.)
-        .mx(8.)
-        .pl(12.)
-        .pr(4.)
-        .gap(34.)
-        .radius(9.)
+        .h(96.)
+        .mx(INSET)
+        .px(PAD)
+        // To where the other folders' names start.
+        .gap(32.)
+        .radius(ROUND)
         .center_y()
         .hover(look.fill)
         .on_press(|_: &mut State, tx: &mut Tx| add_folder(tx))
@@ -338,7 +327,7 @@ fn add_here(look: Look, l: Locale) -> El {
             row()
                 .size(72., 72.)
                 .center()
-                .radius(7.)
+                .radius(ROUND)
                 .border(1.5, look.edge)
                 .border_dash(4., 4.)
                 .child(icon(&icons::PLUS, 18.).color(look.dim)),
@@ -348,18 +337,8 @@ fn add_here(look: Look, l: Locale) -> El {
                 .grow(1.)
                 .shrink()
                 .min_w(0.)
-                .child(
-                    text(l.drop_here())
-                        .font(TextStyle::new(14., 560.).tracking(-0.1).lh(20.))
-                        .color(look.ink2)
-                        .wrap(),
-                )
-                .child(
-                    text(l.or_choose())
-                        .font(TextStyle::new(12.5, 400.).lh(18.))
-                        .color(look.dim)
-                        .truncate(),
-                ),
+                .child(text(l.drop_here()).font(NAME).color(look.ink2).wrap())
+                .child(text(l.or_choose()).font(BODY).color(look.dim).truncate()),
         )
 }
 
@@ -428,11 +407,11 @@ fn device_row(
     still: bool,
 ) -> El {
     let leading = match playing.and_then(|p| p.art.as_ref()) {
-        Some(art) => picture(art, 32., 6., look),
+        Some(art) => picture(art, 32., look),
         None => row()
             .size(32., 32.)
             .center()
-            .radius(8.)
+            .radius(ROUND)
             .fill(look.fill)
             .a11y_hidden()
             .child(icon(glyph, 19.).color(look.ink2)),
@@ -442,7 +421,7 @@ fn device_row(
     } else {
         look.dim
     };
-    let mut second = row().w_full().center_y().gap(6.).child(
+    let mut second = row().w_full().center_y().gap(8.).child(
         detail(detail_line.clone(), ink)
             .shrink()
             .truncate()
@@ -452,11 +431,11 @@ fn device_row(
         second = second.child(meter(ink, still));
     }
     row()
-        .h(54.)
-        .mx(8.)
-        .pl(12.)
+        .h(56.)
+        .mx(INSET)
+        .pl(PAD)
         .pr(4.)
-        .radius(9.)
+        .radius(ROUND)
         .center_y()
         .gap(12.)
         .hover(look.fill)
@@ -468,7 +447,7 @@ fn device_row(
                 .min_w(0.)
                 .child(
                     text(name.clone())
-                        .font(SMALL_NAME)
+                        .font(NAME)
                         .color(look.ink)
                         .truncate()
                         .help_when_truncated(name),
@@ -507,7 +486,7 @@ fn paired(
     };
     let el = match playing {
         Some(p) if staged => {
-            let more = menu(look.on_stage()).mr(-6.);
+            let more = menu(look.on_stage()).mr(-8.);
             stage(&p.title, &d.client_name, p, look, Some(more))
         }
         _ => device_row(
@@ -528,7 +507,7 @@ fn paired(
 
 fn stage(title: &str, device: &str, p: &Playing, look: Look, more: Option<El>) -> El {
     now_playing(title, device, p.art.as_ref(), look, more)
-        .mx(12.)
+        .mx(INSET)
         .mb(8.)
 }
 
@@ -581,8 +560,8 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
         let dismiss = |s: &mut State, id: &str| s.dismiss_code(id);
         bay = bay.child(
             code_card(code, &s.pairings[1..], 2, "dismiss", look, dismiss)
-                .mx(8.)
-                .mt(8.)
+                .mx(INSET)
+                .mt(INSET)
                 .mb(4.),
         );
     } else {
@@ -609,11 +588,11 @@ fn disconnect(s: &State, v: &Snapshot, d: &PairedDevice, look: Look, l: Locale) 
         .key(format!("leaving-{id}"))
         .role("alertdialog")
         .label(title.clone())
-        .mx(12.)
+        .mx(INSET)
         .mb(8.)
-        .px(12.)
-        .py(12.)
-        .radius(10.)
+        .px(PAD)
+        .py(PAD)
+        .radius(CARD_ROUND)
         .fill(look.fill)
         .border(1., look.edge)
         .on_escape(|s: &mut State, _: &mut Tx| s.disconnecting = None)
@@ -621,7 +600,7 @@ fn disconnect(s: &State, v: &Snapshot, d: &PairedDevice, look: Look, l: Locale) 
         .child(
             row()
                 .w_full()
-                .mt(10.)
+                .mt(12.)
                 .gap(8.)
                 .child(
                     button("cancel", l.cancel(), Kind::Raised, look, |s, _| {
@@ -645,12 +624,11 @@ fn disconnect(s: &State, v: &Snapshot, d: &PairedDevice, look: Look, l: Locale) 
 
 fn ask_code_row(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
     let on = v.pairing;
-    let mut words = col().grow(1.).shrink().min_w(0.).child(
-        text(l.ask_code())
-            .font(TextStyle::new(12.5, 600.).lh(17.))
-            .color(look.ink)
-            .wrap(),
-    );
+    let mut words = col()
+        .grow(1.)
+        .shrink()
+        .min_w(0.)
+        .child(text(l.ask_code()).font(NAME).color(look.ink).wrap());
     // With a code in view there's no need to say where it will be.
     if s.pairings.is_empty() {
         let hint = if on {
@@ -662,8 +640,7 @@ fn ask_code_row(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
     }
     row()
         .mx(EDGE)
-        .pt(11.)
-        .pb(14.)
+        .py(PAD)
         .center_y()
         .gap(12.)
         .border_sides([1., 0., 0., 0.], look.line)
@@ -693,34 +670,29 @@ pub fn copy_button(s: &State, key: &str, what: String, look: Look, l: Locale) ->
 }
 
 /// A numbered step.
-pub fn step(n: usize, title: String, hint: &str, font: TextStyle, look: Look) -> El {
+pub fn step(n: usize, title: String, hint: &str, look: Look) -> El {
     row()
         .w_full()
         .px(EDGE)
-        .py(if font == NAME { 11. } else { 9. })
+        .py(PAD)
         .items_start()
-        .gap(13.)
+        .gap(12.)
         .child(
             row()
                 .size(24., 24.)
-                .mt(1.)
                 .radius(12.)
                 .center()
                 .fill(look.fill)
-                .child(
-                    text(n.to_string())
-                        .font(figures(TextStyle::new(12., 650.).lh(16.)))
-                        .color(look.ink2),
-                ),
+                .child(text(n.to_string()).font(LABEL).color(look.ink2)),
         )
-        .child(lines_in(font, title, hint, look))
+        .child(lines(title, hint, look))
 }
 
 /// The address, to read or to copy.
 pub fn address_line(s: &State, address: String, look: Look, l: Locale) -> El {
     row()
         .w_full()
-        .mt(6.)
+        .mt(8.)
         .center_y()
         .gap(8.)
         .child(
@@ -728,7 +700,7 @@ pub fn address_line(s: &State, address: String, look: Look, l: Locale) -> El {
                 .key("address")
                 .grow(1.)
                 .shrink()
-                .font(figures(TextStyle::new(13., 600.).lh(18.)))
+                .font(NAME)
                 .color(look.ink)
                 .selectable(true),
         )
@@ -751,7 +723,7 @@ fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
     } else {
         (l.step_play(), l.step_play_hint())
     };
-    let step = |n, title: String, hint| step(n, title, hint, SMALL_NAME, look);
+    let step = |n, title: String, hint| step(n, title, hint, look);
     let mut section = side_section(l.connect_device(), look)
         .key("connect-panel")
         .child(title)
@@ -767,8 +739,7 @@ fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
         section = section.child(spacer()).child(
             col()
                 .mx(EDGE)
-                .pt(12.)
-                .pb(14.)
+                .py(PAD)
                 .border_sides([1., 0., 0., 0.], look.line)
                 .child(detail(l.type_this(), look.dim).wrap())
                 .child(address_line(s, address, look, l)),
@@ -798,7 +769,7 @@ fn files(v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
             .border_sides([1., 0., 0., 0.], look.line)
             .child(
                 text(name.to_owned())
-                    .font(TextStyle::new(13., 600.).lh(18.))
+                    .font(NAME)
                     .color(look.ink)
                     .wrap_anywhere(),
             )
@@ -815,8 +786,8 @@ fn files(v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
         .key("files")
         .w_full()
         .child(heading(l.couldnt_read(f.unreadable + f.scan_errors.len()), look).wrap())
-        .child(detail(l.rest_is_shared(&f.name), look.ink2).wrap().mt(2.))
-        .child(middle("file-list", list).mt(10.).mb(14.).max_h(260.))
+        .child(detail(l.rest_is_shared(&f.name), look.ink2).wrap().mt(4.))
+        .child(middle("file-list", list).mt(12.).mb(12.).max_h(260.))
         .child(
             row()
                 .w_full()
