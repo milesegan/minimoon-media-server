@@ -19,7 +19,7 @@ use minimoon_media_server::{
 };
 use rune::{
     login_item::{self, LoginItemOptions, LoginItemStatus},
-    App, AppHandle, AppSpec, Pixels,
+    App, AppHandle, AppSpec, MenuItem, Pixels,
 };
 use std::{
     collections::HashMap,
@@ -280,7 +280,7 @@ async fn serve(
     mut commands: mpsc::UnboundedReceiver<Command>,
 ) -> Exit {
     if !cfg!(debug_assertions) {
-        updates::check(ui.clone(), false);
+        updates::check(ui.clone());
     }
     let mut server: Option<MediaServer> = None;
     let mut covers = Covers::default();
@@ -336,7 +336,7 @@ async fn serve(
                 break Exit::Restart;
             }
             Some(Command::Check) => {
-                updates::check(ui.clone(), true);
+                updates::check(ui.clone());
                 continue;
             }
             Some(Command::Open(path)) => Some(reveal(&path).map(|()| Done::Nothing)),
@@ -659,6 +659,12 @@ fn main() -> Result<()> {
             s.window_opened(window);
         });
     });
+    // Elsewhere there's no app menu, only the icon's.
+    if cfg!(target_os = "macos") {
+        app = app.menu_item(MenuItem::new(tray::updates_item(), |s: &mut State, _| {
+            s.check_from_menu()
+        }));
+    }
     match Background::new(&mut app) {
         Ok(background) => {
             // Linux finds out later whether anything shows the icon.

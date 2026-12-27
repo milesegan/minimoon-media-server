@@ -75,16 +75,17 @@ async fn available() -> Result<Option<Offer>> {
     Ok(Some(Offer { version, phase }))
 }
 
-pub fn check(ui: AppHandle<State>, manual: bool) {
+pub fn check(ui: AppHandle<State>) {
     tokio::spawn(async move {
         let result = available().await;
         ui.update(move |s, _| {
             s.checking = false;
+            let asked = std::mem::take(&mut s.asked);
             s.update = None;
             match result {
                 Ok(Some(version)) => s.update = Some(version),
-                Ok(None) if manual => s.message = Some(current().up_to_date().into()),
-                Err(e) if manual => s.error = Some(current().check_updates_failed(&e)),
+                Ok(None) if asked => s.message = Some(current().up_to_date().into()),
+                Err(e) if asked => s.error = Some(current().check_updates_failed(&e)),
                 _ => {}
             }
         });

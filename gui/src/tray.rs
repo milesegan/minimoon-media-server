@@ -197,6 +197,11 @@ pub struct Background {
     closed_at: Option<Instant>,
 }
 
+/// The words for checking from a menu, which leads to the window.
+pub fn updates_item() -> String {
+    format!("{}…", current().check_for_updates())
+}
+
 fn menu(paused: Option<bool>) -> Vec<TrayItem> {
     let l = current();
     let mut items = vec![TrayItem::action("open", l.open_window())];
@@ -211,6 +216,7 @@ fn menu(paused: Option<bool>) -> Vec<TrayItem> {
         ));
     }
     items.push(TrayItem::Separator);
+    items.push(TrayItem::action("updates", updates_item()));
     items.push(TrayItem::action("quit", l.quit()));
     items
 }
@@ -260,6 +266,7 @@ impl Background {
                     s.open_window();
                 }),
                 "pause" => handle.update(|s, _| s.send(Command::Pause(!s.paused()))),
+                "updates" => handle.update(|s, _| s.check_from_menu()),
                 "quit" => handle.quit(),
                 _ => {}
             },

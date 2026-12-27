@@ -100,6 +100,8 @@ pub struct State {
     height_limit: f32,
     pub update: Option<crate::updates::Offer>,
     pub checking: bool,
+    /// Someone asked for the check that's running, so it says what it found.
+    pub asked: bool,
     /// What the server hasn't finished, oldest first.
     pending: VecDeque<Command>,
     native_menus: bool,
@@ -142,6 +144,7 @@ impl State {
             height_limit: 740.,
             update: None,
             checking: !cfg!(debug_assertions),
+            asked: false,
             pending: VecDeque::new(),
             native_menus: rune::popup_menu_supported(),
             menu: None,
@@ -387,6 +390,32 @@ impl State {
         } else {
             self.send(Command::Rename(id, name.to_owned()));
         }
+    }
+
+    /// Looks for a newer version, unless one is already installing.
+    fn check_for_updates(&mut self) {
+        if self.update.as_ref().is_some_and(|offer| offer.busy()) {
+            return;
+        }
+        if !self.checking && self.commands.send(Command::Check).is_err() {
+            return;
+        }
+        self.checking = true;
+        self.asked = true;
+        self.error = None;
+        self.message = None;
+    }
+
+    /// Checks from a menu, and opens the window where the answer shows.
+    pub fn check_from_menu(&mut self) {
+        // It may be open behind other apps.
+        self.open_window();
+        // A code that's waiting stays on screen, and so does the first launch.
+        let sharing = self.server().is_some_and(|v| !v.folders.is_empty());
+        if sharing && self.failure.is_none() && self.code().is_none() && !self.settings_open {
+            self.open_settings();
+        }
+        self.check_for_updates();
     }
 
     fn open_settings(&mut self) {

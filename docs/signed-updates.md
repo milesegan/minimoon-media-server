@@ -48,7 +48,7 @@ each raw key file.
 ## Platform details
 
 - **macOS** verifies the code signature and bundle identifier before replacing
-  the entire notarized universal app.
+  the entire notarized app.
 - **Windows** replaces the per-user executable and updates the matching NSIS
   uninstall entry. The updater does not request administrator rights.
 - **Linux** has no automated release job. For a user-owned install, set

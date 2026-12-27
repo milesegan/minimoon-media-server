@@ -18,7 +18,7 @@ computer, and the server never writes to them.
 ## Desktop app
 
 1. **Install and open MiniMoon Media Server.** On macOS, open the DMG and drag the
-   app to Applications. The same download works on Apple silicon and Intel Macs.
+   app to Applications. It needs a Mac with Apple silicon.
    On 64-bit Windows, run the setup executable.
 2. **Choose what to share.** The app offers your own music and video folders. You
    can also choose another folder or drop one in the window. Once the first scan
@@ -46,7 +46,8 @@ If another app uses the server's port, the app offers a free one and remembers i
 
 ### Updates
 
-The app checks for updates at launch. You can also select **Check for updates**.
+The app checks for updates at launch. You can also select **Check for updates**
+in **Settings**, in the icon's menu or, on macOS, in the app's menu.
 Starting with v1.0.8, select **Install update** to verify and install a signed
 update, then **Restart now** once playback stops.
 

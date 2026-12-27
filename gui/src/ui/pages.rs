@@ -194,14 +194,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
                 },
                 Kind::Raised,
                 look,
-                |s, _| {
-                    let busy = s.update.as_ref().is_some_and(|offer| offer.busy());
-                    if !busy && !s.checking && s.commands.send(Command::Check).is_ok() {
-                        s.checking = true;
-                        s.error = None;
-                        s.message = None;
-                    }
-                },
+                |s, _| s.check_for_updates(),
             )
             .disabled(s.checking),
         );

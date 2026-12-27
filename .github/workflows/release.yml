@@ -33,14 +33,12 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
           cargo test --workspace --locked --all-targets --all-features
 
-      - name: Build universal macOS app
+      - name: Build macOS app
         if: runner.os == 'macOS'
         run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
           extra=()
           if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then extra=(--features self-update); fi
-          cargo build --locked -p minimoon-media-server-gui --release "${extra[@]}" \
-            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          cargo build --locked -p minimoon-media-server-gui --release "${extra[@]}"
           app="target/dmg/MiniMoon Media Server.app"
           mkdir -p "$app/Contents/"{MacOS,Resources}
           cp gui/icons/{icon.icns,Assets.car} "$app/Contents/Resources/"
@@ -48,9 +46,8 @@ jobs:
           plutil -insert CFBundleVersion -string "$VERSION" "$app/Contents/Info.plist"
           plutil -insert CFBundleShortVersionString -string "$VERSION" "$app/Contents/Info.plist"
           exe=minimoon-media-server-gui
-          lipo -create target/{aarch64,x86_64}-apple-darwin/release/"$exe" -output "$app/Contents/MacOS/$exe"
+          cp "target/release/$exe" "$app/Contents/MacOS/"
           lipo "$app/Contents/MacOS/$exe" -verify_arch arm64
-          lipo "$app/Contents/MacOS/$exe" -verify_arch x86_64
           ln -s /Applications target/dmg/Applications
       - uses: apple-actions/import-codesign-certs@v3
         if: runner.os == 'macOS'
@@ -80,7 +77,7 @@ jobs:
           codesign --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
           notarize "$dmg" "$dmg"
           if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then
-            COPYFILE_DISABLE=1 tar -czf "target/MiniMoon-Media-Server-$VERSION-universal-apple-darwin.tar.gz" \
+            COPYFILE_DISABLE=1 tar -czf "target/MiniMoon-Media-Server-$VERSION-aarch64-apple-darwin.tar.gz" \
               -C target/dmg "MiniMoon Media Server.app"
           fi
 
@@ -134,7 +131,7 @@ jobs:
           unset SIGNING_KEY
           printf %s "$MINIMOON_UPDATE_PUBLIC_KEY" | base64 --decode > "$keys/public"
           test "$(wc -c < "$keys/public")" -eq 32
-          for platform in universal-apple-darwin x86_64-pc-windows-msvc; do
+          for platform in aarch64-apple-darwin x86_64-pc-windows-msvc; do
             archive="assets/MiniMoon-Media-Server-${GITHUB_REF_NAME#v}-$platform.tar.gz"
             zipsign sign tar "$archive" "$keys/private"
             zipsign verify tar "$archive" "$keys/public"
@@ -149,11 +146,11 @@ jobs:
             [[ "$draft" == true ]] || exit 0
           else
             gh release create "$tag" --verify-tag --draft --title "MiniMoon Media Server $tag" \
-              --notes "On macOS, open the DMG and drag MiniMoon Media Server to Applications. On Windows, run the setup executable."
+              --notes "On a Mac with Apple silicon, open the DMG and drag MiniMoon Media Server to Applications. On Windows, run the setup executable."
           fi
           files=(assets/MiniMoon-Media-Server.dmg assets/MiniMoon-Media-Server-setup.exe)
           if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then
-            files+=("assets/MiniMoon-Media-Server-${tag#v}-universal-apple-darwin.tar.gz"
+            files+=("assets/MiniMoon-Media-Server-${tag#v}-aarch64-apple-darwin.tar.gz"
                     "assets/MiniMoon-Media-Server-${tag#v}-x86_64-pc-windows-msvc.tar.gz")
           fi
           gh release upload "$tag" "${files[@]}" --clobber

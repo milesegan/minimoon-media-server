@@ -598,6 +598,31 @@ fn installing_blocks_duplicate_checks_and_playback_blocks_restart() {
 }
 
 #[test]
+fn checking_from_a_menu_leads_to_the_answer() {
+    let (state, mut commands) = sample();
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    rt.update(|s, _| s.check_from_menu());
+    settle(&mut rt);
+    assert_eq!(commands.try_recv().unwrap(), Command::Check);
+    assert!(rt.state.settings_open && rt.state.asked);
+    // The check at launch may still be running: it answers, and nothing starts another.
+    rt.update(|s, _| s.asked = false);
+    rt.update(|s, _| s.check_from_menu());
+    assert!(rt.state.asked && commands.try_recv().is_err());
+}
+
+#[test]
+fn checking_from_a_menu_keeps_a_waiting_code_on_screen() {
+    let (sender, mut commands) = mpsc::unbounded_channel();
+    let mut state = scene("pairing");
+    state.commands = sender;
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    rt.update(|s, _| s.check_from_menu());
+    assert_eq!(commands.try_recv().unwrap(), Command::Check);
+    assert!(!rt.state.settings_open);
+}
+
+#[test]
 fn a_new_name_is_saved_on_leaving_settings() {
     let (state, mut commands) = sample();
     let mut rt = window(state, (WIDTH, HEIGHT));

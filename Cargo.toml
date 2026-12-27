@@ -74,3 +74,34 @@ opt-level = 2
 
 [profile.dev.package.rune-host]
 opt-level = 2
+
+# Cargo ignores the release profiles of dependencies, so this follows Rune's own: built
+# for size, except the code that draws and animates every frame, and here also what
+# shrinks covers. Panics must keep unwinding, because the server catches them when a
+# media file can't be read.
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.rune-cpu-boot]
+opt-level = 3
+
+[profile.release.package.rune-layout]
+opt-level = 3
+
+[profile.release.package.rune-motion]
+opt-level = 3
+
+[profile.release.package.rune-paint]
+opt-level = 3
+
+[profile.release.package.rune-shape]
+opt-level = 3
+
+[profile.release.package.rune-svg]
+opt-level = 3

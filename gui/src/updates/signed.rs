@@ -16,11 +16,7 @@ fn public_key() -> Option<VerifyingKey> {
 }
 
 fn asset(version: &Version) -> String {
-    let platform = if cfg!(target_os = "macos") {
-        "universal-apple-darwin"
-    } else {
-        self_update::get_target()
-    };
+    let platform = self_update::get_target();
     format!("MiniMoon-Media-Server-{version}-{platform}.tar.gz")
 }
 
