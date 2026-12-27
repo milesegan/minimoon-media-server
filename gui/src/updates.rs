@@ -55,11 +55,11 @@ async fn available() -> Result<Option<Offer>> {
     let location = response
         .headers()
         .get(reqwest::header::LOCATION)
-        .context("missing release URL")?
+        .context("Missing release URL")?
         .to_str()?;
     let tag = location
         .rsplit_once("/releases/tag/v")
-        .context("missing release version")?
+        .context("Missing release version")?
         .1;
     let version = Version::parse(tag)?;
     if version <= Version::parse(env!("CARGO_PKG_VERSION"))? || !version.pre.is_empty() {

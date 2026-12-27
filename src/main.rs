@@ -21,14 +21,15 @@ Folders given here are added to the saved shared folders.
 
 options:
   --data-dir <dir>              settings and the index (default: the app-data folder)
-  --port <port>                 port to listen on (default 41325)
+  --port <port>                 port to listen on (default: 41325)
   --bind <address>              address to listen on (default: every IPv4 interface)
   --name <name>                 display name shown to devices (saved)
   --pairing                     require a pairing code for new devices (saved)
   --open                        let any device on the network connect (saved)
   --no-bonjour                  don't advertise over Bonjour
   --reindex                     re-read every file's metadata
-  -v, --verbose                 log requests and scans";
+  -v, --verbose                 log requests and scans
+  -h, --help                    show this help";
 
 const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_BOLD: &str = "\x1b[1m";
@@ -358,8 +359,9 @@ fn summary(folders: &[SharedFolderStatus]) -> Vec<String> {
     let files: usize = folders.iter().map(|f| f.files).sum();
     let unreadable: usize = folders.iter().map(|f| f.unreadable).sum();
     let mut lines = vec![format!(
-        "Indexed {} files{}.",
+        "Indexed {} {}{}.",
         format_count(files),
+        if files == 1 { "file" } else { "files" },
         if unreadable > 0 {
             format!(" ({} with unreadable metadata)", format_count(unreadable))
         } else {
@@ -382,7 +384,7 @@ fn summary(folders: &[SharedFolderStatus]) -> Vec<String> {
             ));
         }
         lines.push(
-            "  They're shared once they can be read, for example after fixing their permissions."
+            "  They'll be shared once they can be read, for example after fixing their permissions."
                 .into(),
         );
     }
@@ -567,6 +569,13 @@ mod tests {
         assert_eq!(
             messages,
             vec!["Music is now shared.", "Indexed 1,234 files."]
+        );
+        assert_eq!(
+            summary(&[SharedFolderStatus {
+                files: 1,
+                ..folder("Music")
+            }]),
+            vec!["Indexed 1 file."]
         );
         assert_eq!(task, None);
         let (messages, _) = monitor.update(std::slice::from_ref(&music), true);

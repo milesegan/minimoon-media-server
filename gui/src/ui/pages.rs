@@ -52,7 +52,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
             button(key, l.share(), Kind::Primary, look, move |s, _| {
                 s.send(Command::Add(vec![path.clone()]))
             })
-            .label(format!("{} {title}", l.share()))
+            .label(l.share_folder(title))
             .disabled(s.busy()),
         ));
     }

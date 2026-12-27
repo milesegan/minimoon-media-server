@@ -181,11 +181,11 @@ impl Locale {
     }
     pub fn failed(self) -> &'static str {
         match self {
-            Self::En => "Not running",
-            Self::De => "Nicht aktiv",
-            Self::Es => "No está en ejecución",
-            Self::Fr => "Arrêté",
-            Self::Ja => "停止中",
+            Self::En => "MiniMoon Media Server couldn’t start",
+            Self::De => "MiniMoon Media Server konnte nicht gestartet werden",
+            Self::Es => "No se pudo iniciar MiniMoon Media Server",
+            Self::Fr => "MiniMoon Media Server n’a pas pu démarrer",
+            Self::Ja => "MiniMoon Media Serverを起動できませんでした",
         }
     }
     pub fn pause_sharing(self) -> &'static str {
@@ -210,7 +210,7 @@ impl Locale {
         match self {
             Self::En => "Dismiss",
             Self::De => "Schließen",
-            Self::Es => "Descartar",
+            Self::Es => "Cerrar",
             Self::Fr => "Fermer",
             Self::Ja => "閉じる",
         }
@@ -251,6 +251,15 @@ impl Locale {
             Self::Ja => "アップデートを確認",
         }
     }
+    pub fn check_for_updates_menu(self) -> &'static str {
+        match self {
+            Self::En => "Check for updates…",
+            Self::De => "Nach Updates suchen …",
+            Self::Es => "Buscar actualizaciones…",
+            Self::Fr => "Rechercher des mises à jour…",
+            Self::Ja => "アップデートを確認…",
+        }
+    }
 }
 impl Locale {
     pub fn number(self, n: usize) -> String {
@@ -265,6 +274,9 @@ impl Locale {
         }
         digits
     }
+    fn is_singular(self, n: usize) -> bool {
+        n == 1 || (self == Self::Fr && n == 0)
+    }
     pub fn files(self, n: usize) -> String {
         let (one, many) = match self {
             Self::En => ("file", "files"),
@@ -273,7 +285,11 @@ impl Locale {
             Self::Fr => ("fichier", "fichiers"),
             Self::Ja => return format!("{}件のファイル", self.number(n)),
         };
-        format!("{} {}", self.number(n), if n == 1 { one } else { many })
+        format!(
+            "{} {}",
+            self.number(n),
+            if self.is_singular(n) { one } else { many }
+        )
     }
 }
 
@@ -290,11 +306,11 @@ impl Locale {
 
     pub fn check_updates_failed(self, error: &dyn std::fmt::Display) -> String {
         match self {
-            Self::En => format!("Couldn’t check for updates.\n\n{error}"),
-            Self::De => format!("Nach Updates konnte nicht gesucht werden.\n\n{error}"),
-            Self::Es => format!("No se pudieron buscar actualizaciones.\n\n{error}"),
-            Self::Fr => format!("Impossible de rechercher des mises à jour.\n\n{error}"),
-            Self::Ja => format!("アップデートを確認できませんでした。\n\n{error}"),
+            Self::En => format!("Couldn’t check for updates.\n{error}"),
+            Self::De => format!("Es konnte nicht nach Updates gesucht werden.\n{error}"),
+            Self::Es => format!("No se pudieron buscar actualizaciones.\n{error}"),
+            Self::Fr => format!("Impossible de rechercher des mises à jour.\n{error}"),
+            Self::Ja => format!("アップデートを確認できませんでした。\n{error}"),
         }
     }
     pub fn releases(self) -> &'static str {
@@ -303,7 +319,7 @@ impl Locale {
             Self::De => "Version ansehen",
             Self::Es => "Ver versión",
             Self::Fr => "Voir la version",
-            Self::Ja => "リリースを見る",
+            Self::Ja => "リリースを表示",
         }
     }
 }
@@ -322,59 +338,59 @@ impl Locale {
             ),
             (ErrorKind::AddrInUse, Self::De) => (
                 format!("Port {port} wird bereits verwendet"),
-                "Möglicherweise läuft MiniMoon Media Server bereits. Beenden Sie die andere Instanz oder die App, die diesen Port verwendet, und versuchen Sie es erneut.",
+                "Möglicherweise läuft MiniMoon Media Server bereits. Beenden Sie die andere Kopie oder die App, die diesen Port verwendet, und versuchen Sie es erneut.",
             ),
             (ErrorKind::AddrInUse, Self::Es) => (
                 format!("El puerto {port} ya está en uso"),
-                "Es posible que MiniMoon Media Server ya esté en ejecución. Cierra la otra instancia o la aplicación que usa el puerto y vuelve a intentarlo.",
+                "Es posible que MiniMoon Media Server ya esté abierto. Cierra la otra copia o la app que usa este puerto y vuelve a intentarlo.",
             ),
             (ErrorKind::AddrInUse, Self::Fr) => (
                 format!("Le port {port} est déjà utilisé"),
-                "MiniMoon Media Server est peut-être déjà ouvert. Quittez l’autre instance ou l’application qui utilise ce port, puis réessayez.",
+                "MiniMoon Media Server est peut-être déjà ouvert. Quittez l’autre copie ou l’app qui utilise ce port, puis réessayez.",
             ),
             (ErrorKind::AddrInUse, Self::Ja) => (
-                format!("ポート {port} は使用中です"),
-                "MiniMoon Media Server がすでに起動している可能性があります。別のインスタンスまたはこのポートを使用しているアプリを終了し、再試行してください。",
+                format!("ポート{port}はすでに使用中です"),
+                "MiniMoon Media Serverがすでに起動している可能性があります。別のコピーまたはこのポートを使用中のアプリを終了し、再試行してください。",
             ),
             (ErrorKind::PermissionDenied, Self::En) => (
                 format!("Access to port {port} was denied"),
-                "This computer doesn’t let the app use that port. Check its security settings, then choose Try again.",
+                "This computer doesn’t allow the app to use this port. Check your security settings, then choose Try again.",
             ),
             (ErrorKind::PermissionDenied, Self::De) => (
                 format!("Zugriff auf Port {port} verweigert"),
-                "Dieser Computer lässt die App diesen Port nicht verwenden. Prüfen Sie die Sicherheitseinstellungen und wählen Sie dann „Erneut versuchen“.",
+                "Dieser Computer erlaubt der App nicht, diesen Port zu verwenden. Prüfen Sie die Sicherheitseinstellungen und wählen Sie dann „Erneut versuchen“.",
             ),
             (ErrorKind::PermissionDenied, Self::Es) => (
                 format!("Acceso denegado al puerto {port}"),
-                "Este ordenador no permite que la app use ese puerto. Comprueba los ajustes de seguridad y elige Volver a intentarlo.",
+                "Este ordenador no permite que la app use este puerto. Comprueba los ajustes de seguridad y elige «Volver a intentarlo».",
             ),
             (ErrorKind::PermissionDenied, Self::Fr) => (
                 format!("Accès au port {port} refusé"),
-                "Cet ordinateur ne permet pas à l’app d’utiliser ce port. Vérifiez les réglages de sécurité, puis choisissez Réessayer.",
+                "Cet ordinateur n’autorise pas l’app à utiliser ce port. Vérifiez les réglages de sécurité, puis choisissez «\u{00a0}Réessayer\u{00a0}».",
             ),
             (ErrorKind::PermissionDenied, Self::Ja) => (
-                format!("ポート {port} へのアクセスが拒否されました"),
-                "このコンピュータでは、アプリがこのポートを使用できません。セキュリティ設定を確認してから「再試行」を選んでください。",
+                format!("ポート{port}へのアクセスが拒否されました"),
+                "このコンピュータでは、アプリによるこのポートの使用が許可されていません。セキュリティ設定を確認してから「再試行」を選んでください。",
             ),
             (_, Self::En) => (
                 format!("Can’t open port {port}"),
-                "Check your network settings, then choose Try again. The details show the system error.",
+                "Check your network settings, then choose Try again. See Technical details for the system error.",
             ),
             (_, Self::De) => (
                 format!("Port {port} kann nicht geöffnet werden"),
-                "Prüfen Sie die Netzwerkeinstellungen und wählen Sie dann „Erneut versuchen“. Die Details zeigen den Systemfehler.",
+                "Prüfen Sie die Netzwerkeinstellungen und wählen Sie dann „Erneut versuchen“. Den Systemfehler finden Sie unter „Technische Details“.",
             ),
             (_, Self::Es) => (
                 format!("No se puede abrir el puerto {port}"),
-                "Comprueba los ajustes de red y elige Volver a intentarlo. Los detalles muestran el error del sistema.",
+                "Comprueba los ajustes de red y elige «Volver a intentarlo». Consulta el error del sistema en «Detalles técnicos».",
             ),
             (_, Self::Fr) => (
                 format!("Impossible d’ouvrir le port {port}"),
-                "Vérifiez les réglages réseau, puis choisissez Réessayer. Les détails indiquent l’erreur système.",
+                "Vérifiez les réglages réseau, puis choisissez «\u{00a0}Réessayer\u{00a0}». L’erreur système figure dans «\u{00a0}Détails techniques\u{00a0}».",
             ),
             (_, Self::Ja) => (
-                format!("ポート {port} を開けません"),
-                "ネットワーク設定を確認してから「再試行」を選んでください。システムエラーは技術情報に表示されます。",
+                format!("ポート{port}を開けません"),
+                "ネットワーク設定を確認してから「再試行」を選んでください。システムエラーは「技術情報」に表示されます。",
             ),
         }
     }
@@ -435,97 +451,97 @@ macro_rules! phrases {
 words! {
     folders: "Folders", "Ordner", "Carpetas", "Dossiers", "フォルダ";
     add_folder: "Add folder", "Hinzufügen", "Añadir", "Ajouter", "追加";
-    drop_here: "Drop a folder here", "Ordner hierher ziehen", "Suelta una carpeta", "Déposez un dossier", "フォルダをドロップ";
+    drop_here: "Drop a folder here", "Ordner hierher ziehen", "Suelta una carpeta aquí", "Déposez un dossier ici", "ここにフォルダをドロップ";
     or_choose: "or choose one", "oder auswählen", "o elige una", "ou choisissez-en un", "または選択";
-    scan_changes: "Scan for changes", "Nach Änderungen suchen", "Buscar cambios", "Rechercher les changements", "変更を確認";
+    scan_changes: "Scan for changes", "Nach Änderungen suchen", "Buscar cambios", "Rechercher les modifications", "変更を確認";
     stop_sharing: "Stop sharing", "Freigabe beenden", "Dejar de compartir", "Arrêter le partage", "共有を停止";
-    folder_missing: "Folder not found", "Nicht gefunden", "No se encuentra", "Dossier introuvable", "見つかりません";
+    folder_missing: "Folder not found", "Ordner nicht gefunden", "Carpeta no encontrada", "Dossier introuvable", "フォルダが見つかりません";
     folder_unreadable: "Can’t be opened", "Nicht zugänglich", "No se puede abrir", "Inaccessible", "開けません";
-    unplugged: "Drive unplugged", "Laufwerk getrennt", "Sin conectar", "Disque débranché", "ドライブ未接続";
-    looking: "Looking for files…", "Suche Dateien …", "Buscando archivos…", "Recherche…", "ファイルを検索中…";
-    empty_folder: "No music or videos", "Keine Musik oder Videos", "Sin música ni vídeos", "Ni musique ni vidéos", "音楽・ビデオなし";
+    unplugged: "Drive unplugged", "Laufwerk getrennt", "Unidad desconectada", "Disque débranché", "ドライブ未接続";
+    looking: "Looking for files…", "Suche nach Dateien …", "Buscando archivos…", "Recherche de fichiers…", "ファイルを検索中…";
+    empty_folder: "No music or videos", "Keine Musik oder Videos", "Sin música ni vídeos", "Aucune musique ni vidéo", "音楽・ビデオなし";
     files_stay: "Your files stay where they are.", "Ihre Dateien bleiben, wo sie sind.", "Tus archivos se quedan donde están.", "Vos fichiers restent où ils sont.", "ファイルは元の場所に残ります。";
-    can_drop: "You can also drop a folder in this window.", "Sie können Ordner auch in dieses Fenster ziehen.", "También puedes soltar una carpeta en esta ventana.", "Vous pouvez aussi déposer un dossier ici.", "このウインドウにフォルダをドロップすることもできます。";
+    can_drop: "You can also drop a folder in this window.", "Sie können Ordner auch in dieses Fenster ziehen.", "También puedes soltar una carpeta en esta ventana.", "Vous pouvez aussi déposer un dossier dans cette fenêtre.", "このウインドウにフォルダをドロップすることもできます。";
     undo: "Undo", "Rückgängig", "Deshacer", "Annuler", "元に戻す";
     done: "Done", "Fertig", "Listo", "Terminé", "完了";
     settings: "Settings", "Einstellungen", "Ajustes", "Réglages", "設定";
     connect_device: "Connect a device", "Gerät verbinden", "Conectar dispositivo", "Connecter un appareil", "デバイスを接続";
     paused: "Paused", "Pausiert", "En pausa", "En pause", "一時停止中";
-    needs_new_code: "It needs a new code to come back.", "Es braucht dann einen neuen Code.", "Necesitará un código nuevo para volver.", "Il lui faudra un nouveau code pour revenir.", "再接続には新しいコードが必要です。";
-    connects_without_code: "It can still connect without a code.", "Es kann sich weiter ohne Code verbinden.", "Aún podrá conectarse sin código.", "Il pourra toujours se connecter sans code.", "コードなしで引き続き接続できます。";
+    needs_new_code: "It’ll need a new code to reconnect.", "Für eine erneute Verbindung ist ein neuer Code nötig.", "Necesitará un código nuevo para volver a conectarse.", "Un nouveau code sera nécessaire pour se reconnecter.", "再接続には新しいコードが必要です。";
+    connects_without_code: "It can still connect without a code.", "Dieses Gerät kann sich weiterhin ohne Code verbinden.", "Podrá seguir conectándose sin código.", "Cet appareil pourra toujours se connecter sans code.", "コードなしで引き続き接続できます。";
     connect_button: "Connect a device", "Verbinden", "Conectar", "Connecter", "接続";
     disconnect_ok: "Disconnect", "Trennen", "Desconectar", "Déconnecter", "接続を解除";
     disconnect: "Disconnect…", "Trennen …", "Desconectar…", "Déconnecter…", "接続を解除…";
-    ask_code: "Ask new devices for a code", "Code von neuen Geräten verlangen", "Pedir un código a los nuevos", "Demander un code aux nouveaux", "新しいデバイスにコードを要求";
-    code_shown_here: "You’ll see it in this window.", "Er erscheint in diesem Fenster.", "Aparecerá en esta ventana.", "Il s’affiche dans cette fenêtre.", "ウインドウに表示されます。";
-    anyone_connects: "Anyone here can connect.", "Jeder hier kann sich verbinden.", "Cualquiera aquí puede conectarse.", "Tout le monde ici peut se connecter.", "誰でも接続できます。";
-    step_open: "Open MiniMoon or Matinee", "MiniMoon oder Matinee öffnen", "Abre MiniMoon o Matinee", "Ouvrez MiniMoon ou Matinee", "MiniMoonかMatineeを開く";
-    step_open_hint: "On a device on this network.", "Auf einem Gerät in diesem Netzwerk.", "En un dispositivo de esta red.", "Sur un appareil de ce réseau.", "このネットワーク上のデバイスで。";
+    ask_code: "Ask new devices for a code", "Code von neuen Geräten verlangen", "Pedir código a dispositivos nuevos", "Demander un code aux nouveaux appareils", "新しいデバイスにコードを要求";
+    code_shown_here: "You’ll see it in this window.", "Er erscheint in diesem Fenster.", "Aparecerá en esta ventana.", "Il s’affiche dans cette fenêtre.", "このウインドウに表示されます。";
+    anyone_connects: "Anyone on this network can connect.", "Jeder in diesem Netzwerk kann sich verbinden.", "Cualquiera en esta red puede conectarse.", "Tout le monde sur ce réseau peut se connecter.", "このネットワーク上の誰でも接続できます。";
+    step_open: "Open MiniMoon or Matinee", "MiniMoon oder Matinee öffnen", "Abre MiniMoon o Matinee", "Ouvrez MiniMoon ou Matinee", "MiniMoonまたはMatineeを開く";
+    step_open_hint: "On a device on this network.", "Auf einem Gerät in diesem Netzwerk.", "En un dispositivo de esta red.", "Sur un appareil de ce réseau.", "このネットワーク上のデバイスで開きます。";
     step_choose_hint: "It’s in the app’s list of servers.", "In der Serverliste der App.", "Está en la lista de servidores.", "Dans la liste des serveurs.", "アプリのサーバ一覧にあります。";
     step_code: "Enter the code", "Code eingeben", "Introduce el código", "Saisissez le code", "コードを入力";
     step_code_hint: "It appears in this window.", "Er erscheint in diesem Fenster.", "Aparece en esta ventana.", "Il s’affiche dans cette fenêtre.", "このウインドウに表示されます。";
     step_play: "Start playing", "Wiedergabe starten", "Empieza a reproducir", "Lancez la lecture", "再生を開始";
     step_play_hint: "You don’t need a code.", "Sie brauchen keinen Code.", "No necesitas un código.", "Aucun code nécessaire.", "コードは不要です。";
-    type_this: "Not in the list? Type this in:", "Nicht in der Liste? Geben Sie ein:", "¿No está en la lista? Escribe:", "Absent de la liste ? Saisissez :", "一覧にない場合は入力：";
+    type_this: "Not in the list? Type this in:", "Nicht in der Liste? Geben Sie diese Adresse ein:", "¿No está en la lista? Escribe esta dirección:", "Absent de la liste\u{00a0}? Saisissez cette adresse\u{00a0}:", "一覧にない場合はこちらを入力：";
     copy: "Copy", "Kopieren", "Copiar", "Copier", "コピー";
     copied: "Copied", "Kopiert", "Copiado", "Copié", "コピー済み";
-    not_yours: "Not one of yours?", "Nicht Ihr Gerät?", "¿No es tuyo?", "Pas le vôtre ?", "心当たりがない場合";
+    not_yours: "Not one of yours?", "Nicht Ihr Gerät?", "¿No es tuyo?", "Pas le vôtre\u{00a0}?", "心当たりがない場合";
     dismiss_code: "Dismiss code", "Code verwerfen", "Descartar código", "Ignorer le code", "コードを閉じる";
-    unreadable_file: "Shared, but its title and cover couldn’t be read.", "Freigegeben, aber Titel und Cover sind nicht lesbar.", "Se comparte, pero no se pudieron leer su título ni su carátula.", "Partagé, mais son titre et sa pochette sont illisibles.", "共有中ですが、タイトルとカバーを読み取れませんでした。";
-    choose_what: "Choose what to share", "Was möchten Sie freigeben?", "Elige qué compartir", "Choisissez quoi partager", "共有するものを選択";
+    unreadable_file: "Shared, but its title and cover couldn’t be read.", "Freigegeben, aber Titel und Cover konnten nicht gelesen werden.", "Se comparte, pero no se pudieron leer el título ni la carátula.", "Partagé, mais le titre et la pochette sont illisibles.", "共有中ですが、タイトルとカバーを読み取れませんでした。";
+    choose_what: "Choose what to share", "Was möchten Sie freigeben?", "Elige qué compartir", "Que souhaitez-vous partager\u{00a0}?", "共有するフォルダを選択";
     music: "Music", "Musik", "Música", "Musique", "ミュージック";
     share: "Share", "Freigeben", "Compartir", "Partager", "共有";
-    another_folder: "Another folder", "Anderer Ordner", "Otra carpeta", "Un autre dossier", "別のフォルダ";
-    another_folder_hint: "Choose it, or drop it in this window.", "Auswählen oder hierher ziehen.", "Elígela o suéltala en esta ventana.", "Choisissez-le ou déposez-le ici.", "選択するか、ここにドロップします。";
+    another_folder: "Another folder", "Anderer Ordner", "Otra carpeta", "Autre dossier", "別のフォルダ";
+    another_folder_hint: "Choose one, or drop it in this window.", "Auswählen oder hierher ziehen.", "Elige una o suéltala en esta ventana.", "Choisissez-en un ou déposez-le ici.", "選択するか、ここにドロップします。";
     choose: "Choose…", "Auswählen …", "Elegir…", "Choisir…", "選択…";
     files_stay_here: "Your files stay on this computer.", "Ihre Dateien bleiben auf diesem Computer.", "Tus archivos se quedan en este ordenador.", "Vos fichiers restent sur cet ordinateur.", "ファイルはこのコンピュータに残ります。";
-    who_connects: "Who can connect?", "Wer darf sich verbinden?", "¿Quién puede conectarse?", "Qui peut se connecter ?", "接続できるデバイス";
-    anyone: "Anyone on this network", "Jeder in diesem Netzwerk", "Cualquiera en esta red", "Tout le monde sur ce réseau", "このネットワークの全員";
+    who_connects: "Who can connect?", "Wer darf sich verbinden?", "¿Quién puede conectarse?", "Qui peut se connecter\u{00a0}?", "接続できるデバイス";
+    anyone: "Anyone on this network", "Jeder in diesem Netzwerk", "Cualquiera en esta red", "Tout le monde sur ce réseau", "このネットワーク上の全員";
     anyone_hint: "Devices connect without a code.", "Geräte verbinden sich ohne Code.", "Los dispositivos se conectan sin código.", "Les appareils se connectent sans code.", "コードなしで接続できます。";
-    approved: "Only devices I approve", "Nur zugelassene Geräte", "Solo los que apruebe", "Seulement ceux que j’approuve", "許可したデバイスのみ";
-    approved_hint: "Each enters a code once.", "Jedes gibt einmal einen Code ein.", "Cada uno introduce un código una vez.", "Chacun saisit un code une fois.", "コードを一度だけ入力します。";
+    approved: "Only devices I approve", "Nur zugelassene Geräte", "Solo los dispositivos que apruebe", "Seulement les appareils que j’approuve", "許可したデバイスのみ";
+    approved_hint: "Each device enters a code once.", "Jedes Gerät gibt einmal einen Code ein.", "Cada dispositivo introduce un código una vez.", "Chaque appareil saisit un code une fois.", "各デバイスで一度だけコードを入力します。";
     change_any_time: "You can change this at any time.", "Sie können dies jederzeit ändern.", "Puedes cambiarlo cuando quieras.", "Modifiable à tout moment.", "いつでも変更できます。";
     name: "Name", "Name", "Nombre", "Nom", "名前";
     name_hint: "Devices see this name.", "Geräte sehen diesen Namen.", "Los dispositivos ven este nombre.", "Les appareils voient ce nom.", "デバイスに表示される名前です。";
     at_login: "Start when I log in", "Bei der Anmeldung starten", "Abrir al iniciar sesión", "Lancer à l’ouverture de session", "ログイン時に起動";
-    at_login_hint: "Sharing starts by itself.", "Die Freigabe beginnt von selbst.", "Se empieza a compartir automáticamente.", "Le partage démarre tout seul.", "自動的に共有を開始します。";
-    approve_login: "Allow MiniMoon Media Server to open at login in your computer’s settings.", "Erlauben Sie MiniMoon Media Server in den Systemeinstellungen den Start bei der Anmeldung.", "Permite en los ajustes del sistema que MiniMoon Media Server se abra al iniciar sesión.", "Autorisez MiniMoon Media Server à s’ouvrir au démarrage dans les réglages système.", "システム設定で、MiniMoon Media Serverのログイン時の起動を許可してください。";
+    at_login_hint: "Sharing starts automatically.", "Die Freigabe startet automatisch.", "Empieza a compartir automáticamente.", "Le partage démarre automatiquement.", "自動的に共有を開始します。";
+    approve_login: "Allow MiniMoon Media Server to open at login in your computer’s settings.", "Erlauben Sie MiniMoon Media Server in den Systemeinstellungen den Start bei der Anmeldung.", "Permite en los ajustes del sistema que MiniMoon Media Server se abra al iniciar sesión.", "Autorisez MiniMoon Media Server à s’ouvrir à l’ouverture de session dans les réglages système.", "システム設定で、MiniMoon Media Serverのログイン時の起動を許可してください。";
     never_sleep: "Never sleep", "Nie in den Ruhezustand", "No entrar en reposo", "Ne jamais mettre en veille", "スリープしない";
-    never_sleep_hint: "It always stays awake while something plays.", "Bei der Wiedergabe bleibt der Computer immer wach.", "Siempre sigue activo mientras se reproduce algo.", "Il reste toujours actif pendant une lecture.", "再生中は常にスリープしません。";
+    never_sleep_hint: "This computer already stays awake while something plays.", "Während der Wiedergabe bleibt der Computer ohnehin wach.", "Este ordenador ya sigue activo mientras se reproduce algo.", "Cet ordinateur reste déjà actif pendant la lecture.", "再生中はオフでもスリープしません。";
     troubleshooting: "Troubleshooting", "Fehlerbehebung", "Solución de problemas", "Dépannage", "トラブルシューティング";
-    cant_find: "A device can’t find it", "Ein Gerät findet ihn nicht", "Un dispositivo no lo encuentra", "Un appareil ne le trouve pas", "デバイスから見つからない";
+    cant_find: "A device can’t find this server", "Ein Gerät findet diesen Server nicht", "Un dispositivo no encuentra el servidor", "Un appareil ne trouve pas le serveur", "デバイスからサーバが見つからない";
     type_address: "Type this address into the app.", "Geben Sie diese Adresse in der App ein.", "Escribe esta dirección en la app.", "Saisissez cette adresse dans l’app.", "アプリにこのアドレスを入力します。";
-    something_wrong: "Something’s missing or wrong", "Etwas fehlt oder stimmt nicht", "Falta algo o está mal", "Il manque quelque chose", "不足や間違いがある";
-    something_wrong_hint: "Look for new files, or read every file again to fix titles and covers.", "Nach neuen Dateien suchen oder alle neu einlesen, um Titel und Cover zu korrigieren.", "Busca archivos nuevos o vuelve a leerlos todos para corregir títulos y carátulas.", "Cherchez les nouveaux fichiers ou relisez tout pour corriger titres et pochettes.", "新しいファイルを探すか、すべて読み直してタイトルとカバーを修正します。";
-    look_for_new: "Look for new", "Neue suchen", "Buscar nuevos", "Nouveaux", "新規を検索";
-    read_all: "Read all again", "Neu einlesen", "Leer todos", "Tout relire", "すべて再読込";
-    not_running: "Not running", "Läuft nicht", "No está en marcha", "Arrêté", "停止しています";
-    nothing_shared: "Nothing shared yet", "Noch nichts freigegeben", "Aún no compartes nada", "Rien n’est partagé", "まだ何も共有していません";
-    paused_status: "Paused. Devices can’t play until you resume.", "Pausiert. Geräte können erst wieder abspielen, wenn Sie fortsetzen.", "En pausa. Los dispositivos no pueden reproducir hasta que reanudes.", "En pause. Reprenez pour que les appareils puissent lire.", "一時停止中。再開するまで再生できません。";
+    something_wrong: "Something’s missing or wrong", "Etwas fehlt oder stimmt nicht", "Falta algo o hay un error", "Fichiers manquants ou incorrects", "不足や情報の誤りがある";
+    something_wrong_hint: "Look for new files, or read every file again to fix titles and covers.", "Nach neuen Dateien suchen oder alle neu einlesen, um Titel und Cover zu korrigieren.", "Busca archivos nuevos o vuelve a leerlos todos para corregir títulos y carátulas.", "Recherchez les nouveaux fichiers ou relisez tout pour corriger les titres et pochettes.", "新しいファイルを探すか、すべて読み直してタイトルとカバーを修正します。";
+    look_for_new: "Look for new files", "Neue Dateien suchen", "Buscar archivos nuevos", "Chercher de nouveaux fichiers", "新しいファイルを検索";
+    read_all: "Read all again", "Alle neu einlesen", "Releer todos", "Tout relire", "すべて再読み込み";
+    not_running: "Not running", "Läuft nicht", "No está en marcha", "Arrêté", "停止中";
+    nothing_shared: "Nothing shared yet", "Noch nichts freigegeben", "Aún no compartes nada", "Rien n’est encore partagé", "まだ何も共有していません";
+    paused_status: "Paused. Devices can’t play until you resume.", "Pausiert. Geräte können erst wieder abspielen, wenn Sie fortsetzen.", "En pausa. Reanuda para que los dispositivos puedan reproducir.", "En pause. Reprenez le partage pour permettre la lecture.", "一時停止中。再開するまで再生できません。";
     sharing_status: "Sharing on this network", "Freigabe in diesem Netzwerk", "Compartiendo en esta red", "Partage sur ce réseau", "このネットワークで共有中";
     pause: "Pause", "Pausieren", "Pausar", "Pause", "一時停止";
-    enter_code: "Enter this code on that device.", "Code auf dem Gerät eingeben.", "Introduce allí este código.", "Saisissez ce code sur cet appareil.", "このコードをデバイスに入力します。";
+    enter_code: "Enter this code on that device.", "Code auf dem Gerät eingeben.", "Usa este código en ese dispositivo.", "Saisissez ce code sur cet appareil.", "このコードをデバイスに入力します。";
     resume: "Resume", "Fortsetzen", "Reanudar", "Reprendre", "再開";
     open_window: "Open window", "Fenster öffnen", "Abrir ventana", "Ouvrir la fenêtre", "ウインドウを開く";
     quit: "Quit", "Beenden", "Salir", "Quitter", "終了";
-    saved_note: "Your folders and paired devices are saved.", "Ihre Ordner und Geräte bleiben gespeichert.", "Tus carpetas y dispositivos están guardados.", "Vos dossiers et appareils sont enregistrés.", "フォルダとデバイスの設定は保存されています。";
+    saved_note: "Your folders and paired devices are saved.", "Ihre Ordner und Geräte bleiben gespeichert.", "Tus carpetas y dispositivos siguen guardados.", "Vos dossiers et appareils restent enregistrés.", "フォルダとデバイスの設定は保存されています。";
     port: "Port", "Port", "Puerto", "Port", "ポート";
     error: "Error", "Fehler", "Error", "Erreur", "エラー";
     version: "Version", "Version", "Versión", "Version", "バージョン";
-    then_retry: "Then choose Try again.", "Wählen Sie danach „Erneut versuchen“.", "Después, elige Volver a intentarlo.", "Puis choisissez Réessayer.", "その後「再試行」を選びます。";
+    then_retry: "Then choose Try again.", "Wählen Sie danach „Erneut versuchen“.", "Después, elige «Volver a intentarlo».", "Puis choisissez «\u{00a0}Réessayer\u{00a0}».", "その後、「再試行」を選びます。";
     another_port: "Or use another port", "Oder einen anderen Port verwenden", "O usa otro puerto", "Ou utilisez un autre port", "または別のポートを使用";
-    another_port_hint: "Devices will find it again by name.", "Geräte finden ihn über den Namen wieder.", "Los dispositivos lo encontrarán por su nombre.", "Les appareils le retrouveront par son nom.", "デバイスは名前で再び見つけます。";
-    other_copy_hint: "If MiniMoon Media Server is already running, quit it.", "Falls MiniMoon Media Server schon läuft, beenden Sie es.", "Si MiniMoon Media Server ya está abierto, ciérralo.", "Si MiniMoon Media Server est déjà ouvert, quittez-le.", "すでに起動している場合は終了してください。";
+    another_port_hint: "Devices will still find this server by name.", "Geräte finden den Server über den Namen wieder.", "Los dispositivos seguirán encontrando el servidor por su nombre.", "Les appareils retrouveront le serveur par son nom.", "デバイスは名前で再びサーバを見つけます。";
+    other_copy_hint: "If MiniMoon Media Server is already running, quit it.", "Falls MiniMoon Media Server bereits läuft, beenden Sie die andere Kopie.", "Si MiniMoon Media Server ya está abierto, ciérralo.", "Si MiniMoon Media Server est déjà ouvert, quittez-le.", "MiniMoon Media Serverがすでに起動している場合は終了してください。";
     already_running: "MiniMoon Media Server is already running", "MiniMoon Media Server läuft bereits", "MiniMoon Media Server ya está abierto", "MiniMoon Media Server est déjà ouvert", "MiniMoon Media Serverはすでに起動しています";
-    already_running_hint: "That copy is sharing your folders.", "Diese Kopie gibt Ihre Ordner frei.", "Esa copia ya comparte tus carpetas.", "Cette copie partage vos dossiers.", "そちらがフォルダを共有しています。";
-    use_this_copy: "To use this window instead, quit that copy", "Um dieses Fenster zu nutzen, beenden Sie die andere Kopie", "Para usar esta ventana, cierra esa copia", "Pour utiliser cette fenêtre, quittez l’autre copie", "このウインドウを使うには、そちらを終了してください";
+    already_running_hint: "That copy is sharing your folders.", "Die andere Kopie gibt Ihre Ordner frei.", "Esa copia ya comparte tus carpetas.", "L’autre copie partage vos dossiers.", "別のコピーがフォルダを共有しています。";
+    use_this_copy: "To use this window instead, quit that copy", "Um dieses Fenster zu nutzen, beenden Sie die andere Kopie", "Para usar esta ventana, cierra esa copia", "Pour utiliser cette fenêtre, quittez l’autre copie", "このウインドウを使うには、別のコピーを終了してください";
 }
 
 // Where the desktop shows small icons, and what it calls its file manager and video folder.
 #[cfg(target_os = "macos")]
 words! {
     look_for_copy: "Look for another copy in the menu bar", "In der Menüleiste nach einer anderen Kopie suchen", "Busca otra copia en la barra de menús", "Cherchez une autre copie dans la barre des menus", "メニューバーで別のコピーを探す";
-    show_in_files: "Show in Finder", "Im Finder zeigen", "Mostrar en el Finder", "Afficher dans le Finder", "Finderに表示";
+    show_in_files: "Show in Finder", "Im Finder anzeigen", "Mostrar en el Finder", "Afficher dans le Finder", "Finderに表示";
     videos_folder: "Movies", "Filme", "Películas", "Vidéos", "ムービー";
 }
 #[cfg(windows)]
@@ -542,26 +558,27 @@ words! {
 }
 
 phrases! {
-    plug_in(drive): "Plug in “{drive}”", "„{drive}“ anschließen", "Conecta «{drive}»", "Branchez « {drive} »", "「{drive}」を接続";
+    plug_in(drive): "Plug in “{drive}”", "„{drive}“ anschließen", "Conecta «{drive}»", "Branchez «\u{00a0}{drive}\u{00a0}»", "「{drive}」を接続";
     drive_unplugged(name): "The drive with {name} is unplugged", "Das Laufwerk mit {name} ist getrennt", "La unidad con {name} está desconectada", "Le disque contenant {name} est débranché", "{name}のドライブが未接続です";
     folder_unavailable(name): "{name} isn’t available", "{name} ist nicht verfügbar", "{name} no está disponible", "{name} n’est pas disponible", "{name}は利用できません";
-    read_of(done, total): "{done} of {total} read", "{done} von {total} gelesen", "{done} de {total} leídos", "{done} sur {total} lus", "{total}件中{done}件";
+    read_of(done, total): "{done} of {total} read", "{done} von {total} gelesen", "{done} de {total} leídos", "{done} sur {total} lus", "{total}件中{done}件を読み込み済み";
     stopped_sharing(name): "Stopped sharing {name}.", "{name} wird nicht mehr freigegeben.", "{name} ya no se comparte.", "{name} n’est plus partagé.", "{name}の共有を停止しました。";
-    playing(title): "Playing {title}", "Spielt {title}", "Reproduce {title}", "Lit {title}", "{title}を再生中";
+    playing(title): "Playing {title}", "Spielt {title}", "Reproduciendo {title}", "Lecture\u{00a0}: {title}", "{title}を再生中";
     count_of(done, total): "{done} of {total}", "{done} von {total}", "{done} de {total}", "{done} sur {total}", "{total}件中{done}件";
     unreadable_count(n): "{n} unreadable", "{n} unlesbar", "{n} ilegibles", "{n} illisibles", "{n}件読み取り不可";
-    playing_on(device): "Playing on {device}", "Wiedergabe auf {device}", "Se reproduce en {device}", "Lecture sur {device}", "{device}で再生中";
+    playing_on(device): "Playing on {device}", "Wiedergabe auf {device}", "Reproduciendo en {device}", "Lecture sur {device}", "{device}で再生中";
     app_on(app, platform): "{app} on {platform}", "{app} auf {platform}", "{app} en {platform}", "{app} sur {platform}", "{platform}の{app}";
     device_at(address): "Device at {address}", "Gerät {address}", "Dispositivo {address}", "Appareil {address}", "デバイス {address}";
-    disconnect_title(name): "Disconnect {name}?", "{name} trennen?", "¿Desconectar {name}?", "Déconnecter {name} ?", "{name}の接続を解除しますか？";
+    disconnect_title(name): "Disconnect {name}?", "{name} trennen?", "¿Desconectar {name}?", "Déconnecter {name}\u{00a0}?", "{name}の接続を解除しますか？";
     choose_server(name): "Choose {name}", "{name} auswählen", "Elige {name}", "Choisissez {name}", "{name}を選ぶ";
-    wants_to_connect(name): "{name} wants to connect", "{name} möchte sich verbinden", "{name} quiere conectarse", "{name} veut se connecter", "{name}が接続を求めています";
+    wants_to_connect(name): "{name} wants to connect", "{name} möchte sich verbinden", "{name} quiere conectarse", "{name} veut se connecter", "{name}が接続しようとしています";
     code_label(code): "Code {code}", "Code {code}", "Código {code}", "Code {code}", "コード {code}";
     time_left(time): "{time} left", "Noch {time}", "Quedan {time}", "Encore {time}", "残り{time}";
-    rest_is_shared(name): "Everything else in {name} is shared.", "Alles andere in {name} ist freigegeben.", "Todo lo demás de {name} se comparte.", "Tout le reste de {name} est partagé.", "{name}のその他はすべて共有されています。";
+    rest_is_shared(name): "Everything else in {name} is shared.", "Alles andere in {name} ist freigegeben.", "Todo lo demás en {name} se comparte.", "Tout le reste dans {name} est partagé.", "{name}のその他のファイルはすべて共有されています。";
     rename_title(name): "Rename {name}", "{name} umbenennen", "Renombrar {name}", "Renommer {name}", "{name}の名前を変更";
-    options_for(name): "Options for {name}", "Optionen für {name}", "Opciones de {name}", "Options de {name}", "{name}のオプション";
-    quit_port_app(port): "Quit any other app using port {port}", "Andere App beenden, die Port {port} verwendet", "Cierra cualquier otra app que use el puerto {port}", "Quittez toute autre app utilisant le port {port}", "ポート{port}を使用中のアプリを終了";
+    options_for(name): "Options for {name}", "Optionen für {name}", "Opciones de {name}", "Options pour {name}", "{name}のオプション";
+    share_folder(name): "Share {name}", "{name} freigeben", "Compartir {name}", "Partager {name}", "{name}を共有";
+    quit_port_app(port): "Quit any other app using port {port}", "Andere App beenden, die Port {port} verwendet", "Cierra cualquier otra app que use el puerto {port}", "Quittez toute autre app utilisant le port {port}", "ポート{port}を使用中の他のアプリを終了";
     use_port(port): "Use {port}", "{port} verwenden", "Usar {port}", "Utiliser {port}", "{port}を使用";
     this_version(version): "Version {version}", "Version {version}", "Versión {version}", "Version {version}", "バージョン {version}";
     update_ready(version): "Version {version} is available.", "Version {version} ist verfügbar.", "La versión {version} está disponible.", "La version {version} est disponible.", "バージョン{version}を利用できます。";
@@ -571,7 +588,11 @@ impl Locale {
     fn count(self, n: usize, [one, many]: [&str; 2]) -> String {
         match self {
             Self::Ja => format!("{}{many}", self.number(n)),
-            _ => format!("{} {}", self.number(n), if n == 1 { one } else { many }),
+            _ => format!(
+                "{} {}",
+                self.number(n),
+                if self.is_singular(n) { one } else { many }
+            ),
         }
     }
     pub fn songs(self, n: usize) -> String {
@@ -629,22 +650,23 @@ impl Locale {
             Self::De => format!("{files} konnten nicht gelesen werden"),
             Self::Es if n == 1 => format!("No se pudo leer {files}"),
             Self::Es => format!("No se pudieron leer {files}"),
-            Self::Fr if n == 1 => format!("{files} n’a pas pu être lu"),
+            Self::Fr if n <= 1 => format!("{files} n’a pas pu être lu"),
             Self::Fr => format!("{files} n’ont pas pu être lus"),
             Self::Ja => format!("{files}を読み取れませんでした"),
         }
     }
     pub fn devices_playing(self, n: usize) -> String {
+        let count = self.number(n);
         match self {
             Self::En if n == 1 => "Playing on 1 device".into(),
-            Self::En => format!("Playing on {n} devices"),
+            Self::En => format!("Playing on {count} devices"),
             Self::De if n == 1 => "Wiedergabe auf 1 Gerät".into(),
-            Self::De => format!("Wiedergabe auf {n} Geräten"),
+            Self::De => format!("Wiedergabe auf {count} Geräten"),
             Self::Es if n == 1 => "Reproduciendo en 1 dispositivo".into(),
-            Self::Es => format!("Reproduciendo en {n} dispositivos"),
+            Self::Es => format!("Reproduciendo en {count} dispositivos"),
             Self::Fr if n == 1 => "Lecture sur 1 appareil".into(),
-            Self::Fr => format!("Lecture sur {n} appareils"),
-            Self::Ja => format!("{n}台で再生中"),
+            Self::Fr => format!("Lecture sur {count} appareils"),
+            Self::Ja => format!("{count}台で再生中"),
         }
     }
 }
@@ -663,7 +685,7 @@ impl Locale {
     pub fn installing(self) -> &'static str {
         match self {
             Self::En => "Installing…",
-            Self::De => "Installation läuft…",
+            Self::De => "Wird installiert …",
             Self::Es => "Instalando…",
             Self::Fr => "Installation…",
             Self::Ja => "インストール中…",
@@ -681,8 +703,8 @@ impl Locale {
     pub fn wait_for_idle(self) -> &'static str {
         match self {
             Self::En => "Waiting for playback to finish",
-            Self::De => "Warten auf Wiedergabeende",
-            Self::Es => "Esperando el fin de la reproducción",
+            Self::De => "Warten auf Ende der Wiedergabe",
+            Self::Es => "Esperando a que termine la reproducción",
             Self::Fr => "En attente de la fin de la lecture",
             Self::Ja => "再生の終了を待っています",
         }
@@ -690,7 +712,7 @@ impl Locale {
     pub fn install_failed(self, error: &dyn std::fmt::Display) -> String {
         let message = match self {
             Self::En => "Couldn’t install the update.",
-            Self::De => "Update konnte nicht installiert werden.",
+            Self::De => "Das Update konnte nicht installiert werden.",
             Self::Es => "No se pudo instalar la actualización.",
             Self::Fr => "Impossible d’installer la mise à jour.",
             Self::Ja => "アップデートをインストールできませんでした。",
@@ -711,9 +733,13 @@ pub mod tests {
 
     #[test]
     fn groups_large_file_counts() {
+        assert_eq!(Locale::En.files(0), "0 files");
         assert_eq!(Locale::En.files(1), "1 file");
         assert_eq!(Locale::En.files(1234567), "1,234,567 files");
         assert_eq!(Locale::De.files(1234), "1.234 Dateien");
+        assert_eq!(Locale::Fr.files(0), "0 fichier");
+        assert_eq!(Locale::Fr.files(1), "1 fichier");
+        assert_eq!(Locale::Fr.files(2), "2 fichiers");
     }
 
     #[test]

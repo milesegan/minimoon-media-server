@@ -197,8 +197,8 @@ pub struct Background {
 }
 
 /// The words for checking from a menu, which leads to the window.
-pub fn updates_item() -> String {
-    format!("{}…", current().check_for_updates())
+pub fn updates_item() -> &'static str {
+    current().check_for_updates_menu()
 }
 
 fn menu(paused: Option<bool>) -> Vec<TrayItem> {

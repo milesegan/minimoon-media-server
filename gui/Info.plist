@@ -15,7 +15,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Share your media with MiniMoon and Matinee devices on this network.</string>
+    <string>Share your media with MiniMoon and Matinee on this network.</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleIconName</key>

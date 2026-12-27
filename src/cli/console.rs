@@ -157,7 +157,12 @@ impl ProgressLine {
         let percent = (done * 100).checked_div(total).unwrap_or(100);
         let percent = Segment::new(format!("{percent:>3}%"), ANSI_BOLD, color);
         let counts = Segment::new(
-            format!("{} / {} files", format_count(done), format_count(total)),
+            format!(
+                "{} / {} {}",
+                format_count(done),
+                format_count(total),
+                if total == 1 { "file" } else { "files" }
+            ),
             ANSI_DIM,
             color,
         );
@@ -301,6 +306,8 @@ mod tests {
                 "░".repeat(23)
             )
         );
+        let single = line.render(&task("Indexing Music", Some((1, 1))), start, 100, false);
+        assert!(single.ends_with("100%  1 / 1 file"), "{single}");
     }
 
     #[test]
