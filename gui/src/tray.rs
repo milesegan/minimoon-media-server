@@ -28,7 +28,7 @@ const BUTTONS: f32 = 28.;
 /// One thing playing gets a card; more get a row each.
 const CARD: f32 = 98.;
 const ROW: f32 = 46.;
-const CODE: f32 = 155.;
+const CODE: f32 = 161.;
 /// Rows beyond this only show in the window.
 const ROWS: usize = 4;
 

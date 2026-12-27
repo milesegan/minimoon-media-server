@@ -559,7 +559,7 @@ pub fn code_card<S: 'static>(
 
     let mut digits = row()
         .w_full()
-        .my(11.)
+        .mt(10.)
         .gap(4.)
         .role("img")
         .label(l.code_label(split_code(&r.code)));
@@ -600,6 +600,18 @@ pub fn code_card<S: 'static>(
             .color(on),
     );
 
+    // The time left, draining towards its words. At the card's edge it looked like a shadow.
+    let drain = row()
+        .w_full()
+        .h(4.)
+        .mt(10.)
+        .mb(7.)
+        .radius(2.)
+        .fill(white.alpha(0.5))
+        .a11y_hidden()
+        .child(el().grow(fraction).h(4.).radius(2.).fill(on.alpha(0.72)))
+        .child(el().grow(1. - fraction));
+
     let mut words = col()
         .w_full()
         .px(14.)
@@ -613,6 +625,7 @@ pub fn code_card<S: 'static>(
         )
         .child(detail(l.enter_code(), subtle).max_lines(title_lines))
         .child(digits)
+        .child(drain)
         .child(
             row()
                 .w_full()
@@ -644,13 +657,6 @@ pub fn code_card<S: 'static>(
                 ),
         );
     }
-    // The time left drains along the bottom edge.
-    let drain = row()
-        .w_full()
-        .h(3.)
-        .a11y_hidden()
-        .child(el().grow(fraction).h(3.).fill(on.alpha(0.6)))
-        .child(el().grow(1. - fraction));
     let glow = if look.dark { 0.16 } else { 0.30 };
     el().key(r.pairing_id.clone())
         .role("alert")
@@ -665,8 +671,7 @@ pub fn code_card<S: 'static>(
                     PI * 165. / 180.,
                     [(0., c(0xfbe5a6)), (0.75, c(0xedc466)), (1., c(0xedc466))],
                 )
-                .child(words)
-                .child(drain),
+                .child(words),
         )
 }
 
