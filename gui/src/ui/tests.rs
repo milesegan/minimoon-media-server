@@ -245,7 +245,7 @@ fn the_window_buttons_have_the_corner_to_themselves() {
     settle(&mut rt);
     let title = rt.presented("title").unwrap().0;
     for [x, y, w, h] in CHROME.traffic_light_rects().unwrap() {
-        assert!(x + w < LEFT && y >= 0. && y + h <= title[1]);
+        assert!(x + w < GAP + LEFT && y >= 0. && y + h <= title[1]);
     }
 }
 
@@ -425,18 +425,23 @@ fn news_takes_the_empty_place_under_the_folders() {
     let mut rt = window(state, (WIDTH, HEIGHT));
     rt.core_mut().host.set_fit_height(true);
     settle(&mut rt);
-    assert!(rt.find("add-here").is_some() && rt.find("notice").is_none());
+    assert!(rt.find("notice").is_none());
+    let row = rt.presented("add").unwrap().0[3];
+    assert_eq!(row, COVER_ROW);
     let folders = (0..3).map(|n| folder(n, "Folk", 12, 0)).collect();
     rt.update(|s, _| {
         s.server.as_mut().unwrap().folders = folders;
         s.error = Some("The disk is full. ".repeat(4));
     });
     settle(&mut rt);
-    assert!(rt.find("add-here").is_none() && rt.find("notice").is_some());
+    assert!(rt.find("notice").is_some());
+    let button = rt.presented("add").unwrap().0[3];
+    assert_eq!(button, CONTROL, "adding moves to the head");
     assert_eq!(rt.content_height(), HEIGHT, "the window doesn't jump");
     press(&mut rt, "dismiss-error");
     settle(&mut rt);
-    assert!(rt.find("add-here").is_some() && rt.find("notice").is_none());
+    assert!(rt.find("notice").is_none());
+    assert_eq!(rt.presented("add").unwrap().0[3], COVER_ROW);
 }
 
 #[test]
@@ -484,31 +489,48 @@ fn a_dragged_folder_has_somewhere_to_land() {
     rt.update(|s, _| s.dropping = true);
     settle(&mut rt);
     let [x, y, w, h] = rt.presented("landing").unwrap().0;
-    assert_eq!([x, y], [LEFT, GAP]);
+    assert_eq!([x, y], [GAP + LEFT + GAP, GAP]);
     assert_eq!([x + w, y + h], [WIDTH - GAP - SIDE, HEIGHT - GAP]);
 }
 
 #[test]
-fn many_playing_devices_share_the_room() {
+fn what_plays_comes_first_in_a_row_like_the_others() {
     let (mut state, _commands) = sample();
     let v = state.server.as_mut().unwrap();
     v.devices = (0..4).map(|n| phone(&n.to_string())).collect();
+    v.playing = vec![playing(Some("2"), "Cello Suite No. 1")];
     let mut rt = window(state, (WIDTH, HEIGHT));
-    let height = |rt: &mut Runtime<State>, playing_on: &[&str]| {
-        rt.state.server.as_mut().unwrap().playing = playing_on
-            .iter()
-            .map(|id| playing(Some(id), "Cello Suite No. 1"))
-            .collect();
-        rt.update(|_, _| {});
-        settle(rt);
-        rt.presented(playing_on[0]).unwrap().0[3]
-    };
-    let alone = height(&mut rt, &["2"]);
-    // What plays comes first.
-    let y = |id: &str| rt.presented(id).unwrap().0[1];
-    assert!(y("2") < y("0") && y("0") < y("1"));
-    assert_eq!(alone, height(&mut rt, &["2", "1"]));
-    assert!(height(&mut rt, &["0", "1", "2"]) < alone);
+    settle(&mut rt);
+    let place = |id: &str| rt.presented(id).unwrap().0;
+    assert!(place("2")[1] < place("0")[1] && place("0")[1] < place("1")[1]);
+    assert_eq!(place("2")[3], place("0")[3]);
+}
+
+#[test]
+fn a_right_click_opens_a_rows_menu() {
+    let (mut state, mut commands) = sample();
+    state.server.as_mut().unwrap().devices = vec![phone("first")];
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    settle(&mut rt);
+    let (x, y) = rt.find(&Uuid::nil().to_string()).unwrap();
+    rt.pointer_move(x, y);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.02);
+    rt.resolve_popup(Some("rescan")).unwrap();
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        Command::Rescan(Some(Uuid::nil()))
+    );
+}
+
+#[test]
+fn the_letters_end_level_with_the_second_cover() {
+    let mut rt = window(scene("sharing"), (WIDTH, HEIGHT));
+    settle(&mut rt);
+    let [_, y, _, h] = rt.presented("letters").unwrap().0;
+    let [_, row, _, height] = rt.presented(&Uuid::from_u128(2).to_string()).unwrap().0;
+    assert_eq!(y + h, row + height - PAD);
 }
 
 #[tokio::test]
@@ -766,7 +788,8 @@ fn the_status_names_the_most_pressing_thing() {
     assert!(state.is_sharing());
     let v = state.server.as_mut().unwrap();
     v.playing = vec![playing(Some("first"), "Cello Suite No. 1")];
-    assert_eq!(words(&state), Locale::En.devices_playing(1));
+    assert_eq!(words(&state), Locale::En.sharing_folders(1));
+    assert_eq!(state.activity(), Locale::En.devices_playing(1));
     let f = &mut state.server.as_mut().unwrap().folders[0];
     f.unavailable = Some(Unavailable::Missing);
     assert_eq!(words(&state), Locale::En.drive_unplugged("Music"));
@@ -1098,7 +1121,7 @@ pub fn scene(name: &str) -> State {
 
 /// `MINIMOON_SNAP=pairing MINIMOON_SNAP_DARK=1 cargo test … snapshot -- --ignored` draws one
 /// scene into the temporary directory. `MINIMOON_SNAP_LOCALE=de` picks a language, and
-/// `MINIMOON_SNAP_HEIGHT=360` a short display.
+/// `MINIMOON_SNAP_HEIGHT=360` a short display. `MINIMOON_SNAP_SCRIPT=input.json` replays input first.
 #[test]
 #[ignore = "manual visual check"]
 fn snapshot() {
@@ -1124,13 +1147,7 @@ fn snapshot() {
         Err(_) => HEIGHT,
     };
     let theme = if dark { "dark" } else { "light" };
-    rune::App::new(rune::AppSpec {
-        families: FONTS,
-        ..rune::AppSpec::without_init(TITLE, (WIDTH, height), if dark { night } else { day })
-    })
-    .with_state(state)
-    .chrome(CHROME)
-    .args([
+    let mut args = vec![
         "--chrome".into(),
         "--snap".into(),
         std::env::temp_dir()
@@ -1139,7 +1156,18 @@ fn snapshot() {
             .to_string(),
         "--scale".into(),
         "2".into(),
-    ])
+    ];
+    // A script of input to draw the scene after, such as a pointer that moves over a row.
+    if let Ok(script) = std::env::var("MINIMOON_SNAP_SCRIPT") {
+        args.extend(["--script".into(), script, "--at".into(), "1".into()]);
+    }
+    rune::App::new(rune::AppSpec {
+        families: FONTS,
+        ..rune::AppSpec::without_init(TITLE, (WIDTH, height), if dark { night } else { day })
+    })
+    .with_state(state)
+    .chrome(CHROME)
+    .args(args)
     .try_run()
     .unwrap();
 }

@@ -452,7 +452,7 @@ words! {
     folders: "Folders", "Ordner", "Carpetas", "Dossiers", "フォルダ";
     add_folder: "Add folder", "Hinzufügen", "Añadir", "Ajouter", "追加";
     drop_here: "Drop a folder here", "Ordner hierher ziehen", "Suelta una carpeta aquí", "Déposez un dossier ici", "ここにフォルダをドロップ";
-    or_choose: "or choose one", "oder auswählen", "o elige una", "ou choisissez-en un", "または選択";
+    or_drop: "or drop one here", "oder hierher ziehen", "o suelta una aquí", "ou déposez-en un ici", "またはここにドロップ";
     scan_changes: "Scan for changes", "Nach Änderungen suchen", "Buscar cambios", "Rechercher les modifications", "変更を確認";
     stop_sharing: "Stop sharing", "Freigabe beenden", "Dejar de compartir", "Arrêter le partage", "共有を停止";
     folder_missing: "Folder not found", "Ordner nicht gefunden", "Carpeta no encontrada", "Dossier introuvable", "フォルダが見つかりません";
@@ -469,7 +469,6 @@ words! {
     paused: "Paused", "Pausiert", "En pausa", "En pause", "一時停止中";
     needs_new_code: "It’ll need a new code to reconnect.", "Für eine erneute Verbindung ist ein neuer Code nötig.", "Necesitará un código nuevo para volver a conectarse.", "Un nouveau code sera nécessaire pour se reconnecter.", "再接続には新しいコードが必要です。";
     connects_without_code: "It can still connect without a code.", "Dieses Gerät kann sich weiterhin ohne Code verbinden.", "Podrá seguir conectándose sin código.", "Cet appareil pourra toujours se connecter sans code.", "コードなしで引き続き接続できます。";
-    connect_button: "Connect a device", "Verbinden", "Conectar", "Connecter", "接続";
     disconnect_ok: "Disconnect", "Trennen", "Desconectar", "Déconnecter", "接続を解除";
     disconnect: "Disconnect…", "Trennen …", "Desconectar…", "Déconnecter…", "接続を解除…";
     ask_code: "Ask new devices for a code", "Code von neuen Geräten verlangen", "Pedir código a dispositivos nuevos", "Demander un code aux nouveaux appareils", "新しいデバイスにコードを要求";
@@ -518,7 +517,6 @@ words! {
     not_running: "Not running", "Läuft nicht", "No está en marcha", "Arrêté", "停止中";
     nothing_shared: "Nothing shared yet", "Noch nichts freigegeben", "Aún no compartes nada", "Rien n’est encore partagé", "まだ何も共有していません";
     paused_status: "Paused. Devices can’t play until you resume.", "Pausiert. Geräte können erst wieder abspielen, wenn Sie fortsetzen.", "En pausa. Reanuda para que los dispositivos puedan reproducir.", "En pause. Reprenez le partage pour permettre la lecture.", "一時停止中。再開するまで再生できません。";
-    sharing_status: "Sharing on this network", "Freigabe in diesem Netzwerk", "Compartiendo en esta red", "Partage sur ce réseau", "このネットワークで共有中";
     pause: "Pause", "Pausieren", "Pausar", "Pause", "一時停止";
     enter_code: "Enter this code on that device.", "Code auf dem Gerät eingeben.", "Usa este código en ese dispositivo.", "Saisissez ce code sur cet appareil.", "このコードをデバイスに入力します。";
     resume: "Resume", "Fortsetzen", "Reanudar", "Reprendre", "再開";
@@ -653,6 +651,19 @@ impl Locale {
             Self::Fr if n <= 1 => format!("{files} n’a pas pu être lu"),
             Self::Fr => format!("{files} n’ont pas pu être lus"),
             Self::Ja => format!("{files}を読み取れませんでした"),
+        }
+    }
+    pub fn sharing_folders(self, n: usize) -> String {
+        let count = self.number(n);
+        match self {
+            Self::En if n == 1 => "Sharing 1 folder".into(),
+            Self::En => format!("Sharing {count} folders"),
+            Self::De => format!("{count} Ordner freigegeben"),
+            Self::Es if n == 1 => "Compartiendo 1 carpeta".into(),
+            Self::Es => format!("Compartiendo {count} carpetas"),
+            Self::Fr if self.is_singular(n) => format!("{count} dossier partagé"),
+            Self::Fr => format!("{count} dossiers partagés"),
+            Self::Ja => format!("{count}個のフォルダを共有中"),
         }
     }
     pub fn devices_playing(self, n: usize) -> String {

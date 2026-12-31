@@ -25,6 +25,21 @@ shared, and has a dot above it while a code is waiting.
 A folder or song without a cover gets a piece of the letters instead, chosen by its
 name so it stays the same.
 
+## Layout
+
+Everything sits on one background. The letters, the server's name and its main
+button are on a pine card at the left, with folders and devices beside it. Space
+separates them, not more surfaces.
+
+- The first folder and the first device start at the same height, and the letters end
+  level with the second folder's cover.
+- What a device is playing goes in its own row, with the cover in place of its icon.
+- Only two things get a card of their own: a waiting code, and news such as an update.
+- A row's "…" shows when the pointer or keyboard is on it, or all the time when
+  the row needs attention. A right-click opens the same menu.
+- Offer an action once. "Add folder" is the last row, and moves to the head when
+  there's no room for it.
+
 ## Type
 
 Use the system font (Inter on Linux) in three sizes. Weight and color separate text
@@ -47,20 +62,22 @@ Take colors from `Look`, which has a light and a dark value for each role.
 | Role | Use it for |
 | --- | --- |
 | `ink`, `muted` | Text, and quieter text |
-| `ground`, `panel`, `input` | Surfaces: behind folders, behind devices and menus, and fields |
-| `control` | Buttons, and small shapes on a panel |
+| `ground`, `input` | The page, and fields |
+| `card` | What stands out from the page, and squares behind icons |
+| `panel` | Menus and dialogs, over the page |
+| `control` | Buttons |
 | `rule`, `track` | Dividers and borders, and what isn't filled or switched on |
+| `on` | Switches that are on |
 | `hover`, `press` | Laid over what the pointer is on |
-| `accent`, `on_accent` | The main action, focus, progress and what's playing, and text on it |
+| `accent`, `on_accent` | The main action, focus, progress, a waiting code and what's playing, and text on it |
 | `warn` | Something needs attention |
 | `danger` | Something has failed or can't be undone |
 
-The accent is gold on dark and Fern green on light, where gold can't be read. Use
-it for one main action at a time.
+The accent is gold on dark and Fern green on light, where gold can't be read. It
+draws the eye, so keep it to what's in the table.
 
 Pine is the ground behind the letters, in both appearances, and isn't used without
-them. Take the colors of anything on it from `Look::on_pine`. The now-playing card
-is dark in both appearances too.
+them. Take the colors of anything on it from `Look::on_pine`.
 
 ## Spacing, sizes and corners
 
@@ -70,8 +87,9 @@ is dark in both appearances too.
 - Rows of the same kind have the same height, and their controls end at `EDGE`.
 - Buttons are `SMALL_CONTROL`, `CONTROL` or `BIG_CONTROL` high. Covers are `THUMB`
   or `COVER`.
-- Corners are `ROUND` for buttons, covers and rows, and `CARD_ROUND` for cards and
-  the sheet. Switches, dots and progress bars are fully round.
+- Corners are `ROUND` for buttons and covers, and `CARD_ROUND` for cards,
+  menus and dialogs, and the highlight under a row. Switches, dots and
+  progress bars are fully round.
 - Only nudge by eye to center an icon on its text or line up its visible edge.
 
 ## App icon

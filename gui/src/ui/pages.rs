@@ -37,7 +37,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
             .py(PAD)
             .center_y()
             .gap(M)
-            .child(tile(glyph, 40., title))
+            .child(icon_tile(glyph, THUMB))
             .child(lines(title, hint, look))
             .child(action)
     };
@@ -86,7 +86,7 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
     ] {
         access = access.child(choice(key, asks, v.pairing == asks, title, hint, look));
     }
-    let side = side_section(l.who_connects(), look)
+    let side = side_section(l.who_connects())
         .child(head(l.who_connects(), look))
         .child(middle("access", access))
         .child(spacer())
@@ -243,7 +243,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
                     )),
             ),
     );
-    let side = side_section(l.troubleshooting(), look)
+    let side = side_section(l.troubleshooting())
         .child(head(l.troubleshooting(), look))
         .child(middle("help", help))
         .child(spacer())
@@ -360,7 +360,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
                 ),
         );
     }
-    let side = side_section(l.details(), look)
+    let side = side_section(l.details())
         .child(head(l.details(), look).child(copy_button(s, "copy-details", all, look, l)))
         .child(middle("details", list))
         .child(spacer())

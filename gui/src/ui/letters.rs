@@ -48,18 +48,17 @@ impl Letters {
         }
     }
 
-    /// The letters standing `baseline` points down from an edge that's `above` the parent's top.
-    /// [`Self::step`] moves the ring to a new share; the first time, or with `still`, it's there
+    /// The letters standing `baseline` points down from the parent's top. [`Self::step`] moves the ring to a new share; the first time, or with `still`, it's there
     /// at once.
-    pub fn view(&self, share: f32, stem: f32, baseline: f32, above: f32, still: bool) -> El {
+    pub fn view(&self, share: f32, stem: f32, baseline: f32, still: bool) -> El {
         if still || self.drawn.get().is_none() {
             self.sweep.set(None);
             self.draw(share);
         }
         let ring = RING * stem;
         let l = |n: f32| {
-            el().absolute(ring + SPACE * stem + n * (1. + SPACE) * stem, -above)
-                .size(stem, baseline + above)
+            el().absolute(ring + SPACE * stem + n * (1. + SPACE) * stem, 0.)
+                .size(stem, baseline)
                 .fill(Color::srgb(LETTER_CREAM))
         };
         el().key("letters")
@@ -157,7 +156,7 @@ mod tests {
 
     fn letters() -> Letters {
         let letters = Letters::new(8.);
-        letters.view(1., 8., 60., 0., false);
+        letters.view(1., 8., 60., false);
         letters
     }
 
@@ -203,7 +202,7 @@ mod tests {
     fn reduced_motion_lands_at_once() {
         let letters = letters();
         letters.step(0., 1.);
-        letters.view(0., 8., 60., 0., true);
+        letters.view(0., 8., 60., true);
         assert_eq!(letters.drawn.get(), Some(0.));
         assert!(!letters.step(0., 1.1));
     }

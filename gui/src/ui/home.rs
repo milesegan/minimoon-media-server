@@ -11,8 +11,6 @@ use std::path::{Component, Path};
 
 /// More folders than this get smaller rows, and a line that counts what's in them.
 const FEW: usize = 4;
-/// More playing at once than this, and each gets an ordinary row.
-const STAGES: usize = 2;
 
 pub fn home(s: &State, v: &Snapshot, look: Look, cx: &mut Cx<State>, l: Locale) -> (El, El) {
     (
@@ -148,18 +146,42 @@ const FADE_EDGE: f32 = 32.;
 /// Beyond this a dialog's list of files scrolls.
 const FILES: f32 = 260.;
 /// The width of a folder's covers, large and small.
-const FAN: f32 = 92.;
-const FAN_SMALL: f32 = 52.;
+const FAN: f32 = COVER + 2. * S;
+const FAN_SMALL: f32 = THUMB + 2. * XS;
+
+/// The left, top and size of each cover in a stack, front to back, and how wide they are together.
+/// The edges of those behind show evenly.
+fn places(many: bool) -> ([(f32, f32, f32); 3], f32) {
+    let (size, edge, width) = if many {
+        (THUMB, XS, FAN_SMALL)
+    } else {
+        (COVER, S, FAN)
+    };
+    let place = |n: f32| {
+        let smaller = size - 2. * n * (edge - HAIRLINE);
+        (size + n * edge - smaller, (size - smaller) / 2., smaller)
+    };
+    ([place(0.), place(1.), place(2.)], width)
+}
+
+/// Stands in for the covers of a folder that has none.
+fn blank_fan(name: &str, many: bool) -> El {
+    let (places, width) = places(many);
+    let mut fan = el().size(width, places[0].2).a11y_hidden();
+    for (n, (left, top, size)) in places.into_iter().enumerate().rev() {
+        let tile = match n {
+            0 => tile(size, name),
+            depth => back_tile(size, name, depth),
+        };
+        fan = fan.child(tile.absolute(left, top));
+    }
+    fan
+}
 
 /// A few covers from the folder, each peeking out from behind the one in front. While they're
 /// `asleep` their color fades, as slowly as the ring empties.
 fn fan(covers: &[Cover], many: bool, asleep: bool, look: Look) -> El {
-    // The left, top and size of each, front to back.
-    let (places, width) = if many {
-        ([(0., 0., 40.), (10., 2., 36.), (20., 5., 30.)], FAN_SMALL)
-    } else {
-        ([(0., 0., COVER), (20., 4., 64.), (38., 9., 54.)], FAN)
-    };
+    let (places, width) = places(many);
     let mut fan = el().size(width, places[0].2).a11y_hidden();
     for (n, (cover, (left, top, size))) in covers.iter().zip(places).enumerate().rev() {
         let color = el()
@@ -176,8 +198,7 @@ fn fan(covers: &[Cover], many: bool, asleep: bool, look: Look) -> El {
             picture(&cover.asleep, size, look)
                 .key(format!("cover-{n}"))
                 .child(color)
-                .absolute(left, top)
-                .opacity(if n == 2 { 0.75 } else { 1. }),
+                .absolute(left, top),
         );
     }
     fan
@@ -193,13 +214,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
     let covers = v.art.get(&id).map_or(&[][..], |art| &art.covers);
 
     let mut leading = if covers.is_empty() {
-        let glyph = match (f.songs, f.videos) {
-            (1.., 0) => &icons::MUSIC,
-            (0, 1..) => &icons::FILM,
-            _ => &icons::FOLDER,
-        };
-        let (width, size) = if many { (FAN_SMALL, 40.) } else { (FAN, COVER) };
-        el().size(width, size).child(tile(glyph, size, &f.name))
+        blank_fan(&f.name, many)
     } else {
         fan(covers, many, asleep, look)
     };
@@ -272,42 +287,46 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
         );
     }
 
-    row()
+    let row = row()
         .key(id.to_string())
         .h(if many { ROW } else { COVER_ROW })
         .mx(INSET)
         .pl(PAD)
         .pr(XS)
-        .radius(ROUND)
+        .radius(CARD_ROUND)
         .gap(M)
         .center_y()
         .hover(look.hover)
         .child(leading.help(place(&f.path)))
-        .child(words)
-        .child(options(
-            s,
-            format!("folder-{id}"),
-            &f.name,
-            Some(place(&f.path)),
-            vec![
+        .child(words);
+    with_options(
+        row,
+        s,
+        Options {
+            key: format!("folder-{id}"),
+            name: &f.name,
+            header: Some(place(&f.path)),
+            items: vec![
                 ("rename", l.rename(), false),
                 ("rescan", l.scan_changes(), false),
                 ("open", l.show_in_files(), false),
                 ("remove", l.stop_sharing(), true),
             ],
-            look,
-            move |s, pick, tx| match pick {
-                "rename" => {
-                    s.rename = Some(id);
-                    s.folder_name = TextEdit::new(name.clone());
-                    tx.focus_when_shown("folder-name", true)
-                }
-                "rescan" => s.send(Command::Rescan(Some(id))),
-                "open" => s.send(Command::Open(path.clone())),
-                "remove" => s.send(Command::Remove(id)),
-                _ => {}
-            },
-        ))
+            shown: warn,
+        },
+        look,
+        move |s, pick, tx| match pick {
+            "rename" => {
+                s.rename = Some(id);
+                s.folder_name = TextEdit::new(name.clone());
+                tx.focus_when_shown("folder-name", true)
+            }
+            "rescan" => s.send(Command::Rescan(Some(id))),
+            "open" => s.send(Command::Open(path.clone())),
+            "remove" => s.send(Command::Remove(id)),
+            _ => {}
+        },
+    )
 }
 
 /// A folder's name while it's being changed. Return, or leaving it, keeps the new name.
@@ -326,10 +345,10 @@ fn rename(s: &State, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
     )
 }
 
-/// The place an added folder will take.
+/// The last row, where an added folder will go.
 fn add_here(look: Look, l: Locale) -> El {
     row()
-        .key("add-here")
+        .key("add")
         .role("button")
         .label(l.add_folder())
         .focusable(true)
@@ -338,7 +357,7 @@ fn add_here(look: Look, l: Locale) -> El {
         .px(PAD)
         // To where the other folders' names start.
         .gap(FAN + M - COVER)
-        .radius(ROUND)
+        .radius(CARD_ROUND)
         .center_y()
         .hover(look.hover)
         .on_press(|_: &mut State, tx: &mut Tx| add_folder(tx))
@@ -347,17 +366,16 @@ fn add_here(look: Look, l: Locale) -> El {
                 .size(COVER, COVER)
                 .center()
                 .radius(ROUND)
-                .border(OUTLINE, look.rule)
-                .border_dash(XS, XS)
-                .child(icon(&icons::PLUS, 18.).color(look.muted)),
+                .border(HAIRLINE, look.rule)
+                .child(icon(&icons::PLUS, GLYPH).color(look.muted)),
         )
         .child(
             col()
                 .grow(1.)
                 .shrink()
                 .min_w(0.)
-                .child(text(l.drop_here()).font(NAME).color(look.muted).wrap())
-                .child(text(l.or_choose()).font(BODY).color(look.muted).truncate()),
+                .child(text(l.add_folder()).font(NAME).color(look.ink).wrap())
+                .child(detail(l.or_drop(), look.muted).truncate()),
         )
 }
 
@@ -369,7 +387,8 @@ fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
         list = list.child(folder(s, v, f, look, l));
     }
     // What just happened takes the empty place at the bottom.
-    if v.folders.len() < FEW && notice.is_none() {
+    let room = v.folders.len() < FEW && notice.is_none();
+    if room {
         list = list.child(add_here(look, l));
     }
 
@@ -386,9 +405,13 @@ fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
     .on_press(|s: &mut State, _: &mut Tx| s.send(Command::Rescan(None)));
 
     let count = many.then(|| l.number(v.folders.len()));
-    let bar = head_with_count(l.folders(), count, look)
-        .child(rescan)
-        .child(adder("add", l.add_folder(), look, |_, tx| add_folder(tx)).help(l.can_drop()));
+    let bar = head_with_count(l.folders(), count, look);
+    let bar = if room {
+        bar.child(rescan.mr(-S))
+    } else {
+        let add = adder("add", l.add_folder(), look, |_, tx| add_folder(tx));
+        bar.child(rescan).child(add.help(l.can_drop()))
+    };
 
     let mut section = main_section(l.folders())
         .key("folders")
@@ -420,41 +443,47 @@ fn device_glyph(name: &str, platform: &str) -> &'static rune::Icon {
 fn device_row(
     name: String,
     glyph: &'static rune::Icon,
-    detail_line: String,
+    app: String,
     playing: Option<&Playing>,
     look: Look,
     still: bool,
+    l: Locale,
 ) -> El {
-    let leading = match playing.and_then(|p| p.art.as_ref()) {
-        Some(art) => picture(art, THUMB, look),
-        None => row()
+    let leading = match playing {
+        Some(Playing { art: Some(art), .. }) => picture(art, THUMB, look),
+        _ => row()
             .size(THUMB, THUMB)
             .center()
             .radius(ROUND)
-            .fill(look.control)
+            .fill(look.card)
             .a11y_hidden()
             .child(icon(glyph, 19.).color(look.muted)),
     };
-    let ink = if playing.is_some() {
-        look.accent
-    } else {
-        look.muted
-    };
-    let mut second = row().w_full().center_y().gap(S).child(
-        detail(detail_line.clone(), ink)
-            .shrink()
+    let second = match playing {
+        Some(p) => row()
+            .w_full()
+            .center_y()
+            .gap(S)
+            .child(
+                text(p.title.clone())
+                    .label(l.playing(&p.title))
+                    .font(LABEL)
+                    .color(look.accent)
+                    .shrink()
+                    .truncate()
+                    .help_when_truncated(p.title.clone()),
+            )
+            .child(meter(look.accent, still)),
+        None => detail(app.clone(), look.muted)
             .truncate()
-            .help_when_truncated(detail_line),
-    );
-    if playing.is_some() {
-        second = second.child(meter(ink, still));
-    }
+            .help_when_truncated(app),
+    };
     row()
         .h(ROW)
         .mx(INSET)
         .pl(PAD)
         .pr(XS)
-        .radius(ROUND)
+        .radius(CARD_ROUND)
         .center_y()
         .gap(M)
         .hover(look.hover)
@@ -475,59 +504,44 @@ fn device_row(
         )
 }
 
-/// A device that has a code of its own, and what it's playing. `staged` gives that more room.
+/// A device that has a code of its own, and what it's playing.
 fn paired(
     s: &State,
     d: &PairedDevice,
     playing: Option<&Playing>,
-    staged: bool,
     look: Look,
     still: bool,
     l: Locale,
 ) -> El {
     let id = d.client_id.clone();
-    let menu = |look: Look| {
-        let id = id.clone();
-        options(
-            s,
-            format!("device-{id}"),
-            &d.client_name,
-            None,
-            vec![("revoke", l.disconnect(), true)],
-            look,
-            move |s, pick, tx| {
-                if pick == "revoke" {
-                    s.disconnecting = Some(id.clone());
-                    tx.focus_when_shown("cancel", false)
-                }
-            },
-        )
-    };
-    let el = match playing {
-        Some(p) if staged => {
-            let more = menu(Look::new(true)).mr(-S);
-            stage(&p.title, &d.client_name, p, still, Some(more))
-        }
-        _ => device_row(
-            d.client_name.clone(),
-            device_glyph(&d.client_name, &d.platform),
-            match playing {
-                Some(p) => l.playing(&p.title),
-                None => l.app_on(app_name(&d.app), &d.platform),
-            },
-            playing,
-            look,
-            still,
-        )
-        .child(menu(look)),
-    };
-    el.key(id)
-}
-
-fn stage(title: &str, device: &str, p: &Playing, still: bool, more: Option<El>) -> El {
-    now_playing(title, device, p.art.as_ref(), still, more)
-        .mx(INSET)
-        .mb(S)
+    let row = device_row(
+        d.client_name.clone(),
+        device_glyph(&d.client_name, &d.platform),
+        l.app_on(app_name(&d.app), &d.platform),
+        playing,
+        look,
+        still,
+        l,
+    )
+    .key(id.clone());
+    with_options(
+        row,
+        s,
+        Options {
+            key: format!("device-{id}"),
+            name: &d.client_name,
+            header: None,
+            items: vec![("revoke", l.disconnect(), true)],
+            shown: false,
+        },
+        look,
+        move |s, pick, tx| {
+            if pick == "revoke" {
+                s.disconnecting = Some(id.clone());
+                tx.focus_when_shown("cancel", false)
+            }
+        },
+    )
 }
 
 fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
@@ -550,46 +564,37 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
         return connect(s, v, !nobody, look, l);
     }
 
-    // A code needs the room.
-    let staged = v.playing.len() <= STAGES && s.pairings.is_empty();
     let device = |d: &PairedDevice| {
         if s.disconnecting.as_ref() == Some(&d.client_id) {
             disconnect(s, v, d, look, l)
         } else {
-            paired(s, d, playing(d), staged, look, still, l)
+            paired(s, d, playing(d), look, still, l)
         }
     };
     let (busy, idle): (Vec<_>, Vec<_>) = v.devices.iter().partition(|d| playing(d).is_some());
     let mut list = col().w_full().children(busy.into_iter().map(device));
     for (n, p) in strangers.into_iter().enumerate() {
         let name = l.device_at(p.address.map(|a| a.to_string()).unwrap_or_default());
-        let el = if staged {
-            stage(&p.title, &name, p, still, None)
-        } else {
-            let line = l.playing(&p.title);
-            device_row(name, &icons::PHONE, line, Some(p), look, still)
-        };
+        let el = device_row(name, &icons::PHONE, String::new(), Some(p), look, still, l);
         list = list.child(el.key(format!("stranger-{n}")));
     }
     list = list.children(idle.into_iter().map(device));
 
-    let mut bay = side_section(l.devices(), look).key("devices");
-    let mut bar = head(l.devices(), look);
+    let mut bay = side_section(l.devices()).key("devices");
+    let bar = head(l.devices(), look);
     if let Some(code) = s.code() {
         let dismiss = |s: &mut State, id: &str| s.dismiss_code(id);
-        bay = bay.child(
-            code_card(code, &s.pairings[1..], 2, "dismiss", look, dismiss)
-                .mx(INSET)
-                .mt(INSET)
-                .mb(XS),
-        );
+        bay = bay
+            .child(bar)
+            .child(code_card(code, &s.pairings[1..], 2, "dismiss", look, dismiss).mx(INSET));
     } else {
-        bar = bar.child(adder("connect", l.connect_button(), look, |s, _| {
-            s.connect_open = true
-        }));
+        bay = bay.child(
+            bar.child(adder("connect", l.connect_device(), look, |s, _| {
+                s.connect_open = true
+            })),
+        );
     }
-    bay.child(bar)
-        .child(middle("device-list", list).scroll_edge_fade(FADE_EDGE))
+    bay.child(middle("device-list", list).scroll_edge_fade(FADE_EDGE))
         .child(spacer())
         .child(ask_code_row(s, v, look, l))
 }
@@ -700,7 +705,7 @@ pub fn step(n: usize, title: String, hint: &str, look: Look) -> El {
                 .size(SMALL_CONTROL, SMALL_CONTROL)
                 .radius(SMALL_CONTROL / 2.)
                 .center()
-                .fill(look.control)
+                .fill(look.card)
                 .child(text(n.to_string()).font(LABEL).color(look.muted)),
         )
         .child(lines(title, hint, look))
@@ -742,7 +747,7 @@ fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
         (l.step_play(), l.step_play_hint())
     };
     let step = |n, title: String, hint| step(n, title, hint, look);
-    let mut section = side_section(l.connect_device(), look)
+    let mut section = side_section(l.connect_device())
         .key("connect-panel")
         .child(title)
         .child(middle(

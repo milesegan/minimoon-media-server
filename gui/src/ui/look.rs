@@ -11,8 +11,10 @@ use rune::{
 pub const PINE: u32 = 0x1f4b41;
 pub const GOLD: u32 = 0xf3bd4b;
 pub const LETTER_CREAM: u32 = 0xf5ecdd;
-/// Pine, moss and fir, each with the lighter tone a piece of the letters is drawn in.
-const CARDS: [[u32; 2]; 3] = [[PINE, 0x2f6557], [0x3b5233, 0x526d47], [0x163a33, 0x25554c]];
+/// Pine and fir, each with the lighter tone a piece of the letters is drawn in.
+const CARDS: [[u32; 2]; 2] = [[PINE, 0x2f6557], [0x163a33, 0x25554c]];
+/// The last card of a stack.
+const DEEP: u32 = 0x122a25;
 
 const GROUND: u32 = 0x0c1311;
 const WHITE: u32 = 0xffffff;
@@ -22,11 +24,12 @@ const RED: u32 = 0x993324;
 /// The colors of one appearance, by what they're for.
 #[derive(Clone, Copy)]
 pub struct Look {
-    /// The page: behind the folders.
+    /// The page, behind everything.
     pub ground: Color,
-    /// Behind the devices, and menus.
+    /// What stands out from the page: a waiting code, news, and squares behind icons.
+    pub card: Color,
+    /// Menus and dialogs, over the page.
     pub panel: Color,
-    /// Buttons, and small shapes on a panel.
     pub control: Color,
     pub input: Color,
     pub ink: Color,
@@ -35,10 +38,12 @@ pub struct Look {
     pub rule: Color,
     /// What isn't filled yet, and switches that are off.
     pub track: Color,
+    /// Switches that are on.
+    pub on: Color,
     /// Laid over whatever the pointer is on.
     pub hover: Color,
     pub press: Color,
-    /// The main action, progress, focus and what's playing.
+    /// The main action, progress, focus, a waiting code and what's playing.
     pub accent: Color,
     accent_hover: Color,
     accent_press: Color,
@@ -57,6 +62,7 @@ impl Look {
             let cream = c(0xf1f1e8);
             Self {
                 ground: c(GROUND),
+                card: c(0x1a2824),
                 panel: c(0x1a2824),
                 control: c(0x2f433b),
                 input: c(GROUND),
@@ -64,6 +70,7 @@ impl Look {
                 muted: c(0xa3b0a8),
                 rule: c(0x36493f),
                 track: c(0x5f7669),
+                on: c(0x3f7f6c),
                 hover: cream.alpha(0.08),
                 press: cream.alpha(0.14),
                 accent: c(GOLD),
@@ -79,6 +86,7 @@ impl Look {
             let ink = c(0x17211d);
             Self {
                 ground: c(0xf5f4ec),
+                card: c(0xe6e8dc),
                 panel: c(WHITE),
                 control: c(0xe6e8dc),
                 input: c(WHITE),
@@ -86,6 +94,7 @@ impl Look {
                 muted: c(0x55635b),
                 rule: c(0xcad0c0),
                 track: c(0x88948a),
+                on: c(0x1f5a4a),
                 hover: ink.alpha(0.06),
                 press: ink.alpha(0.12),
                 // Gold can't be read on a pale page, so Fern stands in for it.
@@ -163,7 +172,7 @@ pub const HEAD: f32 = CONTROL + 2. * PAD;
 
 /// The corners of buttons, covers and rows.
 pub const ROUND: f32 = 8.;
-/// The corners of cards, and of the sheet they're on.
+/// The corners of cards, menus and dialogs.
 pub const CARD_ROUND: f32 = 12.;
 
 // Sizes that more than one thing shares.
@@ -177,9 +186,9 @@ pub const SMALL_CONTROL: f32 = 24.;
 pub const CONTROL: f32 = 28.;
 pub const BIG_CONTROL: f32 = 36.;
 /// Covers, and the rows they're in: small and large.
-pub const THUMB: f32 = 32.;
-pub const COVER: f32 = 72.;
-pub const ROW: f32 = 56.;
+pub const THUMB: f32 = 40.;
+pub const COVER: f32 = 64.;
+pub const ROW: f32 = THUMB + 2. * PAD;
 pub const COVER_ROW: f32 = COVER + 2. * PAD;
 /// Icons on buttons.
 pub const GLYPH: f32 = 12.;
@@ -383,14 +392,18 @@ pub fn icon_button(
         .child(icon(glyph, size).color(ink))
 }
 
-/// An action with a plus in front, sized for a section's head.
+/// A plus at the end of a section's head.
 pub fn adder(
     key: &str,
-    label: impl Into<String>,
+    label: &str,
     look: Look,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    button_with(key, Some(&icons::PLUS), label, Kind::Raised, look, action)
+    icon_button(key, &icons::PLUS, 14., label.to_owned(), look.muted, look)
+        // The plus itself ends where the section's words do.
+        .mr(-S)
+        .help(label.to_owned())
+        .on_press(action)
 }
 
 /// A switch's track and its knob, which has the same room on every side.
@@ -412,18 +425,14 @@ pub fn switch(
         .focusable(true)
         .size(SWITCH.0, SWITCH.1)
         .radius(SWITCH.1 / 2.)
-        .fill(if on { look.accent } else { look.track })
+        .fill(if on { look.on } else { look.track })
         .motion(motion::SNAPPY)
         .on_press(flip)
         .child(
             el().key(format!("{key}-knob"))
                 .size(knob, knob)
                 .radius(knob / 2.)
-                .fill(if on {
-                    look.on_accent
-                } else {
-                    Color::srgb(WHITE)
-                })
+                .fill(Color::srgb(WHITE))
                 .absolute(
                     if on {
                         SWITCH.0 - KNOB_GAP - knob
@@ -435,22 +444,40 @@ pub fn switch(
         )
 }
 
-/// Stands in for a missing cover: an icon over one piece of the letters. The name picks the piece
-/// and its color, as it does for a film without a poster in the apps, so it keeps them.
-pub fn tile(glyph: &'static Icon, size: f32, name: &str) -> El {
-    let hash = name.chars().fold(2_166_136_261u32, |hash, c| {
-        (hash ^ c as u32).wrapping_mul(16_777_619)
-    });
+/// Stands in for a missing cover: one piece of the letters. The name picks the piece and its color,
+/// as it does for a film without a poster in the apps, so it keeps them.
+pub fn tile(size: f32, name: &str) -> El {
+    let hash = hash(name);
     let [ground, tone] = CARDS[hash as usize % CARDS.len()].map(Color::srgb);
     let piece = icons::PIECES[(hash >> 18) as usize % icons::PIECES.len()];
+    plain_tile(size, ground).child(icon(piece, size).color(tone).absolute(0., 0.))
+}
+
+/// A tile with an icon, for a choice that has no cover yet.
+pub fn icon_tile(glyph: &'static Icon, size: f32) -> El {
+    plain_tile(size, Color::srgb(PINE))
+        .child(icon(glyph, size * 0.5).color(Color::srgb(LETTER_CREAM)))
+}
+
+/// A plain tile behind the first in a stack, `depth` of 1 or 2 down.
+pub fn back_tile(size: f32, name: &str, depth: usize) -> El {
+    let other = CARDS[(hash(name) as usize + 1) % CARDS.len()][0];
+    plain_tile(size, Color::srgb(if depth == 1 { other } else { DEEP }))
+}
+
+fn hash(name: &str) -> u32 {
+    name.chars().fold(2_166_136_261, |hash, c| {
+        (hash ^ c as u32).wrapping_mul(16_777_619)
+    })
+}
+
+fn plain_tile(size: f32, color: Color) -> El {
     row()
         .size(size, size)
         .clip_rounded(ROUND)
         .center()
-        .fill(ground)
+        .fill(color)
         .a11y_hidden()
-        .child(icon(piece, size).color(tone).absolute(0., 0.))
-        .child(icon(glyph, size * 0.4).color(Color::srgb(LETTER_CREAM)))
 }
 
 /// A square picture.
@@ -462,60 +489,8 @@ pub fn picture(art: &Pixels, size: f32, look: Look) -> El {
         .border(HAIRLINE, look.rim())
 }
 
-/// What a device is playing, on a dark card like the player's, with `more` at its end.
-pub fn now_playing(
-    title: &str,
-    device: &str,
-    art: Option<&Pixels>,
-    still: bool,
-    more: Option<El>,
-) -> El {
-    let look = Look::new(true);
-    let art = match art {
-        Some(art) => picture(art, COVER, look),
-        None => tile(&icons::MUSIC, COVER, title),
-    };
-    row()
-        .px(PAD)
-        .py(PAD)
-        .gap(M)
-        .center_y()
-        .radius(CARD_ROUND)
-        .fill(look.control)
-        .role("group")
-        .label(current().playing(title))
-        .child(art)
-        .child(
-            col()
-                .grow(1.)
-                .shrink()
-                .min_w(0.)
-                .child(
-                    text(title.to_owned())
-                        .font(NAME)
-                        .color(look.ink)
-                        .max_lines(2)
-                        .help_when_truncated(title.to_owned()),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(S)
-                        .child(
-                            detail(device, look.muted)
-                                .shrink()
-                                .truncate()
-                                .help_when_truncated(device.to_owned()),
-                        )
-                        .child(meter(look.accent, still)),
-                ),
-        )
-        .children(more)
-}
-
-/// A new device's code, in the accent over everything else, with the codes of any others under it. Its
-/// title takes up to `title_lines`.
+/// A new device's code, on the only card at rest, with the codes of any others under it. Its title
+/// takes up to `title_lines`.
 pub fn code_card<S: 'static>(
     code: &Pairing,
     waiting: &[Pairing],
@@ -525,32 +500,15 @@ pub fn code_card<S: 'static>(
     dismiss: impl Fn(&mut S, &str) + 'static,
 ) -> El {
     let l = current();
-    let on = look.on_accent;
-    let subtle = on.alpha(0.8);
-    let well = on.alpha(0.12);
     let r = &code.request;
     let (left, fraction) = code.left();
 
-    let mut digits = row()
-        .w_full()
-        .mt(S)
-        .gap(XS)
+    let digits = text(split_code(&r.code))
         .role("img")
-        .label(l.code_label(split_code(&r.code)));
-    let half = r.code.chars().count() / 2;
-    for (n, digit) in r.code.chars().enumerate() {
-        digits = digits.child(
-            row()
-                .grow(1.)
-                .min_w(0.)
-                .h(44.)
-                .center()
-                .radius(ROUND)
-                .ml(if n == half { S } else { 0. })
-                .fill(well)
-                .child(text(digit.to_string()).font(figures(DISPLAY)).color(on)),
-        );
-    }
+        .label(l.code_label(split_code(&r.code)))
+        .mt(XS)
+        .font(figures(DISPLAY))
+        .color(look.accent);
 
     let id = r.pairing_id.clone();
     let dismiss = pressable(key, l.dismiss_code().to_owned(), move |s: &mut S, _| {
@@ -559,12 +517,12 @@ pub fn code_card<S: 'static>(
     .help(l.not_yours())
     .h(SMALL_CONTROL)
     .px(S)
+    // Its words line up with the card's.
+    .mr(-S)
     .radius(ROUND)
-    .fill(well)
-    .hover(well)
-    .press(on.alpha(0.24))
-    .focus_ring(OUTLINE, OUTLINE, on)
-    .child(text(l.dismiss_code()).font(LABEL).color(on));
+    .hover(look.hover)
+    .press(look.press)
+    .child(text(l.dismiss_code()).font(LABEL).color(look.ink));
 
     // The time left, draining towards its words.
     let drain = row()
@@ -572,9 +530,14 @@ pub fn code_card<S: 'static>(
         .h(BAR)
         .my(S)
         .radius(BAR / 2.)
-        .fill(on.alpha(0.24))
+        .fill(look.press)
         .a11y_hidden()
-        .child(el().grow(fraction).h(BAR).radius(BAR / 2.).fill(on))
+        .child(
+            el().grow(fraction)
+                .h(BAR)
+                .radius(BAR / 2.)
+                .fill(look.accent),
+        )
         .child(el().grow(1. - fraction));
 
     let mut words = col()
@@ -583,11 +546,11 @@ pub fn code_card<S: 'static>(
         .child(
             text(l.wants_to_connect(&r.client_name))
                 .font(NAME)
-                .color(on)
+                .color(look.ink)
                 .max_lines(title_lines)
                 .help_when_truncated(l.wants_to_connect(&r.client_name)),
         )
-        .child(detail(l.enter_code(), subtle).max_lines(title_lines))
+        .child(detail(l.enter_code(), look.muted).max_lines(title_lines))
         .child(digits)
         .child(drain)
         .child(
@@ -598,7 +561,7 @@ pub fn code_card<S: 'static>(
                 .child(
                     text(left)
                         .font(figures(BODY))
-                        .color(subtle)
+                        .color(look.muted)
                         .grow(1.)
                         .shrink()
                         .truncate(),
@@ -612,11 +575,11 @@ pub fn code_card<S: 'static>(
                 .pt(S)
                 .mt(S)
                 .gap(S)
-                .border_sides([HAIRLINE, 0., 0., 0.], on.alpha(0.24))
+                .border_sides([HAIRLINE, 0., 0., 0.], look.rule)
                 .child(
                     text(other.request.client_name.clone())
                         .font(LABEL)
-                        .color(on)
+                        .color(look.ink)
                         .grow(1.)
                         .shrink()
                         .truncate(),
@@ -624,7 +587,7 @@ pub fn code_card<S: 'static>(
                 .child(
                     text(split_code(&other.request.code))
                         .font(figures(NAME))
-                        .color(on),
+                        .color(look.accent),
                 ),
         );
     }
@@ -632,7 +595,7 @@ pub fn code_card<S: 'static>(
         .key(r.pairing_id.clone())
         .role("alert")
         .radius(CARD_ROUND)
-        .fill(look.accent)
+        .fill(look.card)
 }
 
 /// The round mark over the folders while something is dragged in.

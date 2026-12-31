@@ -4,9 +4,9 @@ use crate::{
     i18n::current,
     icons,
     ui::{
-        button_with, code_card, detail, letters, meter, now_playing, picture, tile, Kind, Letters,
-        Look, Pairing, State, CARD_ROUND, CONTROL, COVER_ROW, DISPLAY, EDGE, LABEL, M, NAME,
-        OUTLINE, PAD, S, THUMB, XS,
+        button_with, code_card, detail, letters, meter, picture, tile, Kind, Letters, Look,
+        Pairing, State, CARD_ROUND, CONTROL, COVER, DISPLAY, EDGE, LABEL, M, NAME, OUTLINE, PAD, S,
+        THUMB, XS,
     },
     Command, Playing, TITLE,
 };
@@ -24,10 +24,10 @@ const MARGIN: f32 = 24.;
 const HEADER: f32 = 104.;
 const STEM: f32 = 12.;
 const BASELINE: f32 = 76.;
-/// One thing playing gets a card; more get a row each.
-const CARD: f32 = COVER_ROW;
-const ROW: f32 = 48.;
-const CODE: f32 = 154.;
+/// One thing playing gets a large cover; more get a row each.
+const CARD: f32 = COVER;
+const ROW: f32 = THUMB + S;
+const CODE: f32 = 137.;
 /// Rows beyond this only show in the window.
 const ROWS: usize = 4;
 
@@ -69,6 +69,8 @@ struct Summary {
     title: String,
     status: String,
     color: Color,
+    /// What the icon says when pointed at, which is all there is to see while the panel is closed.
+    tip: String,
     share: f32,
     sharing: bool,
     /// Whether sharing is paused; `None` while there's nothing to pause.
@@ -107,6 +109,7 @@ impl Summary {
                 s.status().0
             },
             color: s.status().1,
+            tip: format!("{}\n{}", s.title(), s.activity()),
             share: s.share(),
             sharing: s.is_sharing(),
             paused: v
@@ -400,7 +403,7 @@ impl Background {
 
     pub fn sync(&mut self, s: &State) {
         let summary = Summary::new(s);
-        let tip = format!("{}\n{}", summary.title, summary.status);
+        let tip = summary.tip.clone();
         let shown = (summary.mark(), tip.clone(), summary.paused);
         if self.shown.as_ref() != Some(&shown) {
             if self.shown.as_ref().map(|old| old.0) != Some(shown.0) {
@@ -461,16 +464,14 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
             })
             .h(CODE),
         );
-    } else if let [only] = &s.playing[..] {
-        let art = only.playing.art.as_ref();
-        body = body.child(now_playing(&only.playing.title, &only.device, art, still, None).h(CARD));
     } else if !s.playing.is_empty() {
+        let size = if s.playing.len() == 1 { COVER } else { THUMB };
         let rows = s.playing.iter().take(ROWS);
         body = body.child(
             col()
                 .w_full()
                 .px(PAD)
-                .children(rows.map(|row| playing(row, look, still))),
+                .children(rows.map(|row| playing(row, size, look, still))),
         );
     }
 
@@ -549,7 +550,7 @@ fn header(p: &Panel) -> El {
         .fill(look.ground)
         .child(
             p.letters
-                .view(s.share, STEM, BASELINE, 0., true)
+                .view(s.share, STEM, BASELINE, true)
                 .absolute(WIDTH - EDGE - letters, 0.),
         )
         .child(
@@ -572,12 +573,13 @@ fn header(p: &Panel) -> El {
         )
 }
 
-fn playing(item: &Row, look: Look, still: bool) -> El {
+fn playing(item: &Row, size: f32, look: Look, still: bool) -> El {
+    let height = if size == COVER { CARD } else { ROW };
     let art = match &item.playing.art {
-        Some(art) => picture(art, THUMB, look),
-        None => tile(&icons::MUSIC, THUMB, &item.playing.title),
+        Some(art) => picture(art, size, look),
+        None => tile(size, &item.playing.title),
     };
-    row().w_full().h(ROW).center_y().gap(M).child(art).child(
+    row().w_full().h(height).center_y().gap(M).child(art).child(
         col()
             .grow(1.)
             .shrink()

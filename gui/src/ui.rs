@@ -35,14 +35,17 @@ use uuid::Uuid;
 
 pub const WIDTH: f32 = 900.;
 pub const HEIGHT: f32 = 460.;
-const LEFT: f32 = 278.;
-/// The width of an l, and how far down the letters stand. The l's miss the window's buttons.
-const STEM: f32 = 30.;
-const BASELINE: f32 = 224.;
+/// The pine card's width.
+const LEFT: f32 = 246.;
+/// The width of an l, and how far down the card the letters stand: level with the second folder's
+/// cover. The l's miss the window's buttons.
+const STEM: f32 = 26.;
+const BASELINE: f32 = HEAD + COVER_ROW + PAD + COVER;
 /// How much smaller the letters are on a short display.
 const SMALLER: f32 = 0.6;
-const SIDE: f32 = 278.;
-/// The pine that shows around the folders and devices.
+/// The width of the devices.
+const SIDE: f32 = 284.;
+/// Around the pine card and the sections beside it.
 const GAP: f32 = S;
 const MENU: f32 = 220.;
 const DIALOG: f32 = 380.;
@@ -474,9 +477,14 @@ impl State {
             };
             return (words, look.warn);
         }
-        match v.playing.len() {
-            0 => (l.sharing_status().into(), look.muted),
-            n => (l.devices_playing(n), look.accent),
+        (l.sharing_folders(v.folders.len()), look.muted)
+    }
+
+    /// The same for the menu bar icon, where nothing else says that something is playing.
+    pub fn activity(&self) -> String {
+        match &self.server {
+            Some(v) if self.is_streaming() => current().devices_playing(v.playing.len()),
+            _ => self.status().0,
         }
     }
 
@@ -530,16 +538,35 @@ fn add_folder(tx: &mut Tx) {
     )
 }
 
-/// The "…" beside a folder or device, and the menu it opens under an optional `header`.
-fn options(
-    s: &State,
+/// What a folder's or device's row can do.
+struct Options<'a> {
     key: String,
-    name: &str,
+    /// Whose they are.
+    name: &'a str,
+    /// Over the items.
     header: Option<String>,
+    /// Each one's id and words, and whether it takes something away.
     items: Vec<(&'static str, &'static str, bool)>,
+    /// The dots show all the time, because the row needs attention.
+    shown: bool,
+}
+
+/// Adds the "…" to a row, and the menu it opens. The dots show while the pointer or the keyboard is
+/// on the row. A right-click opens the menu too.
+fn with_options(
+    row: El,
+    s: &State,
+    options: Options,
     look: Look,
     pick: impl Fn(&mut State, &str, &mut Tx) + 'static,
 ) -> El {
+    let Options {
+        key,
+        name,
+        header,
+        items,
+        shown,
+    } = options;
     let trigger = icon_button(
         &key,
         &icons::DOTS,
@@ -550,6 +577,9 @@ fn options(
     )
     // The dots are well inside it.
     .ml(-S);
+    let open = s.menu.as_ref().is_some_and(|menu| menu.key == key);
+    let trigger = trigger.group_opacity(if shown || open { 1. } else { 0. }, 1.);
+    let row = row.hover_group();
     let pick: Pick = Rc::new(pick);
     if s.native_menus {
         let mut menu = PopupMenu::new();
@@ -562,11 +592,11 @@ fn options(
             }
             menu = menu.item(PopupItem::new(*id, *label).destructive(*destructive));
         }
-        return trigger.on_press(move |_: &mut State, tx: &mut Tx| {
+        let open = Rc::new(move |anchor: rune::PopupAnchor, tx: &mut Tx| {
             let pick = pick.clone();
             tx.popup_menu(
                 menu.clone(),
-                key.clone(),
+                anchor,
                 move |s: &mut State, picked: Option<&str>, tx: &mut Tx| {
                     if let Some(id) = picked {
                         pick(s, id, tx)
@@ -574,9 +604,15 @@ fn options(
                 },
             )
         });
+        let at_pointer = open.clone();
+        return row
+            .on_secondary_press(move |_: &mut State, at, tx| at_pointer(at.into(), tx))
+            .child(
+                trigger.on_press(move |_: &mut State, tx: &mut Tx| open(key.clone().into(), tx)),
+            );
     }
     // Rune has no native popup presenter on Linux.
-    trigger.on_press(move |s: &mut State, _: &mut Tx| {
+    let open = Rc::new(move |s: &mut State| {
         s.menu = Some(OpenMenu {
             key: key.clone(),
             header: header.clone(),
@@ -586,7 +622,10 @@ fn options(
                 .collect(),
             pick: pick.clone(),
         })
-    })
+    });
+    let from_row = open.clone();
+    row.on_secondary_press(move |s: &mut State, _, _| from_row(s))
+        .child(trigger.on_press(move |s: &mut State, _: &mut Tx| open(s)))
 }
 
 fn open_menu(menu: &OpenMenu, look: Look) -> El {
@@ -676,7 +715,7 @@ fn notice(s: &State, look: Look) -> Option<El> {
         inside
             .key("notice")
             .radius(CARD_ROUND)
-            .fill(look.control)
+            .fill(look.card)
             .role("status")
             .min_h(NOTICE)
             .mx(INSET)
@@ -784,13 +823,12 @@ fn main_section(label: &str) -> El {
 }
 
 /// The right of the window: devices and codes, or help.
-fn side_section(label: &str, look: Look) -> El {
+fn side_section(label: &str) -> El {
     col()
         .role("region")
         .label(label.to_owned())
         .w(SIDE)
         .min_h(0.)
-        .fill(look.panel)
 }
 
 /// Scrollable region between a section's head and foot.
@@ -804,32 +842,6 @@ fn middle(key: &str, content: El) -> El {
         .scroll(ScrollSpec::default())
 }
 
-/// The folders and devices on one sheet, on the pine.
-fn sheet(main: El, side: El, look: Look) -> El {
-    row()
-        .grow(1.)
-        .shrink()
-        .min_w(0.)
-        .min_h(0.)
-        .items_stretch()
-        .mt(GAP)
-        .mr(GAP)
-        .mb(GAP)
-        .child(
-            row()
-                .key("sheet")
-                .grow(1.)
-                .shrink()
-                .min_w(0.)
-                .min_h(0.)
-                .items_stretch()
-                .clip_rounded(CARD_ROUND)
-                .fill(look.ground)
-                .child(main)
-                .child(side),
-        )
-}
-
 /// Over the folders while something is dragged across the window.
 fn landing_place(look: Look, l: Locale) -> El {
     col()
@@ -837,15 +849,13 @@ fn landing_place(look: Look, l: Locale) -> El {
         .absolute(0., 0.)
         .w_full()
         .h_full()
-        .px(GAP)
-        .py(GAP)
         .raise()
         .child(
             col()
                 .w_full()
                 .grow(1.)
                 .center()
-                .radius(ROUND)
+                .radius(CARD_ROUND)
                 .fill(look.ground)
                 .border(OUTLINE, look.accent)
                 .child(landing(look).mb(L))
@@ -882,30 +892,14 @@ fn library_summary(v: &Snapshot, l: Locale) -> String {
     }
 }
 
-/// The left of the window: the letters, the server under them, and what to do with it.
+/// The pine card at the left: the letters, the server under them, and what to do with it.
 fn server(s: &State, scale: f32, cx: &mut Cx<State>, l: Locale) -> El {
     let look = Look::on_pine();
     let (status, color) = s.status();
-    let playing = s.is_streaming();
-    let mut status = row().w_full().items_start().gap(S).child(
-        text(status)
-            .key("status")
-            .role("status")
-            .font(LABEL)
-            .color(color)
-            .shrink()
-            .wrap(),
-    );
-    if playing {
-        status = status.child(
-            row()
-                .pt(XS)
-                .child(meter(look.accent, cx.is_reduced_motion())),
-        );
-    }
     let name = s.title();
-    let mut identity = col()
+    let identity = col()
         .w_full()
+        .px(S)
         .gap(XS)
         .child(
             text(name.to_owned())
@@ -916,15 +910,14 @@ fn server(s: &State, scale: f32, cx: &mut Cx<State>, l: Locale) -> El {
                 .max_lines(2)
                 .help_when_truncated(name.to_owned()),
         )
-        .child(status);
-    let address = s
-        .server
-        .as_ref()
-        .filter(|v| !v.folders.is_empty() && !v.paused && s.failure.is_none())
-        .and_then(home::address);
-    if let Some(address) = address {
-        identity = identity.child(copy_address(s, address, look, l));
-    }
+        .child(
+            text(status)
+                .key("status")
+                .role("status")
+                .font(LABEL)
+                .color(color)
+                .wrap(),
+        );
 
     let action =
         |key, glyph: Option<&'static rune::Icon>, label, kind, act: fn(&mut State, &mut Tx)| {
@@ -974,7 +967,7 @@ fn server(s: &State, scale: f32, cx: &mut Cx<State>, l: Locale) -> El {
                 }
             })
     };
-    let mut controls = row().w_full().mt(XL).gap(S);
+    let mut controls = row().w_full().mt(L).gap(S);
     let alone = main.is_none();
     if let Some(main) = main {
         controls = controls.child(main);
@@ -1005,56 +998,20 @@ fn server(s: &State, scale: f32, cx: &mut Cx<State>, l: Locale) -> El {
         .label(s.title().to_owned())
         .w(LEFT)
         .min_h(0.)
-        .px(EDGE)
+        .px(PAD)
         .pt(HEAD)
-        .pb(EDGE)
+        .pb(PAD)
+        .clip_rounded(CARD_ROUND)
+        .fill(look.ground)
         .window_drag()
         .child(
             s.letters
-                .view(
-                    s.share(),
-                    stem,
-                    BASELINE * scale,
-                    cx.full_screen_top_inset(),
-                    cx.is_reduced_motion(),
-                )
+                .view(s.share(), stem, BASELINE * scale, cx.is_reduced_motion())
                 .absolute((LEFT - letters::width(stem)) / 2., 0.),
         )
         .child(spacer())
         .child(identity)
         .child(controls)
-}
-
-/// The server's address, which copies itself.
-fn copy_address(s: &State, address: String, look: Look, l: Locale) -> El {
-    let copied = s.just_copied();
-    let (words, glyph, color) = if copied {
-        (l.copied().to_owned(), &icons::CHECK, look.accent)
-    } else {
-        (address.clone(), &icons::COPY, look.muted)
-    };
-    row().child(
-        row()
-            .key("server-address")
-            .role("button")
-            .label(l.copy())
-            .focusable(true)
-            .h(SMALL_CONTROL)
-            .px(S)
-            .ml(-S)
-            .gap(S)
-            .center_y()
-            .radius(ROUND)
-            .hover(look.hover)
-            .press(look.press)
-            .focus_ring(OUTLINE, OUTLINE, look.accent)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                tx.copy(address.clone());
-                s.copied = Some(Instant::now());
-            })
-            .child(text(words).font(BODY).color(color).shrink().truncate())
-            .child(icon(glyph, 13.).color(color)),
-    )
 }
 
 /// The system's own font, or the toolkit's Inter where that could be anything.
@@ -1103,7 +1060,7 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
             home::home(s, v, look, cx, l)
         }
     } else {
-        (main_section(TITLE), side_section("", look))
+        (main_section(TITLE), side_section(""))
     };
     let main = if s.dropping {
         main.child(landing_place(look, l))
@@ -1119,9 +1076,12 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .items_stretch()
         .min_h(HEIGHT)
         .shrink()
+        .px(GAP)
+        .py(GAP)
         .child(server(s, scale, cx, l))
-        .child(sheet(main, side, look));
-    let mut root = col().key("root").w_full().fill(Color::srgb(PINE)).pt(inset);
+        .child(main.ml(GAP))
+        .child(side);
+    let mut root = col().key("root").w_full().fill(look.ground).pt(inset);
     if fills {
         body = body.grow(1.).min_h(0.);
         root = root.h(cx.window_height());

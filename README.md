@@ -32,8 +32,8 @@ computer, and the server never writes to them.
    by name. If the server asks for a code, enter the one shown on your computer.
 
 The window shows your folders, your devices and what they're playing. You can
-pause sharing, or select **…** to rename, rescan or stop sharing a folder and to
-disconnect a device. **Settings** has the server's name, its address, starting
+pause sharing, or point at a folder or device and select **…** to rename, rescan or
+stop sharing a folder and to disconnect a device. A right-click works too. **Settings** has the server's name, its address, starting
 at login and never sleeping. On macOS and Windows, the server already prevents
 idle sleep during playback and for ten minutes afterward.
 
