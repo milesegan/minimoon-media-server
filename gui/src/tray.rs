@@ -455,7 +455,7 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
         .px(PAD)
         .py(PAD)
         .gap(M)
-        .fill(look.ground);
+        .fill(look.sheet);
     if let Some(code) = &s.code {
         body = body.child(
             code_card(code, &[], 1, "panel-dismiss", look, |p: &mut Panel, id| {
@@ -524,7 +524,7 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
     let card = col()
         .size(WIDTH, s.height())
         .clip_rounded(CARD_ROUND)
-        .fill(look.ground)
+        .fill(look.sheet)
         .child(header(p))
         .child(body.child(buttons));
     el().px(MARGIN).py(MARGIN).child(

@@ -490,7 +490,7 @@ fn a_dragged_folder_has_somewhere_to_land() {
     settle(&mut rt);
     let [x, y, w, h] = rt.presented("landing").unwrap().0;
     assert_eq!([x, y], [GAP + LEFT + GAP, GAP]);
-    assert_eq!([x + w, y + h], [WIDTH - GAP - SIDE, HEIGHT - GAP]);
+    assert_eq!([x + w, y + h], [WIDTH - GAP - SIDE - GAP, HEIGHT - GAP]);
 }
 
 #[test]

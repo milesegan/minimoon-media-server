@@ -24,12 +24,12 @@ const RED: u32 = 0x993324;
 /// The colors of one appearance, by what they're for.
 #[derive(Clone, Copy)]
 pub struct Look {
-    /// The page, behind everything.
+    /// The window, behind the sheets.
     pub ground: Color,
-    /// What stands out from the page: a waiting code, news, and squares behind icons.
+    /// What folders, devices, menus and dialogs are on.
+    pub sheet: Color,
+    /// What stands out from a sheet: a waiting code, news, and squares behind icons.
     pub card: Color,
-    /// Menus and dialogs, over the page.
-    pub panel: Color,
     pub control: Color,
     pub input: Color,
     pub ink: Color,
@@ -52,6 +52,8 @@ pub struct Look {
     pub danger: Color,
     /// Over the window, behind a dialog.
     pub veil: Color,
+    /// The light on the top edge of what's raised.
+    light: Color,
     shadow: Color,
 }
 
@@ -62,8 +64,8 @@ impl Look {
             let cream = c(0xf1f1e8);
             Self {
                 ground: c(GROUND),
-                card: c(0x1a2824),
-                panel: c(0x1a2824),
+                sheet: c(0x17221e),
+                card: c(0x22332c),
                 control: c(0x2f433b),
                 input: c(GROUND),
                 ink: cream,
@@ -80,14 +82,15 @@ impl Look {
                 warn: c(0xffd95c),
                 danger: c(0xffac99),
                 veil: c(GROUND).alpha(0.75),
-                shadow: c(0).alpha(0.5),
+                light: c(WHITE).alpha(0.1),
+                shadow: c(0).alpha(0.45),
             }
         } else {
             let ink = c(0x17211d);
             Self {
-                ground: c(0xf5f4ec),
-                card: c(0xe6e8dc),
-                panel: c(WHITE),
+                ground: c(0xe6e8dc),
+                sheet: c(0xf9f8f2),
+                card: c(0xe9ebe0),
                 control: c(0xe6e8dc),
                 input: c(WHITE),
                 ink,
@@ -105,7 +108,8 @@ impl Look {
                 warn: c(0x6e4a00),
                 danger: c(RED),
                 veil: c(GROUND).alpha(0.4),
-                shadow: c(GROUND).alpha(0.22),
+                light: c(WHITE),
+                shadow: c(GROUND).alpha(0.16),
             }
         }
     }
@@ -119,6 +123,7 @@ impl Look {
             ink: cream,
             muted: cream.alpha(0.75),
             rule: cream.alpha(0.14),
+            light: cream.alpha(0.2),
             ..Self::new(true)
         }
     }
@@ -128,8 +133,20 @@ impl Look {
         self.press
     }
 
+    /// Lifts something a little off what it's on.
+    pub fn lifted(self, el: El) -> El {
+        el.shadow(HAIRLINE, XS, self.shadow)
+    }
+
+    /// The same, with light on its top edge: sheets, plain buttons and a switch's knob.
+    pub fn raised(self, el: El) -> El {
+        self.lifted(el)
+            .border_gradient(HAIRLINE, self.light, self.light.alpha(0.))
+    }
+
+    /// A menu or a dialog, over everything else.
     pub fn floating(self, el: El) -> El {
-        el.fill(self.panel)
+        el.fill(self.sheet)
             .radius(CARD_ROUND)
             .border(HAIRLINE, self.rule)
             .shadow(L, 2. * L, self.shadow)
@@ -276,15 +293,18 @@ impl Kind {
     fn dress(self, button: El, look: Look) -> El {
         let button = button.focus_ring(OUTLINE, OUTLINE, look.accent);
         match self {
-            Self::Primary => button
+            Self::Primary => look
+                .lifted(button)
                 .fill(look.accent)
                 .hover_fill(look.accent_hover)
                 .press_fill(look.accent_press),
-            Self::Danger => button
+            Self::Danger => look
+                .lifted(button)
                 .fill(Color::srgb(RED))
                 .hover(look.hover)
                 .press(look.press),
-            Self::Raised => button
+            Self::Raised => look
+                .raised(button)
                 .fill(look.control)
                 .hover(look.hover)
                 .press(look.press),
@@ -429,7 +449,7 @@ pub fn switch(
         .motion(motion::SNAPPY)
         .on_press(flip)
         .child(
-            el().key(format!("{key}-knob"))
+            look.raised(el().key(format!("{key}-knob")))
                 .size(knob, knob)
                 .radius(knob / 2.)
                 .fill(Color::srgb(WHITE))
@@ -482,7 +502,8 @@ fn plain_tile(size: f32, color: Color) -> El {
 
 /// A square picture.
 pub fn picture(art: &Pixels, size: f32, look: Look) -> El {
-    el().size(size, size)
+    look.lifted(el())
+        .size(size, size)
         .clip_rounded(ROUND)
         .a11y_hidden()
         .pixels_fit(art, SurfaceFit::Fill)

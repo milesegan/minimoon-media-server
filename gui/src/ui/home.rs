@@ -165,7 +165,7 @@ fn places(many: bool) -> ([(f32, f32, f32); 3], f32) {
 }
 
 /// Stands in for the covers of a folder that has none.
-fn blank_fan(name: &str, many: bool) -> El {
+fn blank_fan(name: &str, many: bool, look: Look) -> El {
     let (places, width) = places(many);
     let mut fan = el().size(width, places[0].2).a11y_hidden();
     for (n, (left, top, size)) in places.into_iter().enumerate().rev() {
@@ -173,7 +173,7 @@ fn blank_fan(name: &str, many: bool) -> El {
             0 => tile(size, name),
             depth => back_tile(size, name, depth),
         };
-        fan = fan.child(tile.absolute(left, top));
+        fan = fan.child(look.lifted(tile).absolute(left, top));
     }
     fan
 }
@@ -214,7 +214,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
     let covers = v.art.get(&id).map_or(&[][..], |art| &art.covers);
 
     let mut leading = if covers.is_empty() {
-        blank_fan(&f.name, many)
+        blank_fan(&f.name, many, look)
     } else {
         fan(covers, many, asleep, look)
     };
@@ -293,7 +293,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
         .mx(INSET)
         .pl(PAD)
         .pr(XS)
-        .radius(CARD_ROUND)
+        .radius(ROUND)
         .gap(M)
         .center_y()
         .hover(look.hover)
@@ -357,7 +357,7 @@ fn add_here(look: Look, l: Locale) -> El {
         .px(PAD)
         // To where the other folders' names start.
         .gap(FAN + M - COVER)
-        .radius(CARD_ROUND)
+        .radius(ROUND)
         .center_y()
         .hover(look.hover)
         .on_press(|_: &mut State, tx: &mut Tx| add_folder(tx))
@@ -483,7 +483,7 @@ fn device_row(
         .mx(INSET)
         .pl(PAD)
         .pr(XS)
-        .radius(CARD_ROUND)
+        .radius(ROUND)
         .center_y()
         .gap(M)
         .hover(look.hover)

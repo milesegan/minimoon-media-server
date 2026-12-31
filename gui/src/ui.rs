@@ -44,8 +44,8 @@ const BASELINE: f32 = HEAD + COVER_ROW + PAD + COVER;
 /// How much smaller the letters are on a short display.
 const SMALLER: f32 = 0.6;
 /// The width of the devices.
-const SIDE: f32 = 284.;
-/// Around the pine card and the sections beside it.
+const SIDE: f32 = 276.;
+/// Around and between the pine card and the sheets beside it.
 const GAP: f32 = S;
 const MENU: f32 = 220.;
 const DIALOG: f32 = 380.;
@@ -831,6 +831,11 @@ fn side_section(label: &str) -> El {
         .min_h(0.)
 }
 
+/// Puts a section on a sheet of its own.
+fn on_sheet(section: El, look: Look) -> El {
+    look.raised(section.fill(look.sheet).radius(CARD_ROUND))
+}
+
 /// Scrollable region between a section's head and foot.
 fn middle(key: &str, content: El) -> El {
     content
@@ -856,7 +861,7 @@ fn landing_place(look: Look, l: Locale) -> El {
                 .grow(1.)
                 .center()
                 .radius(CARD_ROUND)
-                .fill(look.ground)
+                .fill(look.sheet)
                 .border(OUTLINE, look.accent)
                 .child(landing(look).mb(L))
                 .child(text(l.drop_here()).font(HEADING).color(look.ink))
@@ -992,7 +997,7 @@ fn server(s: &State, scale: f32, cx: &mut Cx<State>, l: Locale) -> El {
     }
 
     let stem = STEM * scale;
-    col()
+    look.lifted(col())
         .key("server")
         .role("region")
         .label(s.title().to_owned())
@@ -1079,8 +1084,9 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .px(GAP)
         .py(GAP)
         .child(server(s, scale, cx, l))
-        .child(main.ml(GAP))
-        .child(side);
+        .gap(GAP)
+        .child(on_sheet(main, look))
+        .child(on_sheet(side, look));
     let mut root = col().key("root").w_full().fill(look.ground).pt(inset);
     if fills {
         body = body.grow(1.).min_h(0.);
