@@ -1,4 +1,4 @@
-//! minimoon-media-server: the LAN media server behind the MiniMoon and Ollumo apps, speaking
+//! ollumo-media-server: the LAN media server behind the MiniMoon and Ollumo apps, speaking
 //! the MiniMoon Media Protocol (MMP) v1 (`docs/minimoon-media-protocol-v1.md`).
 
 pub mod bonjour;

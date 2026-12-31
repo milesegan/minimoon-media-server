@@ -1,7 +1,7 @@
 //! First launch, settings, and what to do when the server can't start.
 use super::home::{self, address, copy_button, step};
 use super::*;
-use minimoon_media_server::server::BindError;
+use ollumo_media_server::server::BindError;
 use rune::Icon;
 
 /// The field for the server's name.

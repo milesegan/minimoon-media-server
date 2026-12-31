@@ -16,35 +16,23 @@ fn refuses_replays_and_prereleases() {
 
 #[test]
 fn only_a_signed_archive_for_this_release_can_replace_the_install() -> Result<()> {
-    // Copies from before the rename to Ollumo, and those from the disk image since.
-    for app in ["MiniMoon Media Server.app", "Ollumo Media Server.app"] {
+    // An update keeps the folder of a copy that someone renamed.
+    for app in ["Ollumo Media Server.app", "Media.app"] {
         replaces(app).with_context(|| app.to_owned())?;
     }
     Ok(())
 }
 
-/// Every copy installed so far looks for exactly these.
+/// Copies since v1.3.0 look for exactly these.
 #[test]
 fn installed_copies_find_the_next_update() {
     let name = asset(&Version::new(1, 3, 0));
-    assert!(name.starts_with("MiniMoon-Media-Server-1.3.0-") && name.ends_with(".tar.gz"));
+    assert!(name.starts_with("Ollumo-Media-Server-1.3.0-") && name.ends_with(".tar.gz"));
     let info = include_str!("../../../Info.plist");
     assert!(info.contains("<string>com.plastaq.minimoon-media-server</string>"));
-    assert!(info.contains("<string>minimoon-media-server-gui</string>"));
+    assert!(info.contains("<string>ollumo-media-server-gui</string>"));
     #[cfg(target_os = "macos")]
-    assert_eq!(ARCHIVED_APP, "MiniMoon Media Server.app");
-}
-
-#[test]
-fn an_updated_copy_shows_the_new_name() {
-    // macOS swaps in the strings' name only for a folder with the plist's name.
-    let info = include_str!("../../../Info.plist");
-    let after = info.split_once("CFBundleDisplayName</key>").unwrap().1;
-    assert!(after
-        .trim_start()
-        .starts_with("<string>MiniMoon Media Server</string>"));
-    let strings = include_str!("../../../InfoPlist.strings");
-    assert!(strings.contains(&format!("CFBundleDisplayName = \"{}\";", crate::TITLE)));
+    assert_eq!(ARCHIVED_APP, "Ollumo Media Server.app");
 }
 
 fn replaces(app: &str) -> Result<()> {
@@ -60,7 +48,7 @@ fn replaces(app: &str) -> Result<()> {
             binary.clone()
         }
     };
-    let relative = inside("MiniMoon Media Server.app");
+    let relative = inside("Ollumo Media Server.app");
     let installed = tmp.path().join(inside(app));
     fs::create_dir_all(installed.parent().unwrap())?;
     fs::copy(std::env::current_exe()?, &installed)?;

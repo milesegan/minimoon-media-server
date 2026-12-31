@@ -2,19 +2,19 @@
 mod console;
 
 use anyhow::{bail, Context, Result};
-use minimoon_media_server::library::{
+use ollumo_media_server::library::{
     IndexActivity, LibraryOptions, SharedFolderStatus, NOT_INDEXED_YET,
 };
-use minimoon_media_server::network::preferred_bind_ip;
-use minimoon_media_server::settings::{default_data_dir, AuthMode};
-use minimoon_media_server::{MediaServer, ServerOptions};
+use ollumo_media_server::network::preferred_bind_ip;
+use ollumo_media_server::settings::{default_data_dir, AuthMode};
+use ollumo_media_server::{MediaServer, ServerOptions};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing_subscriber::filter::LevelFilter;
 
-const USAGE: &str = "usage: minimoon-media-server [options] [<folder>...]
+const USAGE: &str = "usage: ollumo-media-server [options] [<folder>...]
 
 Shares folders with the MiniMoon and Ollumo apps over the MiniMoon Media Protocol.
 Folders given here are added to the saved shared folders.

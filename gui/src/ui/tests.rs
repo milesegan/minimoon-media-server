@@ -3,7 +3,7 @@ use crate::{
     covers::{Cover, FolderArt},
     Playing,
 };
-use minimoon_media_server::{
+use ollumo_media_server::{
     library::IndexActivity, scan::ScanError, server::BindError, settings::PairedDevice,
     volume::Unavailable,
 };
@@ -62,9 +62,9 @@ fn press(rt: &mut Runtime<State>, key: &str) {
 fn removed_folder() -> RemovedFolder {
     let data = tempfile::tempdir().unwrap();
     let media = tempfile::tempdir().unwrap();
-    let mut options = minimoon_media_server::LibraryOptions::new(data.path());
+    let mut options = ollumo_media_server::LibraryOptions::new(data.path());
     options.watch = false;
-    let library = minimoon_media_server::Library::start(options).unwrap();
+    let library = ollumo_media_server::Library::start(options).unwrap();
     let id = library.add_shared_folder(media.path(), None).unwrap();
     library.remove_shared_folder(id).unwrap()
 }
@@ -556,7 +556,7 @@ fn the_letters_end_level_with_the_second_cover() {
 
 #[tokio::test]
 async fn a_folder_that_stops_being_shared_can_come_back() -> anyhow::Result<()> {
-    use minimoon_media_server::{LibraryOptions, MediaServer, ServerOptions};
+    use ollumo_media_server::{LibraryOptions, MediaServer, ServerOptions};
     let (data, media) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let mut options = ServerOptions::new(LibraryOptions::new(data.path()));
     options.bind = "127.0.0.1".parse()?;
@@ -836,7 +836,7 @@ fn another_copy_of_the_app_is_never_worked_around() {
 
 #[tokio::test]
 async fn retry_recovers_startup_and_resume_on_the_same_port() -> anyhow::Result<()> {
-    use minimoon_media_server::{LibraryOptions, MediaServer, ServerOptions};
+    use ollumo_media_server::{LibraryOptions, MediaServer, ServerOptions};
     use std::net::TcpListener;
     let data = tempfile::tempdir()?;
     let occupied = TcpListener::bind("127.0.0.1:0")?;

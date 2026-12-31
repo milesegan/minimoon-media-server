@@ -15,7 +15,7 @@ use crate::{
     tray::Background,
     Command, Done, Failure, Outcome, Snapshot, TITLE,
 };
-use minimoon_media_server::{
+use ollumo_media_server::{
     http::pairing::PairingRequest,
     library::{RemovedFolder, SharedFolderStatus},
     settings::default_server_name,
@@ -137,7 +137,7 @@ impl State {
     pub fn new(data_dir: PathBuf, commands: UnboundedSender<Command>) -> Self {
         let there = |dir: Option<PathBuf>| dir.filter(|dir| dir.is_dir());
         Self {
-            saved_name: minimoon_media_server::settings::Settings::peek(&data_dir)
+            saved_name: ollumo_media_server::settings::Settings::peek(&data_dir)
                 .filter(|settings| !settings.shared_folders.is_empty())
                 .map(|settings| settings.display_name()),
             music: there(dirs::audio_dir()),

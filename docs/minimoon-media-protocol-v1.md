@@ -1,6 +1,6 @@
 # MiniMoon Media Protocol (MMP) v1
 
-- **Server:** `minimoon-media-server` implements MMP 1.0.
+- **Server:** `ollumo-media-server` implements MMP 1.0.
 - **Clients:** MMP is designed for MiniMoon (macOS, iOS, tvOS) and Ollumo (tvOS, macOS).
 - **MMP only:** the server speaks only MMP. The Sync app's protocol (`/files`, `/file-by-path` on port 41324) is dropped, not kept alongside. The apps handle the move from it to MMP; that transition is outside this spec.
 - **Read-only:** clients never write anything to the server or its folders. Every index and item route is a GET; the only POSTs are the pairing routes, which record a device in the server's own settings (§4). Watch progress, play counts, favourites and every other kind of per-user state stay on the client device, as they do today.
@@ -123,7 +123,7 @@ There is one household and no user accounts. Every client that can reach the ser
   "id": "6f1c…", "name": "Living Room Mac mini",
   "auth": "none",
   "protocol": {"major": 1, "minor": 0, "features": ["art-resize", "events"]},
-  "software": {"name": "minimoon-media-server", "version": "5.0.0"},
+  "software": {"name": "ollumo-media-server", "version": "5.0.0"},
   "sharedFolders": [{"id": "a41f…", "name": "Music", "available": true},
                     {"id": "0c9e…", "name": "Movies", "available": false}],
   "index": {"etag": "W/\"9f2c…\"", "filesEtag": "W/\"18d4…\""}

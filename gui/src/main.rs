@@ -10,7 +10,7 @@ mod updates;
 
 use anyhow::{bail, Context, Result};
 use covers::{Covers, FolderArt};
-use minimoon_media_server::{
+use ollumo_media_server::{
     library::{LibraryOptions, RemovedFolder, SharedFolderStatus},
     network::{free_port_after, is_server_on, preferred_bind_ip},
     server::BindError,
@@ -35,8 +35,7 @@ use ui::State;
 use uuid::Uuid;
 
 const TITLE: &str = "Ollumo Media Server";
-const USAGE: &str =
-    "usage: minimoon-media-server-gui [--data-dir <dir>] [--port <port>] [--hidden]";
+const USAGE: &str = "usage: ollumo-media-server-gui [--data-dir <dir>] [--port <port>] [--hidden]";
 
 #[derive(Default)]
 struct Snapshot {
@@ -770,25 +769,25 @@ mod tests {
     fn detects_macos_app_bundles() {
         assert_eq!(
             macos_app_bundle(Path::new(
-                "/Applications/Ollumo Media Server.app/Contents/MacOS/minimoon-media-server-gui"
+                "/Applications/Ollumo Media Server.app/Contents/MacOS/ollumo-media-server-gui"
             )),
             Some(PathBuf::from("/Applications/Ollumo Media Server.app"))
         );
         assert_eq!(
             macos_app_bundle(Path::new(
-                "/Applications/MiniMoon.APP/Contents/MacOS/minimoon-media-server-gui"
+                "/Applications/MiniMoon.APP/Contents/MacOS/ollumo-media-server-gui"
             )),
             Some(PathBuf::from("/Applications/MiniMoon.APP"))
         );
         assert_eq!(
             macos_app_bundle(Path::new(
-                "/Users/me/target/release/minimoon-media-server-gui"
+                "/Users/me/target/release/ollumo-media-server-gui"
             )),
             None
         );
         assert_eq!(
             macos_app_bundle(Path::new(
-                "/Applications/MiniMoon/Contents/MacOS/minimoon-media-server-gui"
+                "/Applications/MiniMoon/Contents/MacOS/ollumo-media-server-gui"
             )),
             None
         );

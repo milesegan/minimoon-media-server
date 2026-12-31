@@ -51,10 +51,10 @@ Server first and move it to the Trash. On Windows, the installer replaces it.
 
 The app checks for updates at launch. You can also select **Check for updates**
 in **Settings**, in the icon's menu or, on macOS, in the app's menu.
-Starting with v1.0.8, select **Install update** to verify and install a signed
-update, then **Restart now** once playback stops.
+Select **Install update** to verify and install a signed update, then
+**Restart now** once playback stops.
 
-If you're upgrading from an earlier version or the app can't update itself,
+If you're upgrading from v1.3.0 or earlier, or the app can't update itself,
 download the latest installer from [GitHub Releases](https://github.com/milesegan/ollumo-media-server/releases/latest).
 
 ## Command line
@@ -67,12 +67,12 @@ Use Cargo from a stable Rust installation to build the CLI from GitHub.
 This example shares two folders with pairing enabled.
 
 ```sh
-cargo install --locked --git https://github.com/milesegan/ollumo-media-server minimoon-media-server
-minimoon-media-server --pairing ~/Music ~/Movies
+cargo install --locked --git https://github.com/milesegan/ollumo-media-server ollumo-media-server
+ollumo-media-server --pairing ~/Music ~/Movies
 ```
 
 Use paths to existing folders. Each path is added to the saved list. On later
-runs, start the server with just `minimoon-media-server`. The terminal shows
+runs, start the server with just `ollumo-media-server`. The terminal shows
 scan progress, folder availability, unreadable paths and pairing codes.
 Press Ctrl+C to stop the server.
 
@@ -152,10 +152,10 @@ for X11.
 
 ```sh
 # Run the desktop app with separate test data and an available port
-cargo run --locked -p minimoon-media-server-gui -- --data-dir ./test-data --port 0
+cargo run --locked -p ollumo-media-server-gui -- --data-dir ./test-data --port 0
 
 # Build the desktop app in release mode
-cargo build --locked --release -p minimoon-media-server-gui
+cargo build --locked --release -p ollumo-media-server-gui
 
 # Run the CLI from the checkout
 cargo run --locked --release -- ~/Music ~/Movies
@@ -174,7 +174,7 @@ The desktop app runs `MediaServer` in the same process as the UI.
 In an async function, pass the data directory and the path of a folder to share.
 
 ```rust
-use minimoon_media_server::{LibraryOptions, MediaServer, ServerOptions};
+use ollumo_media_server::{LibraryOptions, MediaServer, ServerOptions};
 
 let options = ServerOptions::new(LibraryOptions::new(data_dir));
 let server = MediaServer::start(options).await?;

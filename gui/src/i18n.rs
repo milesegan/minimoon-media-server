@@ -327,7 +327,7 @@ impl Locale {
 impl Locale {
     pub fn bind_message(
         self,
-        failure: &minimoon_media_server::server::BindError,
+        failure: &ollumo_media_server::server::BindError,
     ) -> (String, &'static str) {
         use std::io::ErrorKind;
         let port = failure.port;

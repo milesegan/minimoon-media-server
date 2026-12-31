@@ -1,5 +1,5 @@
 [package]
-name = "minimoon-media-server-gui"
+name = "ollumo-media-server-gui"
 version = "1.3.0"
 edition = "2021"
 description = "Desktop app to configure and control the Ollumo Media Server"
@@ -15,7 +15,7 @@ base64 = { version = "0.23", optional = true }
 self_update = { version = "1.4", optional = true, default-features = false, features = ["github", "reqwest", "native-tls", "compression-tar-gz", "signatures"] }
 anyhow = "1"
 dirs = "7"
-minimoon-media-server = { path = ".." }
+ollumo-media-server = { path = ".." }
 # Without `native-file-dialog`, choosing a folder only gives an error.
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["native-file-dialog"] }
 tokio = { version = "1", features = ["full"] }

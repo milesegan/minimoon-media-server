@@ -1,7 +1,7 @@
 //! The folders, the devices, and new devices' codes.
 use super::*;
 use crate::{covers::Cover, display_path, Playing};
-use minimoon_media_server::{
+use ollumo_media_server::{
     library::{IndexActivity, NOT_INDEXED_YET},
     settings::PairedDevice,
     volume::Unavailable,

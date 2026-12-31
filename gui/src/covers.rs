@@ -1,6 +1,6 @@
 //! Loads the pictures the window shows, a few folders and playing items at a time, on threads
 //! that quitting doesn't wait for: a sleeping drive can take many seconds to answer.
-use minimoon_media_server::{
+use ollumo_media_server::{
     http::content::Playing,
     library::SharedFolderStatus,
     preview::{FolderPreview, Thumbnail},

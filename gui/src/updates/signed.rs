@@ -7,10 +7,10 @@ use self_update::{
     VerifyingKey,
 };
 
-/// The app's folder in an archive. Copies from before the rename to Ollumo look for this name and
-/// for [`asset`]'s, so both stay. The installed app keeps whatever folder it's in.
+/// The app's folder in an archive. Installed copies look for this name and for [`asset`]'s, so
+/// both stay. The installed app keeps whatever folder it's in.
 #[cfg(target_os = "macos")]
-const ARCHIVED_APP: &str = "MiniMoon Media Server.app";
+const ARCHIVED_APP: &str = "Ollumo Media Server.app";
 
 fn public_key() -> Option<VerifyingKey> {
     STANDARD
@@ -22,7 +22,7 @@ fn public_key() -> Option<VerifyingKey> {
 
 fn asset(version: &Version) -> String {
     let platform = self_update::get_target();
-    format!("MiniMoon-Media-Server-{version}-{platform}.tar.gz")
+    format!("Ollumo-Media-Server-{version}-{platform}.tar.gz")
 }
 
 pub async fn offered(version: &Version) -> bool {

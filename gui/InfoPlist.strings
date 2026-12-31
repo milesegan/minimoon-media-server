@@ -1,3 +1,0 @@
-/* Copied into every .lproj folder. Info.plist says why. */
-CFBundleDisplayName = "Ollumo Media Server";
-CFBundleName = "Ollumo Media Server";

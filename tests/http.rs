@@ -4,9 +4,9 @@ use lofty::config::WriteOptions;
 use lofty::id3::v2::Id3v2Tag;
 use lofty::picture::{Picture, PictureType};
 use lofty::tag::{Accessor, Tag, TagExt};
-use minimoon_media_server::library::LibraryOptions;
-use minimoon_media_server::settings::AuthMode;
-use minimoon_media_server::{MediaServer, ServerOptions};
+use ollumo_media_server::library::LibraryOptions;
+use ollumo_media_server::settings::AuthMode;
+use ollumo_media_server::{MediaServer, ServerOptions};
 use reqwest::header;
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -163,7 +163,7 @@ async fn server_info_lists_folders_and_index_etags() {
     let info = f.server_info().await;
     assert_eq!(info["auth"], "none");
     assert_eq!(info["protocol"]["major"], 1);
-    assert_eq!(info["software"]["name"], "minimoon-media-server");
+    assert_eq!(info["software"]["name"], "ollumo-media-server");
     assert_eq!(info["sharedFolders"][0]["name"], "Music");
     assert_eq!(info["sharedFolders"][0]["available"], true);
     let etag = info["index"]["etag"].as_str().unwrap();
@@ -920,7 +920,7 @@ async fn sharing_a_folder_again_keeps_its_items() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn moves_to_another_port_and_remembers_it() {
-    use minimoon_media_server::network::{free_port_after, is_server_on};
+    use ollumo_media_server::network::{free_port_after, is_server_on};
     let f = start_with(false).await;
     let id = f.server.library().settings().server_id;
     let old = f.server.local_addr().await.unwrap().port();

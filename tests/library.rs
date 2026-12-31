@@ -1,7 +1,7 @@
 //! The library's scan-safety and `rev` rules, driven through its public API.
 
-use minimoon_media_server::library::{Library, LibraryOptions, ServerEvent};
-use minimoon_media_server::settings::Settings;
+use ollumo_media_server::library::{Library, LibraryOptions, ServerEvent};
+use ollumo_media_server::settings::Settings;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

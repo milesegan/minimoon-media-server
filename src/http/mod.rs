@@ -215,7 +215,7 @@ async fn server_info(State(state): State<AppState>, headers: HeaderMap) -> Respo
             features: FEATURES,
         },
         software: Software {
-            name: "minimoon-media-server",
+            name: "ollumo-media-server",
             version: &state.software_version,
         },
         shared_folders: paired.then(|| {
