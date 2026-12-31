@@ -27,12 +27,13 @@ keep the version and platform in the published filename.
 
 ## Names that stay the same
 
-The app was called MiniMoon Media Server up to v1.2.2. Installed copies look for the
-next version by these names, so don't change them:
+The app was called MiniMoon Media Server up to v1.2.2. Installed copies and
+existing links look for these names, so don't change them:
 
 | Name | Why it stays |
 | --- | --- |
 | `MiniMoon-Media-Server-<version>-<target-triple>` archives | The updater asks for this filename, and the signature covers it |
+| `MiniMoon-Media-Server.dmg` and `MiniMoon-Media-Server-setup.exe` | Copies of the installers, for download links that use the old names |
 | `MiniMoon Media Server.app` inside the macOS archive | The updater looks for the app at this path |
 | `com.plastaq.minimoon-media-server` | The macOS code signature is checked against it, and login items and the Windows tray use it |
 | `MiniMoon Media Server` uninstall key and install folder on Windows | A new installer replaces the old copy instead of adding a second one |
