@@ -547,7 +547,7 @@ struct Options<'a> {
     header: Option<String>,
     /// Each one's id and words, and whether it takes something away.
     items: Vec<(&'static str, &'static str, bool)>,
-    /// The dots show all the time, because the row needs attention.
+    /// The dots show all the time: the row needs attention, or there's no pointer to show them.
     shown: bool,
 }
 

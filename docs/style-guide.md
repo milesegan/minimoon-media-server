@@ -35,8 +35,8 @@ devices.
   level with the second folder's cover.
 - What a device is playing goes in its own row, with the cover in place of its icon.
 - Only two things get a card on a sheet: a waiting code, and news such as an update.
-- A row's "…" shows when the pointer or keyboard is on it, or all the time when
-  the row needs attention. A right-click opens the same menu.
+- A row's "…" shows when the pointer or keyboard is on it, and all the time on a touch
+  screen or when the row needs attention. A right-click opens the same menu.
 - Offer an action once. "Add folder" is the last row, and moves to the head when
   there's no room for it.
 

@@ -13,9 +13,11 @@ use std::path::{Component, Path};
 const FEW: usize = 4;
 
 pub fn home(s: &State, v: &Snapshot, look: Look, cx: &mut Cx<State>, l: Locale) -> (El, El) {
+    // Touch never hovers, so what hovering shows has to be there already.
+    let touch = cx.hover_none();
     (
-        folders(s, v, look, l),
-        side(s, v, look, cx.is_reduced_motion(), l),
+        folders(s, v, touch, look, l),
+        side(s, v, touch, look, cx.is_reduced_motion(), l),
     )
 }
 
@@ -204,7 +206,14 @@ fn fan(covers: &[Cover], many: bool, asleep: bool, look: Look) -> El {
     fan
 }
 
-fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
+fn folder(
+    s: &State,
+    v: &Snapshot,
+    f: &SharedFolderStatus,
+    touch: bool,
+    look: Look,
+    l: Locale,
+) -> El {
     let id = f.id;
     let many = v.folders.len() > FEW;
     let offline = f.unavailable.is_some();
@@ -312,7 +321,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
                 ("open", l.show_in_files(), false),
                 ("remove", l.stop_sharing(), true),
             ],
-            shown: warn,
+            shown: warn || touch,
         },
         look,
         move |s, pick, tx| match pick {
@@ -379,12 +388,12 @@ fn add_here(look: Look, l: Locale) -> El {
         )
 }
 
-fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
+fn folders(s: &State, v: &Snapshot, touch: bool, look: Look, l: Locale) -> El {
     let many = v.folders.len() > FEW;
     let notice = notice(s, look);
     let mut list = col().w_full();
     for f in &v.folders {
-        list = list.child(folder(s, v, f, look, l));
+        list = list.child(folder(s, v, f, touch, look, l));
     }
     // What just happened takes the empty place at the bottom.
     let room = v.folders.len() < FEW && notice.is_none();
@@ -509,6 +518,7 @@ fn paired(
     s: &State,
     d: &PairedDevice,
     playing: Option<&Playing>,
+    touch: bool,
     look: Look,
     still: bool,
     l: Locale,
@@ -532,7 +542,7 @@ fn paired(
             name: &d.client_name,
             header: None,
             items: vec![("revoke", l.disconnect(), true)],
-            shown: false,
+            shown: touch,
         },
         look,
         move |s, pick, tx| {
@@ -544,7 +554,7 @@ fn paired(
     )
 }
 
-fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
+fn side(s: &State, v: &Snapshot, touch: bool, look: Look, still: bool, l: Locale) -> El {
     let playing = |d: &PairedDevice| {
         v.playing
             .iter()
@@ -568,7 +578,7 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
         if s.disconnecting.as_ref() == Some(&d.client_id) {
             disconnect(s, v, d, look, l)
         } else {
-            paired(s, d, playing(d), look, still, l)
+            paired(s, d, playing(d), touch, look, still, l)
         }
     };
     let (busy, idle): (Vec<_>, Vec<_>) = v.devices.iter().partition(|d| playing(d).is_some());

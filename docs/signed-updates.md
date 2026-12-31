@@ -42,9 +42,10 @@ make macOS show it as Ollumo Media Server anyway.
 
 The updater finds the latest version from a redirect at
 `github.com/<owner>/<repository>/releases/latest`, and v1.2.2 and earlier ask under
-`milesegan/minimoon-media-server`. Once the repository is renamed, GitHub redirects
-that address to the new repository first, so those copies stop finding updates and
-need the new installer.
+`milesegan/minimoon-media-server`. The repository is now `milesegan/ollumo-media-server`.
+GitHub redirects the old address to the new one first, so those copies no longer find
+updates and need the new installer. Renaming the repository again would do the same to
+newer copies.
 
 ## Configure a new signing identity
 

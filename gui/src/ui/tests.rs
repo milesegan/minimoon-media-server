@@ -525,6 +525,27 @@ fn a_right_click_opens_a_rows_menu() {
 }
 
 #[test]
+fn a_touch_screen_always_shows_the_dots() {
+    let (mut state, _commands) = sample();
+    state.server.as_mut().unwrap().devices = vec![phone("first")];
+    let mut rt = window(state, (WIDTH, HEIGHT));
+    settle(&mut rt);
+    let menus = [format!("folder-{}", Uuid::nil()), "device-first".into()];
+    for key in &menus {
+        assert_eq!(
+            rt.presented(key).unwrap().1,
+            0.,
+            "{key} waits for the pointer"
+        );
+    }
+    rt.set_touch_controls(true);
+    settle(&mut rt);
+    for key in &menus {
+        assert_eq!(rt.presented(key).unwrap().1, 1., "{key}");
+    }
+}
+
+#[test]
 fn the_letters_end_level_with_the_second_cover() {
     let mut rt = window(scene("sharing"), (WIDTH, HEIGHT));
     settle(&mut rt);

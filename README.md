@@ -4,8 +4,7 @@ Stream music and video from your computer to MiniMoon and Ollumo on your local n
 Choose the folders to share and leave the server running. Your files stay on your
 computer, and the server never writes to them.
 
-**[Download for macOS](https://github.com/milesegan/ollumo-media-server/releases/latest/download/Ollumo-Media-Server.dmg)** ·
-**[Download for Windows](https://github.com/milesegan/ollumo-media-server/releases/latest/download/Ollumo-Media-Server-setup.exe)** ·
+**[Download for macOS or Windows](https://github.com/milesegan/ollumo-media-server/releases/latest)** ·
 [Command line](#command-line)
 
 <p align="center">
