@@ -121,6 +121,16 @@ pub fn place(path: &Path) -> String {
     }
 }
 
+/// How much of a folder devices can get at.
+pub fn share(f: &SharedFolderStatus) -> f32 {
+    match progress(f) {
+        _ if f.unavailable.is_some() => 0.,
+        _ if f.available => 1.,
+        Some((done, total)) => done as f32 / total.max(1) as f32,
+        None => 0.,
+    }
+}
+
 fn progress(f: &SharedFolderStatus) -> Option<(usize, usize)> {
     match f.activity {
         IndexActivity::Reading { done, total } => Some((done, total)),
@@ -132,14 +142,23 @@ fn progress(f: &SharedFolderStatus) -> Option<(usize, usize)> {
     }
 }
 
+const PROGRESS: f32 = 170.;
+/// How far a list fades out where more of it is hidden.
+const FADE_EDGE: f32 = 32.;
+/// Beyond this a dialog's list of files scrolls.
+const FILES: f32 = 260.;
+/// The width of a folder's covers, large and small.
+const FAN: f32 = 92.;
+const FAN_SMALL: f32 = 52.;
+
 /// A few covers from the folder, each peeking out from behind the one in front. While they're
-/// `asleep` their colour fades, as slowly as the moon turns.
+/// `asleep` their color fades, as slowly as the ring empties.
 fn fan(covers: &[Cover], many: bool, asleep: bool, look: Look) -> El {
     // The left, top and size of each, front to back.
     let (places, width) = if many {
-        ([(0., 0., 40.), (10., 2., 36.), (20., 5., 30.)], 52.)
+        ([(0., 0., 40.), (10., 2., 36.), (20., 5., 30.)], FAN_SMALL)
     } else {
-        ([(0., 0., 72.), (20., 4., 64.), (38., 9., 54.)], 92.)
+        ([(0., 0., COVER), (20., 4., 64.), (38., 9., 54.)], FAN)
     };
     let mut fan = el().size(width, places[0].2).a11y_hidden();
     for (n, (cover, (left, top, size))) in covers.iter().zip(places).enumerate().rev() {
@@ -149,9 +168,9 @@ fn fan(covers: &[Cover], many: bool, asleep: bool, look: Look) -> El {
             .size(size, size)
             .clip_rounded(ROUND)
             .pixels_fit(&cover.awake, SurfaceFit::Fill)
-            .border(1., look.rim())
+            .border(HAIRLINE, look.rim())
             .opacity(if asleep { 0. } else { 1. })
-            .motion(moon::DRIFT)
+            .motion(letters::FADE)
             .frame_motion(rune::Anim::INSTANT);
         fan = fan.child(
             picture(&cover.asleep, size, look)
@@ -179,8 +198,8 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
             (0, 1..) => &icons::FILM,
             _ => &icons::FOLDER,
         };
-        let (width, size) = if many { (52., 40.) } else { (92., 72.) };
-        el().size(width, size).child(tile(glyph, size, look))
+        let (width, size) = if many { (FAN_SMALL, 40.) } else { (FAN, COVER) };
+        el().size(width, size).child(tile(glyph, size, &f.name))
     } else {
         fan(covers, many, asleep, look)
     };
@@ -191,7 +210,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
     let mut second = text(status.clone())
         .key(format!("status-{id}"))
         .font(if prog.is_some() { figures(BODY) } else { BODY })
-        .color(if warn { look.warn } else { look.dim })
+        .color(if warn { look.warn } else { look.muted })
         .help_when_truncated(status.clone());
     second = if many {
         second.truncate()
@@ -217,7 +236,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
     } else {
         let title = text(name.clone())
             .color(if v.paused || offline {
-                look.ink2
+                look.muted
             } else {
                 look.ink
             })
@@ -241,28 +260,28 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
         words = words.child(
             row()
                 .w_full()
-                .max_w(170.)
-                .h(4.)
-                .mt(if many { 4. } else { 8. })
-                .clip_rounded(2.)
-                .fill(look.edge)
+                .max_w(PROGRESS)
+                .h(BAR)
+                .mt(if many { XS } else { S })
+                .clip_rounded(BAR / 2.)
+                .fill(look.track)
                 .role("progressbar")
                 .label(status)
-                .child(el().grow(share).h(4.).radius(2.).fill(look.accent))
+                .child(el().grow(share).h(BAR).radius(BAR / 2.).fill(look.accent))
                 .child(el().grow(1. - share)),
         );
     }
 
     row()
         .key(id.to_string())
-        .h(if many { 56. } else { 96. })
+        .h(if many { ROW } else { COVER_ROW })
         .mx(INSET)
         .pl(PAD)
-        .pr(4.)
+        .pr(XS)
         .radius(ROUND)
-        .gap(12.)
+        .gap(M)
         .center_y()
-        .hover(look.fill)
+        .hover(look.hover)
         .child(leading.help(place(&f.path)))
         .child(words)
         .child(options(
@@ -293,7 +312,7 @@ fn folder(s: &State, v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale
 
 /// A folder's name while it's being changed. Return, or leaving it, keeps the new name.
 fn rename(s: &State, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
-    pages::field(look).w_full().ml(-8.).mb(4.).child(
+    pages::field(look).w_full().ml(-S).mb(XS).child(
         text_input(&s.folder_name, NAME)
             .key("folder-name")
             .label(l.rename_title(&f.name))
@@ -314,37 +333,37 @@ fn add_here(look: Look, l: Locale) -> El {
         .role("button")
         .label(l.add_folder())
         .focusable(true)
-        .h(96.)
+        .h(COVER_ROW)
         .mx(INSET)
         .px(PAD)
         // To where the other folders' names start.
-        .gap(32.)
+        .gap(FAN + M - COVER)
         .radius(ROUND)
         .center_y()
-        .hover(look.fill)
+        .hover(look.hover)
         .on_press(|_: &mut State, tx: &mut Tx| add_folder(tx))
         .child(
             row()
-                .size(72., 72.)
+                .size(COVER, COVER)
                 .center()
                 .radius(ROUND)
-                .border(1.5, look.edge)
-                .border_dash(4., 4.)
-                .child(icon(&icons::PLUS, 18.).color(look.dim)),
+                .border(OUTLINE, look.rule)
+                .border_dash(XS, XS)
+                .child(icon(&icons::PLUS, 18.).color(look.muted)),
         )
         .child(
             col()
                 .grow(1.)
                 .shrink()
                 .min_w(0.)
-                .child(text(l.drop_here()).font(NAME).color(look.ink2).wrap())
-                .child(text(l.or_choose()).font(BODY).color(look.dim).truncate()),
+                .child(text(l.drop_here()).font(NAME).color(look.muted).wrap())
+                .child(text(l.or_choose()).font(BODY).color(look.muted).truncate()),
         )
 }
 
 fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
     let many = v.folders.len() > FEW;
-    let notice = notice(s);
+    let notice = notice(s, look);
     let mut list = col().w_full();
     for f in &v.folders {
         list = list.child(folder(s, v, f, look, l));
@@ -359,7 +378,7 @@ fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
         &icons::REFRESH,
         14.,
         l.look_for_new().into(),
-        look.ink2,
+        look.muted,
         look,
     )
     .help(l.look_for_new())
@@ -374,7 +393,7 @@ fn folders(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
     let mut section = main_section(l.folders())
         .key("folders")
         .child(bar)
-        .child(middle("folder-list", list).scroll_edge_fade(32.))
+        .child(middle("folder-list", list).scroll_edge_fade(FADE_EDGE))
         .child(spacer());
     if let Some(notice) = notice {
         section = section.child(notice);
@@ -407,21 +426,21 @@ fn device_row(
     still: bool,
 ) -> El {
     let leading = match playing.and_then(|p| p.art.as_ref()) {
-        Some(art) => picture(art, 32., look),
+        Some(art) => picture(art, THUMB, look),
         None => row()
-            .size(32., 32.)
+            .size(THUMB, THUMB)
             .center()
             .radius(ROUND)
-            .fill(look.fill)
+            .fill(look.control)
             .a11y_hidden()
-            .child(icon(glyph, 19.).color(look.ink2)),
+            .child(icon(glyph, 19.).color(look.muted)),
     };
     let ink = if playing.is_some() {
-        look.live
+        look.accent
     } else {
-        look.dim
+        look.muted
     };
-    let mut second = row().w_full().center_y().gap(8.).child(
+    let mut second = row().w_full().center_y().gap(S).child(
         detail(detail_line.clone(), ink)
             .shrink()
             .truncate()
@@ -431,14 +450,14 @@ fn device_row(
         second = second.child(meter(ink, still));
     }
     row()
-        .h(56.)
+        .h(ROW)
         .mx(INSET)
         .pl(PAD)
-        .pr(4.)
+        .pr(XS)
         .radius(ROUND)
         .center_y()
-        .gap(12.)
-        .hover(look.fill)
+        .gap(M)
+        .hover(look.hover)
         .child(leading)
         .child(
             col()
@@ -486,8 +505,8 @@ fn paired(
     };
     let el = match playing {
         Some(p) if staged => {
-            let more = menu(look.on_stage()).mr(-8.);
-            stage(&p.title, &d.client_name, p, look, Some(more))
+            let more = menu(Look::new(true)).mr(-S);
+            stage(&p.title, &d.client_name, p, still, Some(more))
         }
         _ => device_row(
             d.client_name.clone(),
@@ -505,10 +524,10 @@ fn paired(
     el.key(id)
 }
 
-fn stage(title: &str, device: &str, p: &Playing, look: Look, more: Option<El>) -> El {
-    now_playing(title, device, p.art.as_ref(), look, more)
+fn stage(title: &str, device: &str, p: &Playing, still: bool, more: Option<El>) -> El {
+    now_playing(title, device, p.art.as_ref(), still, more)
         .mx(INSET)
-        .mb(8.)
+        .mb(S)
 }
 
 fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
@@ -545,7 +564,7 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
     for (n, p) in strangers.into_iter().enumerate() {
         let name = l.device_at(p.address.map(|a| a.to_string()).unwrap_or_default());
         let el = if staged {
-            stage(&p.title, &name, p, look, None)
+            stage(&p.title, &name, p, still, None)
         } else {
             let line = l.playing(&p.title);
             device_row(name, &icons::PHONE, line, Some(p), look, still)
@@ -562,7 +581,7 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
             code_card(code, &s.pairings[1..], 2, "dismiss", look, dismiss)
                 .mx(INSET)
                 .mt(INSET)
-                .mb(4.),
+                .mb(XS),
         );
     } else {
         bar = bar.child(adder("connect", l.connect_button(), look, |s, _| {
@@ -570,7 +589,7 @@ fn side(s: &State, v: &Snapshot, look: Look, still: bool, l: Locale) -> El {
         }));
     }
     bay.child(bar)
-        .child(middle("device-list", list).scroll_edge_fade(32.))
+        .child(middle("device-list", list).scroll_edge_fade(FADE_EDGE))
         .child(spacer())
         .child(ask_code_row(s, v, look, l))
 }
@@ -589,19 +608,18 @@ fn disconnect(s: &State, v: &Snapshot, d: &PairedDevice, look: Look, l: Locale) 
         .role("alertdialog")
         .label(title.clone())
         .mx(INSET)
-        .mb(8.)
+        .mb(S)
         .px(PAD)
         .py(PAD)
         .radius(CARD_ROUND)
-        .fill(look.fill)
-        .border(1., look.edge)
+        .border(HAIRLINE, look.rule)
         .on_escape(|s: &mut State, _: &mut Tx| s.disconnecting = None)
         .child(lines(title, hint, look))
         .child(
             row()
                 .w_full()
-                .mt(12.)
-                .gap(8.)
+                .mt(M)
+                .gap(S)
                 .child(
                     button("cancel", l.cancel(), Kind::Raised, look, |s, _| {
                         s.disconnecting = None
@@ -636,14 +654,14 @@ fn ask_code_row(s: &State, v: &Snapshot, look: Look, l: Locale) -> El {
         } else {
             l.anyone_connects()
         };
-        words = words.child(detail(hint, look.dim).wrap());
+        words = words.child(detail(hint, look.muted).wrap());
     }
     row()
         .mx(EDGE)
         .py(PAD)
         .center_y()
-        .gap(12.)
-        .border_sides([1., 0., 0., 0.], look.line)
+        .gap(M)
+        .border_sides([HAIRLINE, 0., 0., 0.], look.rule)
         .child(words)
         .child(switch("pairing", l.ask_code(), on, look, move |s, _| {
             s.send(Command::Pairing(!on))
@@ -676,14 +694,14 @@ pub fn step(n: usize, title: String, hint: &str, look: Look) -> El {
         .px(EDGE)
         .py(PAD)
         .items_start()
-        .gap(12.)
+        .gap(M)
         .child(
             row()
-                .size(24., 24.)
-                .radius(12.)
+                .size(SMALL_CONTROL, SMALL_CONTROL)
+                .radius(SMALL_CONTROL / 2.)
                 .center()
-                .fill(look.fill)
-                .child(text(n.to_string()).font(LABEL).color(look.ink2)),
+                .fill(look.control)
+                .child(text(n.to_string()).font(LABEL).color(look.muted)),
         )
         .child(lines(title, hint, look))
 }
@@ -692,9 +710,9 @@ pub fn step(n: usize, title: String, hint: &str, look: Look) -> El {
 pub fn address_line(s: &State, address: String, look: Look, l: Locale) -> El {
     row()
         .w_full()
-        .mt(8.)
+        .mt(S)
         .center_y()
-        .gap(8.)
+        .gap(S)
         .child(
             text(address.clone())
                 .key("address")
@@ -740,8 +758,8 @@ fn connect(s: &State, v: &Snapshot, closes: bool, look: Look, l: Locale) -> El {
             col()
                 .mx(EDGE)
                 .py(PAD)
-                .border_sides([1., 0., 0., 0.], look.line)
-                .child(detail(l.type_this(), look.dim).wrap())
+                .border_sides([HAIRLINE, 0., 0., 0.], look.rule)
+                .child(detail(l.type_this(), look.muted).wrap())
                 .child(address_line(s, address, look, l)),
         );
     }
@@ -765,15 +783,15 @@ fn files(v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
     let entry = |name: &str, why: &str| {
         col()
             .w_full()
-            .py(8.)
-            .border_sides([1., 0., 0., 0.], look.line)
+            .py(S)
+            .border_sides([HAIRLINE, 0., 0., 0.], look.rule)
             .child(
                 text(name.to_owned())
                     .font(NAME)
                     .color(look.ink)
                     .wrap_anywhere(),
             )
-            .child(detail(why, look.ink2).wrap_anywhere())
+            .child(detail(why, look.muted).wrap_anywhere())
     };
     let mut list = col();
     for e in &f.scan_errors {
@@ -786,12 +804,12 @@ fn files(v: &Snapshot, f: &SharedFolderStatus, look: Look, l: Locale) -> El {
         .key("files")
         .w_full()
         .child(heading(l.couldnt_read(f.unreadable + f.scan_errors.len()), look).wrap())
-        .child(detail(l.rest_is_shared(&f.name), look.ink2).wrap().mt(4.))
-        .child(middle("file-list", list).mt(12.).mb(12.).max_h(260.))
+        .child(detail(l.rest_is_shared(&f.name), look.muted).wrap().mt(XS))
+        .child(middle("file-list", list).mt(M).mb(M).max_h(FILES))
         .child(
             row()
                 .w_full()
-                .gap(8.)
+                .gap(S)
                 .child(spacer())
                 .child(button(
                     "show-files",

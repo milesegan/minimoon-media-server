@@ -95,7 +95,7 @@ mod platform {
             match (on, self.0) {
                 (true, None) => {
                     let kind = CFString::new("PreventUserIdleSystemSleep");
-                    let name = CFString::new("MiniMoon Media Server is sharing files");
+                    let name = CFString::new("Ollumo Media Server is sharing files");
                     let mut id = 0u32;
                     // SAFETY: valid CFStrings and an out pointer to a local.
                     let status = unsafe {

@@ -4,7 +4,7 @@ use rune::Icon;
 macro_rules! glyph {
     ($name:ident, $view:literal, $width:literal, $path:literal) => {
         pub static $name: Icon = Icon {
-            name: concat!("minimoon-", stringify!($name)),
+            name: concat!("ollumo-", stringify!($name)),
             view: $view,
             body: concat!(
                 r#"<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width=""#,
@@ -44,26 +44,26 @@ glyph!(
 glyph!(LAND, 24., "1.8", "M12 4v12M6.5 11l5.5 5.5L17.5 11M5 20h14");
 
 pub static PAUSE: Icon = Icon {
-    name: "minimoon-pause",
+    name: "ollumo-pause",
     view: 12.,
     body: r#"<g fill="currentColor"><rect x="1.5" y="1" width="3" height="10" rx="1"/><rect x="7.5" y="1" width="3" height="10" rx="1"/></g>"#,
 };
 
 pub static PLAY: Icon = Icon {
-    name: "minimoon-play",
+    name: "ollumo-play",
     view: 12.,
     body: r#"<path fill="currentColor" d="M2.5 1.7v8.6c0 .6.6.9 1.1.6l6.8-4.3c.5-.3.5-1 0-1.3L3.6 1.1c-.5-.3-1.1 0-1.1.6z"/>"#,
 };
 
 pub static DOTS: Icon = Icon {
-    name: "minimoon-options",
+    name: "ollumo-options",
     view: 18.,
     body: r#"<g fill="currentColor"><circle cx="3.5" cy="9" r="1.6"/><circle cx="9" cy="9" r="1.6"/><circle cx="14.5" cy="9" r="1.6"/></g>"#,
 };
 
 // Rune samples this icon independently, without rebuilding the window on every beat.
 pub static METER: Icon = Icon {
-    name: "minimoon-meter",
+    name: "ollumo-meter",
     view: 11.,
     body: r#"<g fill="currentColor" transform="translate(0 11) scale(1 -1)">
 <rect x="0" y="0" width="2.5" height="5" rx="1"><animate attributeName="height" values="5;11;3.5;8;5" dur="1.1s" repeatCount="indefinite"/></rect>
@@ -71,3 +71,26 @@ pub static METER: Icon = Icon {
 <rect x="8" y="0" width="2.5" height="7" rx="1"><animate attributeName="height" values="7;3.5;11;6;7" dur="1.1s" repeatCount="indefinite"/></rect>
 </g>"#,
 };
+
+macro_rules! piece {
+    ($name:literal, $path:literal) => {
+        &Icon {
+            name: concat!("ollumo-piece-", $name),
+            view: 1000.,
+            body: concat!(
+                r#"<path fill="currentColor" fill-rule="evenodd" d=""#,
+                $path,
+                r#""/>"#
+            ),
+        }
+    };
+}
+
+/// One piece of the letters each, cropped by a square card: the o, the l's, the u and the start of
+/// the m. The shapes are the ones in `docs/brand/cards.mjs` beside Ollumo's design guide.
+pub static PIECES: [&Icon; 4] = [
+    piece!("o", "M280 330a540 540 0 1 0 1080 0a540 540 0 1 0-1080 0zM550 330a270 270 0 1 0 540 0a270 270 0 1 0-540 0z"),
+    piece!("l", "M560 0h232v820h-232zM892 0h232v820h-232z"),
+    piece!("u", "M420 0h232v472a116 116 0 0 0 232 0v-472h232v472a348 348 0 0 1-696 0z"),
+    piece!("m", "M420 820v-352a348 348 0 0 1 696 0v352h-232v-352a116 116 0 0 0-232 0v352z"),
+];

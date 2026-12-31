@@ -1,23 +1,23 @@
-# MiniMoon Media Server
+# Ollumo Media Server
 
-Stream music and video from your computer to MiniMoon and Matinee on your local network.
+Stream music and video from your computer to MiniMoon and Ollumo on your local network.
 Choose the folders to share and leave the server running. Your files stay on your
 computer, and the server never writes to them.
 
-**[Download for macOS](https://github.com/milesegan/minimoon-media-server/releases/latest/download/MiniMoon-Media-Server.dmg)** ·
-**[Download for Windows](https://github.com/milesegan/minimoon-media-server/releases/latest/download/MiniMoon-Media-Server-setup.exe)** ·
+**[Download for macOS](https://github.com/milesegan/ollumo-media-server/releases/latest/download/Ollumo-Media-Server.dmg)** ·
+**[Download for Windows](https://github.com/milesegan/ollumo-media-server/releases/latest/download/Ollumo-Media-Server-setup.exe)** ·
 [Command line](#command-line)
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/minimoon-dark.png">
-    <img src="docs/minimoon-light.png" width="900" alt="MiniMoon Media Server sharing three folders, with Cello Suite No. 1 playing on Maya’s iPhone and two more connected devices">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/ollumo-dark.png">
+    <img src="docs/ollumo-light.png" width="900" alt="Ollumo Media Server sharing three folders, with Cello Suite No. 1 playing on Maya’s iPhone and two more connected devices">
   </picture>
 </p>
 
 ## Desktop app
 
-1. **Install and open MiniMoon Media Server.** On macOS, open the DMG and drag the
+1. **Install and open Ollumo Media Server.** On macOS, open the DMG and drag the
    app to Applications. It needs a Mac with Apple silicon.
    On 64-bit Windows, run the setup executable.
 2. **Choose what to share.** The app offers your own music and video folders. You
@@ -28,7 +28,7 @@ computer, and the server never writes to them.
    access shared files without an account. Select **Only devices I approve** to
    give each new device a six-digit code. You can change this later with
    **Ask new devices for a code**.
-4. **Connect from MiniMoon or Matinee** on the same network. Select the server
+4. **Connect from MiniMoon or Ollumo** on the same network. Select the server
    by name. If the server asks for a code, enter the one shown on your computer.
 
 The window shows your folders, your devices and what they're playing. You can
@@ -46,13 +46,17 @@ If another app uses the server's port, the app offers a free one and remembers i
 
 ### Updates
 
+Ollumo Media Server was called MiniMoon Media Server up to v1.2.2. It keeps your
+folders, devices and settings. If you install it from the DMG, quit MiniMoon Media
+Server first and move it to the Trash. On Windows, the installer replaces it.
+
 The app checks for updates at launch. You can also select **Check for updates**
 in **Settings**, in the icon's menu or, on macOS, in the app's menu.
 Starting with v1.0.8, select **Install update** to verify and install a signed
 update, then **Restart now** once playback stops.
 
 If you're upgrading from an earlier version or the app can't update itself,
-download the latest installer from [GitHub Releases](https://github.com/milesegan/minimoon-media-server/releases/latest).
+download the latest installer from [GitHub Releases](https://github.com/milesegan/ollumo-media-server/releases/latest).
 
 ## Command line
 
@@ -64,7 +68,7 @@ Use Cargo from a stable Rust installation to build the CLI from GitHub.
 This example shares two folders with pairing enabled.
 
 ```sh
-cargo install --locked --git https://github.com/milesegan/minimoon-media-server minimoon-media-server
+cargo install --locked --git https://github.com/milesegan/ollumo-media-server minimoon-media-server
 minimoon-media-server --pairing ~/Music ~/Movies
 ```
 
@@ -121,7 +125,7 @@ in the background when a reader changes.
 
 The [MiniMoon Media Protocol v1](docs/minimoon-media-protocol-v1.md) defines
 discovery, pairing and streaming. It replaces the old Sync server endpoints
-on port `41324`. MiniMoon and Matinee handle the migration.
+on port `41324`. MiniMoon and Ollumo handle the migration.
 
 Clients can fetch the full library in one request, cache it locally and send
 the weak ETag in `If-None-Match`. An unchanged index returns `304 Not Modified`.

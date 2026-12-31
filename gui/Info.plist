@@ -7,7 +7,14 @@
     <key>CFBundleExecutable</key>
     <string>minimoon-media-server-gui</string>
     <key>CFBundleName</key>
+    <string>Ollumo Media Server</string>
+    <!-- An update keeps the app's folder, "MiniMoon Media Server.app" up to v1.2.2. macOS only uses
+         the name in InfoPlist.strings when the folder has the name here. Other folders show their
+         own name, so both kinds of copy show as Ollumo Media Server. -->
+    <key>CFBundleDisplayName</key>
     <string>MiniMoon Media Server</string>
+    <key>LSHasLocalizedDisplayName</key>
+    <true/>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleIconFile</key>
@@ -15,7 +22,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Share your media with MiniMoon and Matinee on this network.</string>
+    <string>Share your media with MiniMoon and Ollumo on this network.</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleIconName</key>

@@ -2,9 +2,9 @@
 name = "minimoon-media-server-gui"
 version = "1.2.2"
 edition = "2021"
-description = "Desktop app to configure and control the MiniMoon Media Server"
+description = "Desktop app to configure and control the Ollumo Media Server"
 license = "MIT"
-repository = "https://github.com/milesegan/minimoon-media-server"
+repository = "https://github.com/milesegan/ollumo-media-server"
 publish = false
 
 [features]

@@ -16,7 +16,7 @@ use tracing_subscriber::filter::LevelFilter;
 
 const USAGE: &str = "usage: minimoon-media-server [options] [<folder>...]
 
-Shares folders with the MiniMoon and Matinee apps over the MiniMoon Media Protocol.
+Shares folders with the MiniMoon and Ollumo apps over the MiniMoon Media Protocol.
 Folders given here are added to the saved shared folders.
 
 options:
@@ -179,7 +179,7 @@ async fn main() -> Result<()> {
         rows.push(("Shared folder", value));
     }
     rows.push(("Address", format!("http://{ip}:{}", address.port())));
-    println!("{}", paint("MiniMoon Media Server", ANSI_BOLD, use_color));
+    println!("{}", paint("Ollumo Media Server", ANSI_BOLD, use_color));
     println!("{}", table(&rows, use_color));
     println!("{}", paint("Press Ctrl-C to stop.", ANSI_DIM, use_color));
 

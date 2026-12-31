@@ -4,15 +4,18 @@ use super::*;
 use minimoon_media_server::server::BindError;
 use rune::Icon;
 
+/// The field for the server's name.
+const NAME_FIELD: f32 = 136.;
+
 /// Around a text input.
 pub fn field(look: Look) -> El {
     row()
-        .h(28.)
+        .h(CONTROL)
         .center_y()
-        .px(8.)
+        .px(S)
         .radius(ROUND)
         .fill(look.input)
-        .border(1., look.edge)
+        .border(HAIRLINE, look.track)
 }
 
 fn setting(title: &str, hint: &str, look: Look, control: El) -> El {
@@ -21,7 +24,7 @@ fn setting(title: &str, hint: &str, look: Look, control: El) -> El {
         .px(EDGE)
         .py(PAD)
         .center_y()
-        .gap(12.)
+        .gap(M)
         .child(lines(title, hint, look))
         .child(control)
 }
@@ -33,8 +36,8 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
             .px(EDGE)
             .py(PAD)
             .center_y()
-            .gap(12.)
-            .child(tile(glyph, 44., look))
+            .gap(M)
+            .child(tile(glyph, 40., title))
             .child(lines(title, hint, look))
             .child(action)
     };
@@ -69,12 +72,12 @@ pub fn first_launch(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) 
         .child(head(l.choose_what(), look))
         .child(middle("choices", choices))
         .child(spacer())
-        .child(notice(s).unwrap_or_else(|| note(l.files_stay_here(), look)));
+        .child(notice(s, look).unwrap_or_else(|| note(l.files_stay_here(), look)));
 
     let mut access = col()
         .w_full()
         .px(INSET)
-        .gap(8.)
+        .gap(S)
         .role("radiogroup")
         .label(l.who_connects());
     for (key, asks, title, hint) in [
@@ -99,9 +102,10 @@ fn choice(
     hint: &'static str,
     look: Look,
 ) -> El {
-    let dot = el().size(16., 16.).mt(1.).radius(8.).border(
-        if on { 5. } else { 1.5 },
-        if on { look.accent } else { look.dim },
+    // The o when it's chosen, and its outline when it isn't. The nudge centers it on the title.
+    let dot = el().size(L, L).mt(1.).radius(L / 2.).border(
+        if on { L / 4. } else { HAIRLINE },
+        if on { look.accent } else { look.muted },
     );
     let row = row()
         .key(key.to_owned())
@@ -113,11 +117,11 @@ fn choice(
         .items_start()
         .px(PAD)
         .py(PAD)
-        .gap(8.)
+        .gap(S)
         .radius(CARD_ROUND)
         .border(
-            if on { 1.5 } else { 1. },
-            if on { look.accent } else { look.line },
+            if on { OUTLINE } else { HAIRLINE },
+            if on { look.accent } else { look.rule },
         )
         .on_press(move |s: &mut State, _: &mut Tx| {
             if !on {
@@ -127,19 +131,19 @@ fn choice(
         .child(dot)
         .child(lines(title, hint, look));
     if on {
-        row.fill(look.fill)
+        row
     } else {
-        row.hover(look.fill)
+        row.hover(look.hover)
     }
 }
 
 pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     let save = |s: &mut State, _: &mut Tx| s.save_name();
-    let name = field(look).w(136.).child(
+    let name = field(look).w(NAME_FIELD).child(
         text_input(&s.name, BODY)
             .key("server-name")
             .label(l.name())
-            .placeholder(default_server_name(), look.dim)
+            .placeholder(default_server_name(), look.muted)
             .w_full()
             .color(look.ink)
             .on_edit(|s: &mut State| &mut s.name)
@@ -169,7 +173,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
     ));
     let version = foot()
         .child(
-            detail(l.this_version(env!("CARGO_PKG_VERSION")), look.dim)
+            detail(l.this_version(env!("CARGO_PKG_VERSION")), look.muted)
                 .key("version")
                 .grow(1.)
                 .shrink(),
@@ -199,7 +203,7 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
         )))
         .child(middle("settings-list", rows))
         .child(spacer())
-        .child(notice(s).unwrap_or(version));
+        .child(notice(s, look).unwrap_or(version));
 
     let mut help = col().w_full();
     if let Some(address) = address(v) {
@@ -217,12 +221,12 @@ pub fn settings(s: &State, v: &Snapshot, look: Look, l: Locale) -> (El, El) {
             .w_full()
             .px(EDGE)
             .py(PAD)
-            .gap(8.)
+            .gap(S)
             .child(lines(l.something_wrong(), l.something_wrong_hint(), look))
             .child(
                 row()
                     .flex_wrap()
-                    .gap(8.)
+                    .gap(S)
                     .child(button(
                         "rescan-all",
                         l.look_for_new(),
@@ -280,7 +284,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
             steps = add(steps, l.quit_port_app(e.port), l.then_retry());
         }
         (Some(_), Some((_, advice))) => {
-            steps = steps.child(detail(*advice, look.ink2).wrap().px(EDGE).py(PAD));
+            steps = steps.child(detail(*advice, look.muted).wrap().px(EDGE).py(PAD));
         }
         _ => {
             steps = steps.child(
@@ -313,7 +317,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
         .key("failure")
         .role("alert")
         .child(
-            row().w_full().px(EDGE).py(16.).window_drag().child(
+            row().w_full().px(EDGE).py(L).window_drag().child(
                 text(title.clone())
                     .role("heading")
                     .font(HEADING)
@@ -324,7 +328,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
         )
         .child(middle("failure-steps", steps))
         .child(spacer())
-        .child(notice(s).unwrap_or_else(|| note(l.saved_note(), look)));
+        .child(notice(s, look).unwrap_or_else(|| note(l.saved_note(), look)));
 
     let cause = failure.error.root_cause().to_string();
     let mut facts = vec![
@@ -346,7 +350,7 @@ pub fn failed(s: &State, failure: &Failure, look: Look, l: Locale) -> (El, El) {
                 .w_full()
                 .px(EDGE)
                 .py(PAD)
-                .child(detail(name, look.dim))
+                .child(detail(name, look.muted))
                 .child(
                     text(value)
                         .font(BODY)

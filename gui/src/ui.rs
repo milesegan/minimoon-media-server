@@ -1,14 +1,13 @@
-//! The window: the server under its moon, then the folders it shares and the devices it knows.
+//! The window: the server under the letters, then the folders it shares and the devices it knows.
 mod home;
+pub mod letters;
 mod look;
-mod moon;
 mod pages;
 #[cfg(test)]
 pub mod tests;
 
+pub use letters::Letters;
 pub use look::*;
-use moon::{rim_light, spill, stars};
-pub use moon::{sky, Moon};
 
 use crate::{
     i18n::{current, Locale},
@@ -37,12 +36,20 @@ use uuid::Uuid;
 pub const WIDTH: f32 = 900.;
 pub const HEIGHT: f32 = 460.;
 const LEFT: f32 = 278.;
-/// The moon's width, and its left and top. It sets behind the folders.
-const MOON: f32 = 250.;
-const MOON_AT: (f32, f32) = (47., 14.);
+/// The width of an l, and how far down the letters stand. The l's miss the window's buttons.
+const STEM: f32 = 30.;
+const BASELINE: f32 = 224.;
+/// How much smaller the letters are on a short display.
+const SMALLER: f32 = 0.6;
 const SIDE: f32 = 278.;
-/// The sky that shows around the folders and devices.
-const GAP: f32 = 8.;
+/// The pine that shows around the folders and devices.
+const GAP: f32 = S;
+const MENU: f32 = 220.;
+const DIALOG: f32 = 380.;
+/// The least a dialog is squeezed to on a short display.
+const DIALOG_MIN: f32 = 120.;
+/// The height of a notice of one line.
+const NOTICE: f32 = 44.;
 /// Beyond this the lists scroll.
 const TALLEST: f32 = 600.;
 pub const CHROME: rune::Chrome = rune::Chrome {
@@ -120,7 +127,7 @@ pub struct State {
     removed: Option<RemovedFolder>,
     copied: Option<Instant>,
     dropping: bool,
-    moon: Moon,
+    letters: Letters,
 }
 
 impl State {
@@ -159,7 +166,7 @@ impl State {
             removed: None,
             copied: None,
             dropping: false,
-            moon: Moon::new(MOON),
+            letters: Letters::new(STEM),
         }
     }
 
@@ -443,20 +450,21 @@ impl State {
         self.copied.is_some_and(|at| at.elapsed().as_secs() < 2)
     }
 
-    /// How the server is doing, in a few words and a colour.
-    pub fn status(&self, look: Look) -> (String, Color) {
+    /// How the server is doing, in a few words and a color for them on pine.
+    pub fn status(&self) -> (String, Color) {
         let l = current();
+        let look = Look::on_pine();
         if self.failure.is_some() {
             return (l.not_running().into(), look.danger);
         }
         let Some(v) = &self.server else {
-            return (l.starting().into(), look.ink2);
+            return (l.starting().into(), look.muted);
         };
         if v.folders.is_empty() {
-            return (l.nothing_shared().into(), look.ink2);
+            return (l.nothing_shared().into(), look.muted);
         }
         if v.paused {
-            return (l.paused_status().into(), look.ink2);
+            return (l.paused_status().into(), look.muted);
         }
         if let Some(f) = v.folders.iter().find(|f| f.unavailable.is_some()) {
             let words = if home::drive(f).is_some() {
@@ -467,12 +475,12 @@ impl State {
             return (words, look.warn);
         }
         match v.playing.len() {
-            0 => (l.sharing_status().into(), look.ink2),
-            n => (l.devices_playing(n), look.live),
+            0 => (l.sharing_status().into(), look.muted),
+            n => (l.devices_playing(n), look.accent),
         }
     }
 
-    /// Whether the moon is full.
+    /// Whether devices can connect and find something.
     pub fn is_sharing(&self) -> bool {
         self.failure.is_none()
             && self
@@ -481,24 +489,22 @@ impl State {
                 .is_some_and(|v| !v.paused && !v.folders.is_empty())
     }
 
-    pub fn phase(&self) -> Phase {
-        if self.failure.is_some() {
-            return Phase::Error;
-        }
-        let Some(v) = &self.server else {
-            return Phase::New;
+    /// Whether something is playing and nothing needs attention first.
+    fn is_streaming(&self) -> bool {
+        self.is_sharing()
+            && self.server.as_ref().is_some_and(|v| {
+                !v.playing.is_empty() && v.folders.iter().all(|f| f.unavailable.is_none())
+            })
+    }
+
+    /// How much of what was chosen is being shared, from 0 to 1. A folder that's still being read
+    /// for the first time counts as far as it has got.
+    pub fn share(&self) -> f32 {
+        let Some(v) = self.server.as_ref().filter(|_| self.is_sharing()) else {
+            return 0.;
         };
-        if v.folders.is_empty() {
-            Phase::New
-        } else if v.paused {
-            Phase::Paused
-        } else if v.folders.iter().any(|f| f.unavailable.is_some()) {
-            Phase::Warning
-        } else if !v.playing.is_empty() {
-            Phase::Streaming
-        } else {
-            Phase::Sharing
-        }
+        let shared: f32 = v.folders.iter().map(home::share).sum();
+        shared / v.folders.len() as f32
     }
 }
 
@@ -539,11 +545,11 @@ fn options(
         &icons::DOTS,
         16.,
         current().options_for(name),
-        look.dim,
+        look.muted,
         look,
     )
     // The dots are well inside it.
-    .ml(-8.);
+    .ml(-S);
     let pick: Pick = Rc::new(pick);
     if s.native_menus {
         let mut menu = PopupMenu::new();
@@ -584,9 +590,9 @@ fn options(
 }
 
 fn open_menu(menu: &OpenMenu, look: Look) -> El {
-    let mut list = look.floating(col()).w(220.).px(4.).py(4.);
+    let mut list = look.floating(col()).w(MENU).px(XS).py(XS);
     if let Some(header) = &menu.header {
-        list = list.child(detail(header.clone(), look.dim).px(8.).py(4.).truncate());
+        list = list.child(detail(header.clone(), look.muted).px(S).py(XS).truncate());
     }
     for (id, label, destructive) in &menu.items {
         let pick = menu.pick.clone();
@@ -598,11 +604,11 @@ fn open_menu(menu: &OpenMenu, look: Look) -> El {
                 .label(label.clone())
                 .focusable(true)
                 .w_full()
-                .h(28.)
-                .px(8.)
+                .h(CONTROL)
+                .px(S)
                 .center_y()
                 .radius(ROUND)
-                .hover(look.fill)
+                .hover(look.hover)
                 .child(text(label.clone()).font(BODY).color(if *destructive {
                     look.danger
                 } else {
@@ -629,20 +635,18 @@ fn dialog(card: El, look: Look, cx: &mut Cx<State>, dismiss: fn(&mut State)) -> 
         .raise()
         .child(
             look.floating(col())
-                .w(380.)
-                .max_h((cx.window_height() - 48.).max(120.))
-                .px(20.)
-                .py(20.)
+                .w(DIALOG)
+                .max_h((cx.window_height() - 2. * (XL + XS)).max(DIALOG_MIN))
+                .px(XL)
+                .py(XL)
                 .child(card.shrink().min_h(0.))
                 .modal(true, dismiss),
         )
 }
 
-/// What just happened, or a new version, on a small raised card under the folders or settings.
-fn notice(s: &State) -> Option<El> {
+/// What just happened, or a new version, on a card under the folders or settings.
+fn notice(s: &State, look: Look) -> Option<El> {
     let l = current();
-    // It reads the same by day and by night.
-    let look = Look::new(true);
     let words = |words: String| {
         text(words)
             .font(BODY)
@@ -659,44 +663,42 @@ fn notice(s: &State) -> Option<El> {
             .role("button")
             .label(label.to_owned())
             .focusable(true)
-            .h(28.)
-            .px(8.)
+            .h(CONTROL)
+            .px(S)
             .center()
             .radius(ROUND)
-            .hover(look.fill)
-            .press(look.edge)
+            .hover(look.hover)
+            .press(look.press)
             .on_press(act)
             .child(text(label.to_owned()).font(LABEL).color(look.accent))
     };
     let card = |inside: El| {
-        look.notice(inside)
+        inside
             .key("notice")
+            .radius(CARD_ROUND)
+            .fill(look.control)
             .role("status")
-            .min_h(44.)
+            .min_h(NOTICE)
             .mx(INSET)
-            .mt(4.)
+            .mt(XS)
             .mb(INSET)
-            .py(8.)
+            .py(S)
             .pl(PAD)
-            .pr(8.)
+            .pr(S)
     };
     if let Some(e) = s.error.as_ref().or(s.message.as_ref()) {
-        return Some(card(
-            row()
-                .center_y()
-                .gap(8.)
-                .child(words(e.clone()))
-                .child(action("dismiss-error", l.dismiss(), |s, _| {
-                    s.error = None;
-                    s.message = None
-                })),
-        ));
+        return Some(card(row().center_y().gap(S).child(words(e.clone())).child(
+            action("dismiss-error", l.dismiss(), |s, _| {
+                s.error = None;
+                s.message = None
+            }),
+        )));
     }
     if let Some(folder) = &s.removed {
         return Some(card(
             row()
                 .center_y()
-                .gap(8.)
+                .gap(S)
                 .child(words(l.stopped_sharing(folder.name())))
                 .child(action("undo", l.undo(), |s, _| {
                     if let Some(folder) = s.removed.clone() {
@@ -708,11 +710,11 @@ fn notice(s: &State) -> Option<El> {
     let offer = s.update.as_ref()?;
     let mut top = row()
         .w_full()
-        .min_h(28.)
+        .min_h(CONTROL)
         .center_y()
-        .gap(8.)
+        .gap(S)
         .child(words(l.update_ready(&offer.version)));
-    let mut actions = row().w_full().min_h(28.).center_y().gap(8.);
+    let mut actions = row().w_full().min_h(CONTROL).center_y().gap(S);
     if !offer.busy() {
         top = top.child(action("dismiss-update", l.dismiss(), |s, _| {
             s.update = None
@@ -723,7 +725,7 @@ fn notice(s: &State) -> Option<El> {
                     s.error = Some(e.to_string())
                 }
             })
-            .ml(-8.),
+            .ml(-S),
         );
     }
     #[cfg(feature = "self-update")]
@@ -746,7 +748,7 @@ fn notice(s: &State) -> Option<El> {
                 button("install", l.install_update(), Kind::Primary, look, install)
                     .disabled(s.checking),
             ),
-            Phase::Installing => actions.child(detail(l.installing(), look.ink2)),
+            Phase::Installing => actions.child(detail(l.installing(), look.muted)),
             Phase::Installed => {
                 let playing = s.server.as_ref().is_some_and(|v| v.streams > 0);
                 let label = if playing {
@@ -767,7 +769,7 @@ fn notice(s: &State) -> Option<El> {
 }
 
 fn note(words: &str, look: Look) -> El {
-    foot().child(detail(words, look.dim).shrink().wrap())
+    foot().child(detail(words, look.muted).shrink().wrap())
 }
 
 /// The middle of the window: folders, settings, or what went wrong.
@@ -788,7 +790,7 @@ fn side_section(label: &str, look: Look) -> El {
         .label(label.to_owned())
         .w(SIDE)
         .min_h(0.)
-        .fill(look.side)
+        .fill(look.panel)
 }
 
 /// Scrollable region between a section's head and foot.
@@ -802,8 +804,8 @@ fn middle(key: &str, content: El) -> El {
         .scroll(ScrollSpec::default())
 }
 
-/// The folders and devices on one sheet, floating over the sky with the moon behind its edge.
-fn sheet(phase: Phase, main: El, side: El, look: Look) -> El {
+/// The folders and devices on one sheet, on the pine.
+fn sheet(main: El, side: El, look: Look) -> El {
     row()
         .grow(1.)
         .shrink()
@@ -813,13 +815,6 @@ fn sheet(phase: Phase, main: El, side: El, look: Look) -> El {
         .mt(GAP)
         .mr(GAP)
         .mb(GAP)
-        .radius(CARD_ROUND)
-        .box_shadow(look.sheet_shadow())
-        .box_shadow(rune::Shadow {
-            spread: 1.,
-            color: look.line,
-            ..Default::default()
-        })
         .child(
             row()
                 .key("sheet")
@@ -829,11 +824,9 @@ fn sheet(phase: Phase, main: El, side: El, look: Look) -> El {
                 .min_h(0.)
                 .items_stretch()
                 .clip_rounded(CARD_ROUND)
-                .fill(look.main)
-                .child(spill(phase, look))
+                .fill(look.ground)
                 .child(main)
-                .child(side)
-                .child(rim_light(phase, look)),
+                .child(side),
         )
 }
 
@@ -853,11 +846,11 @@ fn landing_place(look: Look, l: Locale) -> El {
                 .grow(1.)
                 .center()
                 .radius(ROUND)
-                .fill(look.main)
-                .border(2., look.accent)
-                .child(landing(look).mb(16.))
+                .fill(look.ground)
+                .border(OUTLINE, look.accent)
+                .child(landing(look).mb(L))
                 .child(text(l.drop_here()).font(HEADING).color(look.ink))
-                .child(text(l.files_stay()).font(BODY).color(look.dim)),
+                .child(text(l.files_stay()).font(BODY).color(look.muted)),
         )
 }
 
@@ -889,11 +882,12 @@ fn library_summary(v: &Snapshot, l: Locale) -> String {
     }
 }
 
-/// The left of the window: the moon, the server under it, and what to do with it.
-fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El {
-    let (status, color) = s.status(look);
-    let playing = s.phase() == Phase::Streaming;
-    let mut status = row().w_full().items_start().gap(8.).child(
+/// The left of the window: the letters, the server under them, and what to do with it.
+fn server(s: &State, scale: f32, cx: &mut Cx<State>, l: Locale) -> El {
+    let look = Look::on_pine();
+    let (status, color) = s.status();
+    let playing = s.is_streaming();
+    let mut status = row().w_full().items_start().gap(S).child(
         text(status)
             .key("status")
             .role("status")
@@ -903,12 +897,16 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
             .wrap(),
     );
     if playing {
-        status = status.child(row().pt(3.).child(meter(look.live, cx.is_reduced_motion())));
+        status = status.child(
+            row()
+                .pt(XS)
+                .child(meter(look.accent, cx.is_reduced_motion())),
+        );
     }
     let name = s.title();
     let mut identity = col()
         .w_full()
-        .gap(4.)
+        .gap(XS)
         .child(
             text(name.to_owned())
                 .key("title")
@@ -930,9 +928,16 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
 
     let action =
         |key, glyph: Option<&'static rune::Icon>, label, kind, act: fn(&mut State, &mut Tx)| {
-            big_button(key, glyph.map(|glyph| (glyph, 12.)), label, kind, look, act)
-                .grow(1.)
-                .disabled(s.busy())
+            big_button(
+                key,
+                glyph.map(|glyph| (glyph, GLYPH)),
+                label,
+                kind,
+                look,
+                act,
+            )
+            .grow(1.)
+            .disabled(s.busy())
         };
     let main = if s.failure.is_some() {
         let starting = s.pending.iter().any(is_start);
@@ -954,7 +959,7 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
                         "pause",
                         Some(&icons::PAUSE),
                         l.pause_sharing(),
-                        Kind::Glass,
+                        Kind::Raised,
                         |s, _| s.send(Command::Pause(true)),
                     )
                 } else {
@@ -969,7 +974,7 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
                 }
             })
     };
-    let mut controls = row().w_full().mt(20.).gap(8.);
+    let mut controls = row().w_full().mt(XL).gap(S);
     let alone = main.is_none();
     if let Some(main) = main {
         controls = controls.child(main);
@@ -977,7 +982,7 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
     if s.server.is_some() {
         let label = if alone { l.settings() } else { "" };
         let glyph = Some((&icons::SETTINGS, 17.));
-        let mut settings = big_button("settings", glyph, label, Kind::Glass, look, |s, _| {
+        let mut settings = big_button("settings", glyph, label, Kind::Raised, look, |s, _| {
             if s.settings_open {
                 s.close_settings()
             } else {
@@ -988,18 +993,13 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
         settings = if alone {
             settings.grow(1.)
         } else {
-            settings.w(36.).px(0.).help(l.settings())
+            settings.w(BIG_CONTROL).px(0.).help(l.settings())
         };
         controls = controls.child(settings);
     }
 
-    let [left, top] = moon_at(size);
-    let mut column = col();
-    if look.dark {
-        let centre = [left + size / 2., top + size / 2.];
-        column = column.child(stars([LEFT, 300.], centre, size));
-    }
-    column
+    let stem = STEM * scale;
+    col()
         .key("server")
         .role("region")
         .label(s.title().to_owned())
@@ -1010,27 +1010,28 @@ fn server(s: &State, size: f32, look: Look, cx: &mut Cx<State>, l: Locale) -> El
         .pb(EDGE)
         .window_drag()
         .child(
-            s.moon
-                .view(s.phase(), size, look, cx.is_reduced_motion())
-                .absolute(left, top),
+            s.letters
+                .view(
+                    s.share(),
+                    stem,
+                    BASELINE * scale,
+                    cx.full_screen_top_inset(),
+                    cx.is_reduced_motion(),
+                )
+                .absolute((LEFT - letters::width(stem)) / 2., 0.),
         )
         .child(spacer())
         .child(identity)
         .child(controls)
 }
 
-/// Where a moon `size` points wide goes: a smaller one keeps to the right of the window's buttons.
-fn moon_at(size: f32) -> [f32; 2] {
-    [MOON_AT.0 + (MOON - size) * 0.8, MOON_AT.1]
-}
-
 /// The server's address, which copies itself.
 fn copy_address(s: &State, address: String, look: Look, l: Locale) -> El {
     let copied = s.just_copied();
     let (words, glyph, color) = if copied {
-        (l.copied().to_owned(), &icons::CHECK, look.live)
+        (l.copied().to_owned(), &icons::CHECK, look.accent)
     } else {
-        (address.clone(), &icons::COPY, look.ink2)
+        (address.clone(), &icons::COPY, look.muted)
     };
     row().child(
         row()
@@ -1038,14 +1039,15 @@ fn copy_address(s: &State, address: String, look: Look, l: Locale) -> El {
             .role("button")
             .label(l.copy())
             .focusable(true)
-            .h(24.)
-            .px(8.)
-            .ml(-8.)
-            .gap(8.)
+            .h(SMALL_CONTROL)
+            .px(S)
+            .ml(-S)
+            .gap(S)
             .center_y()
             .radius(ROUND)
-            .hover(look.fill)
-            .press(look.edge)
+            .hover(look.hover)
+            .press(look.press)
+            .focus_ring(OUTLINE, OUTLINE, look.accent)
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 tx.copy(address.clone());
                 s.copied = Some(Instant::now());
@@ -1074,10 +1076,10 @@ pub fn set_up_text() {
 
 /// Runs at the start of each frame, and again after any change to the state.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    if s.moon.step(s.phase(), now) {
+    if s.letters.step(s.share(), now) {
         tx.wake_after(Duration::ZERO);
     }
-    // The moon redraws by itself; the view hasn't changed.
+    // The ring redraws by itself; the view hasn't changed.
     false
 }
 
@@ -1088,7 +1090,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     let look = Look::new(dark);
     let l = current();
-    cx.focus_ring(2., 2., look.accent);
+    cx.focus_ring(OUTLINE, OUTLINE, look.accent);
     let fills = cx.is_full_screen() || cx.is_maximized();
     let (main, side) = if let Some(failure) = s.failure.as_ref().filter(|_| !s.settings_open) {
         pages::failed(s, failure, look, l)
@@ -1108,14 +1110,8 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
     } else {
         main
     };
-    // A short display leaves less sky.
-    let size = if s.height_limit < HEIGHT {
-        MOON * 0.6
-    } else {
-        MOON
-    };
-    let [left, top] = moon_at(size);
-    let centre = [left + size / 2., top + size / 2.];
+    // A short display leaves less room.
+    let scale = if s.height_limit < HEIGHT { SMALLER } else { 1. };
     let inset = cx.full_screen_top_inset();
     let mut body = row()
         .key("body")
@@ -1123,21 +1119,9 @@ fn themed_view(s: &State, cx: &mut Cx<State>, dark: bool) -> El {
         .items_stretch()
         .min_h(HEIGHT)
         .shrink()
-        .child(server(s, size, look, cx, l))
-        .child(sheet(s.phase(), main, side, look));
-    let mut root = col()
-        .key("root")
-        .w_full()
-        .child(sky(
-            s.phase(),
-            [
-                centre[0] / cx.window_width().max(1.),
-                (centre[1] + inset) / cx.window_height().max(1.),
-            ],
-            420.,
-            look,
-        ))
-        .pt(inset);
+        .child(server(s, scale, cx, l))
+        .child(sheet(main, side, look));
+    let mut root = col().key("root").w_full().fill(Color::srgb(PINE)).pt(inset);
     if fills {
         body = body.grow(1.).min_h(0.);
         root = root.h(cx.window_height());

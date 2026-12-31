@@ -7,6 +7,11 @@ use self_update::{
     VerifyingKey,
 };
 
+/// The app's folder in an archive. Copies from before the rename to Ollumo look for this name and
+/// for [`asset`]'s, so both stay. The installed app keeps whatever folder it's in.
+#[cfg(target_os = "macos")]
+const ARCHIVED_APP: &str = "MiniMoon Media Server.app";
+
 fn public_key() -> Option<VerifyingKey> {
     STANDARD
         .decode(option_env!("MINIMOON_UPDATE_PUBLIC_KEY")?.trim())
@@ -53,7 +58,7 @@ fn builder(version: &Version, key: VerifyingKey) -> Result<UpdateBuilder> {
     let mut update = Update::configure();
     update
         .repo_owner("milesegan")
-        .repo_name("minimoon-media-server")
+        .repo_name("ollumo-media-server")
         .current_version(env!("CARGO_PKG_VERSION"))
         .release_tag(format!("v{version}"))
         .bin_name(env!("CARGO_BIN_NAME"))
@@ -66,7 +71,7 @@ fn builder(version: &Version, key: VerifyingKey) -> Result<UpdateBuilder> {
         .show_output(false)
         .no_confirm(true);
     #[cfg(target_os = "macos")]
-    update.bundle_path_in_archive("MiniMoon Media Server.app");
+    update.bundle_path_in_archive(ARCHIVED_APP);
     #[cfg(not(target_os = "macos"))]
     update.bin_path_in_archive(format!(
         "{}{}",
@@ -111,7 +116,7 @@ fn install(version: &Version) -> Result<()> {
     Ok(())
 }
 
-// NSIS uses the current user's 32-bit registry view. Leave portable copies alone.
+// The installer keeps this key under the app's first name. NSIS uses the current user's 32-bit registry view. Leave portable copies alone.
 #[cfg(windows)]
 fn record_windows_version(version: &Version) -> std::io::Result<()> {
     use winreg::{

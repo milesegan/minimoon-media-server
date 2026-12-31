@@ -618,7 +618,7 @@ async fn pairing_tokens_signed_urls_and_revocation() {
         .client
         .post(f.url("/v1/pair"))
         .json(
-            &serde_json::json!({"clientName": "Living Room", "app": "matinee", "platform": "tvOS"}),
+            &serde_json::json!({"clientName": "Living Room", "app": "ollumo", "platform": "tvOS"}),
         )
         .send()
         .await

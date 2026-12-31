@@ -1,6 +1,6 @@
 # Signed desktop updates
 
-MiniMoon uses [self_update](https://github.com/jaemk/self_update) to install signed
+Ollumo Media Server uses [self_update](https://github.com/jaemk/self_update) to install signed
 archives from GitHub Releases. The [release workflow](../.github/workflows/release.yml)
 builds the macOS and Windows installers, signs the update archives, and verifies both
 archives before publication. The CLI does not update itself.
@@ -24,6 +24,27 @@ then push a matching tag such as `v1.0.8` for version `1.0.8`.
 The workflow embeds the public key in release builds. The private key is available
 only to the archive signing step. The archive filename is part of the signature, so
 keep the version and platform in the published filename.
+
+## Names that stay the same
+
+The app was called MiniMoon Media Server up to v1.2.2. Installed copies look for the
+next version by these names, so don't change them:
+
+| Name | Why it stays |
+| --- | --- |
+| `MiniMoon-Media-Server-<version>-<target-triple>` archives | The updater asks for this filename, and the signature covers it |
+| `MiniMoon Media Server.app` inside the macOS archive | The updater looks for the app at this path |
+| `com.plastaq.minimoon-media-server` | The macOS code signature is checked against it, and login items and the Windows tray use it |
+| `MiniMoon Media Server` uninstall key and install folder on Windows | A new installer replaces the old copy instead of adding a second one |
+
+On macOS, an update keeps the app's folder name. `Info.plist` and `InfoPlist.strings`
+make macOS show it as Ollumo Media Server anyway.
+
+The updater finds the latest version from a redirect at
+`github.com/<owner>/<repository>/releases/latest`, and v1.2.2 and earlier ask under
+`milesegan/minimoon-media-server`. Once the repository is renamed, GitHub redirects
+that address to the new repository first, so those copies stop finding updates and
+need the new installer.
 
 ## Configure a new signing identity
 

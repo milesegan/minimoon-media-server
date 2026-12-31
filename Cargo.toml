@@ -2,9 +2,9 @@
 name = "minimoon-media-server"
 version = "1.2.2"
 edition = "2021"
-description = "LAN media server for the MiniMoon and Matinee apps, speaking the MiniMoon Media Protocol (MMP)"
+description = "LAN media server for the MiniMoon and Ollumo apps, speaking the MiniMoon Media Protocol (MMP)"
 license = "MIT"
-repository = "https://github.com/milesegan/minimoon-media-server"
+repository = "https://github.com/milesegan/ollumo-media-server"
 readme = "README.md"
 keywords = ["media", "music", "video", "lan", "server"]
 categories = ["command-line-utilities", "web-programming::http-server"]

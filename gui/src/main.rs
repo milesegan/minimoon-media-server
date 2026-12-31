@@ -34,7 +34,7 @@ use tray::Background;
 use ui::State;
 use uuid::Uuid;
 
-const TITLE: &str = "MiniMoon Media Server";
+const TITLE: &str = "Ollumo Media Server";
 const USAGE: &str =
     "usage: minimoon-media-server-gui [--data-dir <dir>] [--port <port>] [--hidden]";
 
@@ -770,9 +770,9 @@ mod tests {
     fn detects_macos_app_bundles() {
         assert_eq!(
             macos_app_bundle(Path::new(
-                "/Applications/MiniMoon Media Server.app/Contents/MacOS/minimoon-media-server-gui"
+                "/Applications/Ollumo Media Server.app/Contents/MacOS/minimoon-media-server-gui"
             )),
-            Some(PathBuf::from("/Applications/MiniMoon Media Server.app"))
+            Some(PathBuf::from("/Applications/Ollumo Media Server.app"))
         );
         assert_eq!(
             macos_app_bundle(Path::new(
@@ -820,7 +820,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_bundle_relaunch_command_and_script_are_valid() {
-        let bundle = Path::new("/Applications/MiniMoon Media Server.app");
+        let bundle = Path::new("/Applications/Ollumo Media Server.app");
         let forwarded = [
             std::ffi::OsString::from("--port"),
             std::ffi::OsString::from("41326"),

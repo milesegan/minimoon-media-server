@@ -86,7 +86,7 @@ impl Drop for Advertiser {
 /// DNS labels are at most 63 bytes; cut on a character boundary.
 fn truncate_label(name: &str) -> String {
     let name = if name.trim().is_empty() {
-        "MiniMoon Media Server"
+        "Ollumo Media Server"
     } else {
         name
     };
@@ -107,6 +107,6 @@ mod tests {
         let label = truncate_label(&long);
         assert!(label.len() <= 63);
         assert!(long.starts_with(&label));
-        assert_eq!(truncate_label(""), "MiniMoon Media Server");
+        assert_eq!(truncate_label(""), "Ollumo Media Server");
     }
 }

@@ -235,7 +235,7 @@ fn a_full_screen_window_fills_with_folders() {
 }
 
 #[test]
-fn the_window_buttons_have_the_sky_to_themselves() {
+fn the_window_buttons_have_the_corner_to_themselves() {
     let (state, _commands) = sample();
     let mut rt = window(state, (WIDTH, HEIGHT));
     rt.set_titlebar_inset(CHROME.titlebar_inset());
@@ -250,24 +250,24 @@ fn the_window_buttons_have_the_sky_to_themselves() {
 }
 
 #[test]
-fn pausing_turns_the_moon() {
+fn pausing_empties_the_ring() {
     let (state, _commands) = sample();
     let mut rt = window(state, (WIDTH, HEIGHT));
     rt.poll = Some(poll);
     settle(&mut rt);
     let commits = rt.stats.commits;
     settle(&mut rt);
-    assert_eq!(rt.stats.commits, commits, "a full moon rests");
+    assert_eq!(rt.stats.commits, commits, "a full ring rests");
     rt.update(|s, _| s.server.as_mut().unwrap().paused = true);
     rt.frame(1. / 60.);
     assert!(
         rt.wake_deadline().is_some(),
-        "the moon asks for its next frame"
+        "the ring asks for its next frame"
     );
     for _ in 0..90 {
         rt.frame(1. / 60.);
     }
-    assert_eq!(rt.wake_deadline(), None, "a crescent rests");
+    assert_eq!(rt.wake_deadline(), None, "an empty ring rests");
 }
 
 #[test]
@@ -441,7 +441,9 @@ fn news_takes_the_empty_place_under_the_folders() {
 
 #[test]
 fn apps_go_by_their_public_names() {
-    assert_eq!(app_name("matinee"), "Matinee");
+    assert_eq!(app_name("ollumo"), "Ollumo");
+    // What the video app first sent, which paired devices keep.
+    assert_eq!(app_name("matinee"), "Ollumo");
     assert_eq!(app_name("minimoon-tv"), "MiniMoon");
     assert_eq!(app_name("Jellyfin"), "Jellyfin");
     assert_eq!(app_name("日本語"), "日本語");
@@ -760,8 +762,7 @@ fn folder_status_tracks_work_and_availability() {
 #[test]
 fn the_status_names_the_most_pressing_thing() {
     let (mut state, _) = sample();
-    let look = Look::new(true);
-    let words = |state: &State| state.status(look).0;
+    let words = |state: &State| state.status().0;
     assert!(state.is_sharing());
     let v = state.server.as_mut().unwrap();
     v.playing = vec![playing(Some("first"), "Cello Suite No. 1")];
@@ -980,7 +981,7 @@ pub fn scene(name: &str) -> State {
     }
     v.devices = vec![
         phone("phone"),
-        device("tv", "Bedroom TV", "matinee", "tvOS"),
+        device("tv", "Bedroom TV", "ollumo", "tvOS"),
         device("ipad", "Study iPad", "minimoon", "iOS"),
     ];
     v.playing = vec![Playing {
@@ -1096,7 +1097,8 @@ pub fn scene(name: &str) -> State {
 }
 
 /// `MINIMOON_SNAP=pairing MINIMOON_SNAP_DARK=1 cargo test … snapshot -- --ignored` draws one
-/// scene into the temporary directory.
+/// scene into the temporary directory. `MINIMOON_SNAP_LOCALE=de` picks a language, and
+/// `MINIMOON_SNAP_HEIGHT=360` a short display.
 #[test]
 #[ignore = "manual visual check"]
 fn snapshot() {
@@ -1112,13 +1114,21 @@ fn snapshot() {
     }
     let name = std::env::var("MINIMOON_SNAP").unwrap_or_else(|_| "sharing".into());
     let dark = std::env::var_os("MINIMOON_SNAP_DARK").is_some();
-    let height = if name == "many" { TALLEST } else { HEIGHT };
+    let mut state = scene(&name);
+    let height = match std::env::var("MINIMOON_SNAP_HEIGHT") {
+        Ok(height) => {
+            state.height_limit = height.parse().unwrap();
+            state.height_limit
+        }
+        Err(_) if name == "many" => TALLEST,
+        Err(_) => HEIGHT,
+    };
     let theme = if dark { "dark" } else { "light" };
     rune::App::new(rune::AppSpec {
         families: FONTS,
         ..rune::AppSpec::without_init(TITLE, (WIDTH, height), if dark { night } else { day })
     })
-    .with_state(scene(&name))
+    .with_state(state)
     .chrome(CHROME)
     .args([
         "--chrome".into(),

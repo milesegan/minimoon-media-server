@@ -1,11 +1,12 @@
-//! What stays when the window closes: the moon in the menu bar (macOS) or notification area,
+//! What stays when the window closes: the letters in the menu bar (macOS) or notification area,
 //! and the small panel it opens.
 use crate::{
     i18n::current,
     icons,
     ui::{
-        button_with, code_card, detail, meter, now_playing, picture, sky, tile, Kind, Look, Moon,
-        Pairing, Phase, State, CARD_ROUND, DISPLAY, LABEL, NAME, PAD,
+        button_with, code_card, detail, letters, meter, now_playing, picture, tile, Kind, Letters,
+        Look, Pairing, State, CARD_ROUND, CONTROL, COVER_ROW, DISPLAY, EDGE, LABEL, M, NAME,
+        OUTLINE, PAD, S, THUMB, XS,
     },
     Command, Playing, TITLE,
 };
@@ -18,14 +19,13 @@ use std::time::{Duration, Instant};
 const WIDTH: f32 = 340.;
 /// Room around the panel for its shadow.
 const MARGIN: f32 = 24.;
-/// The sky at the top, and the moon setting at its right.
-const SKY: f32 = 104.;
-const MOON: f32 = 128.;
-const MOON_AT: (f32, f32) = (WIDTH - MOON + 14., 6.);
-const GAP: f32 = 12.;
-const BUTTONS: f32 = 28.;
+/// The pine at the top, and the letters hanging at its right: how wide an l is and how far down
+/// they stand.
+const HEADER: f32 = 104.;
+const STEM: f32 = 12.;
+const BASELINE: f32 = 76.;
 /// One thing playing gets a card; more get a row each.
-const CARD: f32 = 96.;
+const CARD: f32 = COVER_ROW;
 const ROW: f32 = 48.;
 const CODE: f32 = 154.;
 /// Rows beyond this only show in the window.
@@ -33,25 +33,23 @@ const ROWS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mark {
-    Full,
-    Crescent,
-    /// A full moon with a dot: a code is waiting.
+    Sharing,
+    /// Paused, or nothing to share: the o fades.
+    Idle,
+    /// A dot over the o: a code is waiting.
     Code,
 }
 
 impl Mark {
     fn icon(self) -> TrayIcon {
-        let path = match self {
-            Self::Full => {
-                r#"<path fill-rule="evenodd" d="M9 1.5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 0 0 0-15zM6.9 4.3a2.3 2.3 0 1 1 0 4.6a2.3 2.3 0 0 1 0-4.6zM11.6 10.2a1.5 1.5 0 1 1 0 3a1.5 1.5 0 0 1 0-3z"/>"#
-            }
-            Self::Crescent => r#"<path d="M11.4 1.9a7.5 7.5 0 1 0 5 9.1a6 6 0 0 1-5-9.1z"/>"#,
-            Self::Code => {
-                r#"<path fill-rule="evenodd" d="M10.4 1.63A4.6 4.6 0 0 0 16.37 7.6A7.5 7.5 0 1 1 10.4 1.63zM6.4 5.2a2 2 0 1 1 0 4a2 2 0 0 1 0-4zM11.2 11a1.3 1.3 0 1 1 0 2.6a1.3 1.3 0 0 1 0-2.6z"/><circle cx="14.4" cy="3.6" r="2.7"/>"#
-            }
+        // The name's own proportions, with whole pixels at two to the point.
+        let (o, dot) = match self {
+            Self::Sharing => ("1", ""),
+            Self::Idle => ("0.35", ""),
+            Self::Code => ("1", r#"<circle cx="5.5" cy="3.25" r="2.75"/>"#),
         };
         let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="black">{path}</svg>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="black"><path fill-rule="evenodd" fill-opacity="{o}" d="M.5 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0zM3 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0z"/><path d="M11.5 .5H14V17h-2.5zM15 .5h2.5V17H15z"/>{dot}</svg>"#
         );
         let draw = |size| {
             rune::image::svg_rgba(svg.as_bytes(), size).expect("the tray icon is a valid SVG")
@@ -70,9 +68,8 @@ impl Mark {
 struct Summary {
     title: String,
     status: String,
-    /// Its colour by night and by day.
-    colors: [Color; 2],
-    phase: Phase,
+    color: Color,
+    share: f32,
     sharing: bool,
     /// Whether sharing is paused; `None` while there's nothing to pause.
     paused: Option<bool>,
@@ -107,11 +104,10 @@ impl Summary {
             status: if s.failure().is_none() && s.paused() {
                 l.paused().into()
             } else {
-                // The words don't depend on light or dark.
-                s.status(Look::new(false)).0
+                s.status().0
             },
-            colors: [true, false].map(|dark| s.status(Look::new(dark)).1),
-            phase: s.phase(),
+            color: s.status().1,
+            share: s.share(),
             sharing: s.is_sharing(),
             paused: v
                 .filter(|v| !v.folders.is_empty() && s.failure().is_none())
@@ -134,17 +130,13 @@ impl Summary {
         if self.code.is_some() {
             Mark::Code
         } else if self.sharing {
-            Mark::Full
+            Mark::Sharing
         } else {
-            Mark::Crescent
+            Mark::Idle
         }
     }
 
-    fn color(&self, look: Look) -> Color {
-        self.colors[usize::from(!look.dark)]
-    }
-
-    /// What's between the sky and the buttons.
+    /// What's between the header and the buttons.
     fn middle(&self) -> f32 {
         match (&self.code, self.playing.len()) {
             (Some(_), _) => CODE,
@@ -156,8 +148,8 @@ impl Summary {
 
     fn height(&self) -> f32 {
         let middle = self.middle();
-        let gap = if middle > 0. { GAP } else { 0. };
-        SKY + PAD + middle + gap + BUTTONS + PAD
+        let gap = if middle > 0. { M } else { 0. };
+        HEADER + PAD + middle + gap + CONTROL + PAD
     }
 }
 
@@ -166,7 +158,7 @@ pub struct Panel {
     app: AppHandle<State>,
     handle: Option<OverlayHandle<Panel>>,
     focused: bool,
-    moon: Moon,
+    letters: Letters,
 }
 
 impl Panel {
@@ -227,7 +219,7 @@ impl Background {
         // Linux says neither where its icon is nor when a panel under it should close.
         let panel = (cfg!(target_os = "macos") || cfg!(windows)).then(|| {
             let size = (WIDTH + 2. * MARGIN, 250. + 2. * MARGIN);
-            let spec = OverlaySpec::new("minimoon-panel", size, view)
+            let spec = OverlaySpec::new("ollumo-panel", size, view)
                 .interactive(true)
                 .options(rune::OverlayOptions {
                     keys: rune::KeyPolicy::OnDemand,
@@ -246,14 +238,14 @@ impl Background {
                     app: handle.clone(),
                     handle: None,
                     focused: false,
-                    moon: Moon::new(MOON),
+                    letters: Letters::new(STEM),
                 },
             );
             let own = overlay.clone();
             overlay.update(move |panel, _| panel.handle = Some(own));
             overlay
         });
-        let spec = TraySpec::new(crate::APP_ID, TITLE, Mark::Crescent.icon())
+        let spec = TraySpec::new(crate::APP_ID, TITLE, Mark::Idle.icon())
             .tooltip(TITLE)
             .menu(menu(None))
             .accept_file_drops(true);
@@ -435,19 +427,19 @@ impl Background {
 
 /// Where the panel's top-left corner goes: centred on the icon, on the side with room.
 fn beside([x, y, w, h]: [f32; 4], screen: (f32, f32), height: f32) -> (f32, f32) {
-    let left = (x + w / 2. - WIDTH / 2.).clamp(8., (screen.0 - WIDTH - 8.).max(8.));
+    let left = (x + w / 2. - WIDTH / 2.).clamp(S, (screen.0 - WIDTH - S).max(S));
     let top = if y + h / 2. < screen.1 / 2. {
         y + h + 6.
     } else {
         y - height - 8.
     };
-    (left, top.clamp(8., (screen.1 - height - 8.).max(8.)))
+    (left, top.clamp(S, (screen.1 - height - S).max(S)))
 }
 
 fn view(p: &Panel, cx: &mut Cx<Panel>) -> El {
     let look = Look::new(cx.system_dark());
     let still = cx.is_reduced_motion();
-    cx.focus_ring(2., 2., look.accent);
+    cx.focus_ring(OUTLINE, OUTLINE, look.accent);
     panel(p, look, still)
 }
 
@@ -459,8 +451,8 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
         .grow(1.)
         .px(PAD)
         .py(PAD)
-        .gap(GAP)
-        .fill(look.main);
+        .gap(M)
+        .fill(look.ground);
     if let Some(code) = &s.code {
         body = body.child(
             code_card(code, &[], 1, "panel-dismiss", look, |p: &mut Panel, id| {
@@ -471,7 +463,7 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
         );
     } else if let [only] = &s.playing[..] {
         let art = only.playing.art.as_ref();
-        body = body.child(now_playing(&only.playing.title, &only.device, art, look, None).h(CARD));
+        body = body.child(now_playing(&only.playing.title, &only.device, art, still, None).h(CARD));
     } else if !s.playing.is_empty() {
         let rows = s.playing.iter().take(ROWS);
         body = body.child(
@@ -482,7 +474,7 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
         );
     }
 
-    let mut buttons = row().w_full().h(BUTTONS).gap(8.);
+    let mut buttons = row().w_full().h(CONTROL).gap(S);
     if let Some(paused) = s.paused {
         let (glyph, label, kind) = if paused {
             (&icons::PLAY, l.resume(), Kind::Primary)
@@ -531,8 +523,8 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
     let card = col()
         .size(WIDTH, s.height())
         .clip_rounded(CARD_ROUND)
-        .fill(look.main)
-        .child(header(p, look))
+        .fill(look.ground)
+        .child(header(p))
         .child(body.child(buttons));
     el().px(MARGIN).py(MARGIN).child(
         look.floating(el())
@@ -543,22 +535,27 @@ fn panel(p: &Panel, look: Look, still: bool) -> El {
     )
 }
 
-/// The server's name under its own piece of sky.
-fn header(p: &Panel, look: Look) -> El {
+/// The server's name beside the letters.
+fn header(p: &Panel) -> El {
     let s = &p.summary;
-    let (left, top) = MOON_AT;
-    let centre = [(left + MOON / 2.) / WIDTH, (top + MOON / 2.) / SKY];
+    let look = Look::on_pine();
+    let letters = letters::width(STEM);
+    let inset = 2. * PAD;
     row()
         .w_full()
-        .h(SKY)
-        .pl(2. * PAD)
+        .h(HEADER)
+        .pl(inset)
         .center_y()
-        .child(sky(s.phase, centre, 220., look))
-        .child(p.moon.view(s.phase, MOON, look, true).absolute(left, top))
+        .fill(look.ground)
+        .child(
+            p.letters
+                .view(s.share, STEM, BASELINE, 0., true)
+                .absolute(WIDTH - EDGE - letters, 0.),
+        )
         .child(
             col()
-                .w(200.)
-                .gap(4.)
+                .w(WIDTH - inset - letters - EDGE - M)
+                .gap(XS)
                 .child(
                     text(s.title.clone())
                         .role("heading")
@@ -569,7 +566,7 @@ fn header(p: &Panel, look: Look) -> El {
                 .child(
                     text(s.status.clone())
                         .font(LABEL)
-                        .color(s.color(look))
+                        .color(s.color)
                         .max_lines(2),
                 ),
         )
@@ -577,10 +574,10 @@ fn header(p: &Panel, look: Look) -> El {
 
 fn playing(item: &Row, look: Look, still: bool) -> El {
     let art = match &item.playing.art {
-        Some(art) => picture(art, 32., look),
-        None => tile(&icons::MUSIC, 32., look),
+        Some(art) => picture(art, THUMB, look),
+        None => tile(&icons::MUSIC, THUMB, &item.playing.title),
     };
-    row().w_full().h(ROW).center_y().gap(12.).child(art).child(
+    row().w_full().h(ROW).center_y().gap(M).child(art).child(
         col()
             .grow(1.)
             .shrink()
@@ -594,14 +591,14 @@ fn playing(item: &Row, look: Look, still: bool) -> El {
             .child(
                 row()
                     .w_full()
-                    .gap(8.)
+                    .gap(S)
                     .center_y()
                     .child(
-                        detail(current().playing_on(&item.device), look.live)
+                        detail(current().playing_on(&item.device), look.accent)
                             .shrink()
                             .truncate(),
                     )
-                    .child(meter(look.live, still)),
+                    .child(meter(look.accent, still)),
             ),
     )
 }
@@ -669,7 +666,7 @@ mod tests {
             app: window.handle(),
             handle: None,
             focused: false,
-            moon: Moon::new(MOON),
+            letters: Letters::new(STEM),
         }
     }
 
@@ -707,7 +704,7 @@ mod tests {
 
     #[test]
     fn every_icon_draws() {
-        for mark in [Mark::Full, Mark::Crescent, Mark::Code] {
+        for mark in [Mark::Sharing, Mark::Idle, Mark::Code] {
             mark.icon();
         }
     }

@@ -1,7 +1,7 @@
 # MiniMoon Media Protocol (MMP) v1
 
 - **Server:** `minimoon-media-server` implements MMP 1.0.
-- **Clients:** MMP is designed for MiniMoon (macOS, iOS, tvOS) and Matinee (tvOS, macOS).
+- **Clients:** MMP is designed for MiniMoon (macOS, iOS, tvOS) and Ollumo (tvOS, macOS).
 - **MMP only:** the server speaks only MMP. The Sync app's protocol (`/files`, `/file-by-path` on port 41324) is dropped, not kept alongside. The apps handle the move from it to MMP; that transition is outside this spec.
 - **Read-only:** clients never write anything to the server or its folders. Every index and item route is a GET; the only POSTs are the pairing routes, which record a device in the server's own settings (§4). Watch progress, play counts, favourites and every other kind of per-user state stay on the client device, as they do today.
 
@@ -49,7 +49,7 @@ Three claims hold up. Some common claims don't, and shouldn't be made.
    - **The one exception, when pairing is on:** pairing (§4) records a paired device in the server's own settings. That's the server's configuration, not the shared folders.
 4. **Never lose data on a bad read.** A scan that fails or a drive that's missing must never look like deleted files to a client (§5).
 5. **One major version per path, additive changes within it.** Optional parts are listed in `features`. Clients ignore unknown fields and unknown enum values. The rules are in §3, versioning.
-6. **Direct play only.** The server sends original bytes with Range support. Decoding is the client's job (AVFoundation in MiniMoon, VLCKit in Matinee).
+6. **Direct play only.** The server sends original bytes with Range support. Decoding is the client's job (AVFoundation in MiniMoon, VLCKit in Ollumo).
 
 ## 3. Transport, discovery, versioning
 
@@ -63,7 +63,7 @@ Three claims hold up. Some common claims don't, and shouldn't be made.
   - `name`: the display name
   - `auth`: `none` or `pairing`
 - **Manual entry:** clients also accept a typed `host[:port]`.
-- **Client identification:** requests to the JSON routes (`/v1/server`, `/v1/index`, `/v1/events`, pairing) carry `MMP-Client: <app>/<version> (<platform>)`, e.g. `matinee/1.3 (tvOS 26.1)`. Media routes (`content`, `art`, `lyrics` and signed URLs) don't require it, because players like VLCKit and AVPlayer open those URLs themselves and won't send it.
+- **Client identification:** requests to the JSON routes (`/v1/server`, `/v1/index`, `/v1/events`, pairing) carry `MMP-Client: <app>/<version> (<platform>)`, e.g. `ollumo/1.3 (tvOS 26.1)`. Media routes (`content`, `art`, `lyrics` and signed URLs) don't require it, because players like VLCKit and AVPlayer open those URLs themselves and won't send it.
 - **Too-old clients:** the server may answer `400` with `error.code = "client_too_old"` for a client version known to be broken. (Not `426`: RFC 9110 §15.5.22 requires an `Upgrade` header naming a protocol to switch to, which doesn't fit "update your app".)
 - **Errors:** always `{"error": {"code": "<stable_snake_case>", "message": "<English, for logs>"}}` with a suitable HTTP status. Clients localize from `code`. v1 codes:
   - `not_paired`, `token_revoked`, `url_expired` (pairing)
@@ -97,7 +97,7 @@ There is one household and no user accounts. Every client that can reach the ser
 
 **Pairing (`auth: pairing`, a desktop-app setting: "Require a code for new devices").** A code rather than a password: the server shows six digits and the client asks for them once. There's nothing to remember or retype on each device, and still no account.
 
-1. `POST /v1/pair` with `{"clientName": "Living Room", "app": "matinee", "platform": "tvOS"}`.
+1. `POST /v1/pair` with `{"clientName": "Living Room", "app": "ollumo", "platform": "tvOS"}`.
    - **Response:** `{"pairingId": "...", "expiresIn": 300}`.
    - **Server side:** the server shows a 6-digit code. The desktop app shows it in its window and a notification; the CLI prints it.
 2. The user types the code on the client: `POST /v1/pair/{pairingId}/confirm` with `{"code": "123456"}`.
@@ -283,19 +283,19 @@ There is one household and no user accounts. Every client that can reach the ser
     - **`frameRate`** is the nominal rate: Matroska `DefaultDuration`, or MP4 sample durations, falling back to timing the first frames. Variable-rate files report their nominal rate.
     - **`channels`** is the decoded channel count. HE-AAC with parametric stereo is stereo even though the container says 1.
     - **`language`** is BCP 47 when the container has it, otherwise its ISO 639-2 code. An absent Matroska Language means `eng`, per the Matroska spec.
-  - **Video `tags`:** what the container itself holds: `title`, `show`, `season`, `episode`, `year` and `description`. For MP4 those come from the iTunes-style atoms; for Matroska, from its title and tags. They're hints for Matinee's filename parsing and TheTVDB matching, not a replacement for either.
-  - **Matinee's mapping:** `video` covers everything in Matinee's `ProbeResult`:
+  - **Video `tags`:** what the container itself holds: `title`, `show`, `season`, `episode`, `year` and `description`. For MP4 those come from the iTunes-style atoms; for Matroska, from its title and tags. They're hints for Ollumo's filename parsing and TheTVDB matching, not a replacement for either.
+  - **Ollumo's mapping:** `video` covers everything in Ollumo's `ProbeResult`:
     - duration, size, video codec and frame rate;
     - dynamic range, from `transfer`, `dolbyVisionProfile` and `hdr10Plus`;
     - the first audio stream's codec and channels;
     - audio and subtitle stream counts.
-    Matinee fills `ProbeResult` from the index and skips its own VLCKit probe. Per-track language and default/forced flags, together with `trackNumber`, also let it apply audio and subtitle language preferences before playback.
-  - **Unreadable files:** a file whose metadata can't be read is still listed and served, with only the required fields and `mime` (which comes from the extension). Matinee falls back to probing it with VLCKit as today.
+    Ollumo fills `ProbeResult` from the index and skips its own VLCKit probe. Per-track language and default/forced flags, together with `trackNumber`, also let it apply audio and subtitle language preferences before playback.
+  - **Unreadable files:** a file whose metadata can't be read is still listed and served, with only the required fields and `mime` (which comes from the extension). Ollumo falls back to probing it with VLCKit as today.
 - **Identity:**
   - **`id`** is a hash of the shared folder's `id` and the item's `path`. It survives server index rebuilds and changes only when the file is moved or renamed on disk. Renaming a shared folder's display name changes nothing. Used in content, art and lyrics URLs.
   - **Clients key their on-device state by facts they already use, scoped to the server's `id`,** so two servers with the same paths never collide:
     - **MiniMoon:** (server `id`, shared folder `id`, `path`), its path identity today with the folder and server added. A file moved on disk loses its state, as today.
-    - **Matinee:** (server `id`, `name` + `size`), the key it already gives share files (`ShareKeys.ownKey`), so its existing share machinery applies. A file moved to another folder keeps its state; a renamed one doesn't. Two different files with the same name and size share state; that's Matinee's existing trade-off for share files, accepted rather than fixed. They're still two catalog entries, because which files exist is decided by item `id` (§5, client update).
+    - **Ollumo:** (server `id`, `name` + `size`), the key it already gives share files (`ShareKeys.ownKey`), so its existing share machinery applies. A file moved to another folder keeps its state; a renamed one doesn't. Two different files with the same name and size share state; that's Ollumo's existing trade-off for share files, accepted rather than fixed. They're still two catalog entries, because which files exist is decided by item `id` (§5, client update).
   - **No content fingerprint in v1.** A hash over the start of a file changes whenever a music file is retagged, because ID3 and FLAC tags sit at the front. Neither app needs one for server files. It can return as an optional feature if deduplication ever needs it.
 - **Push:** with the `events` feature, `GET /v1/events` is a Server-Sent Events stream sending `index-changed {etag, filesEtag}`, `folder-availability {sharedFolderId, available}`, and `shared-folders-changed` when a shared folder is added, removed or renamed. A client that falls behind the stream gets `shared-folders-changed`. Events are hints only. Clients act on them by re-checking `/v1/server` and `/v1/index` with `If-None-Match`, and do the same after every reconnect, because events sent while disconnected are lost. Clients that don't use events re-check when they come to the foreground.
 
@@ -319,7 +319,7 @@ There is one household and no user accounts. Every client that can reach the ser
     - **`206`:** the client checks that `Content-Range` starts exactly at the length of its partial file, appends the body, and checks the finished file's length against the total in `Content-Range` (the `/<size>` part). `Content-Length` on a `206` is the length of the range, not of the file.
     - **`200`:** the file changed in the meantime, or the server ignored the range. The client discards its partial copy and writes the body from the start, checking it against `Content-Length`.
   - **MiniMoon:** downloads to its cache, checks the finished file's length as above, then opens it with `AVAudioFile`.
-  - **Matinee:** hands VLCKit the URL and streams directly. Playback, seeking and recovery against this server are listed under unverified behavior (§10).
+  - **Ollumo:** hands VLCKit the URL and streams directly. Playback, seeking and recovery against this server are listed under unverified behavior (§10).
 - **Embedded artwork:** `GET /v1/items/{id}/art` returns the first embedded picture, or `404`. For video, that's a Matroska cover attachment or the MP4 `covr` atom. For an `image` item it's the image itself. Same headers and conditional-request rules as content.
 - **Resized images** (`art-resize` feature): `?maxSize=600` scales either an item's embedded art or an `image` item's content to fit within 600 pixels, as JPEG. Results are cached in the server's app-data directory, never next to the media. The cache key is the item `id`, its content ETag, the requested `maxSize` and the resizer's version number, so a changed source, a different size or an improved resizer each produce a new entry.
 - **Embedded lyrics:** `GET /v1/items/{id}/lyrics` returns `text/plain`.
@@ -327,7 +327,7 @@ There is one household and no user accounts. Every client that can reach the ser
 ## 7. Client-side state (not part of the protocol)
 
 The server stores nothing on behalf of clients. Each app keeps its state where it does today:
-- **Matinee:** `PersistentRecord` in UserDefaults on the Apple TV (400 KB budget). A share file gets a record entry only once it has state worth keeping (watched, a position, a Fix Match or rename, a track choice); its automatic match lives in a purgeable cache sidecar. MMP files would follow the same rule.
+- **Ollumo:** `PersistentRecord` in UserDefaults on the Apple TV (400 KB budget). A share file gets a record entry only once it has state worth keeping (watched, a position, a Fix Match or rename, a track choice); its automatic match lives in a purgeable cache sidecar. MMP files would follow the same rule.
 - **MiniMoon:** its own library database on each device.
 - **Syncing state between devices** is outside the scope of MMP.
 
@@ -398,10 +398,10 @@ The server stores nothing on behalf of clients. Each app keeps its state where i
 - **Code:**
   - The `minimoon_tags` `Tag` and `Properties` fields: single-string artist, ReplayGain gains only, duration in whole seconds, no channel count.
   - `minimoon_tags` is a thin layer over `lofty`. Its reading side is `read_tag` and its helpers in `tag.rs`, the reading helpers in `native_text.rs` and `sort.rs`, and `get_picture_from_path`. It also writes and copies tags, which the server doesn't need. It pins `lofty` to a git revision for an ID3v2 write fix (`Cargo.toml`).
-  - Matinee's watch state is on-device only: `PersistentRecord` in UserDefaults with a 400 KB budget (`PersistentRecord.swift`). Share files get an entry only once they have state worth keeping (`LibraryStore+Shares.swift`).
-  - Matinee keys share files by name + size (`ShareScanner.swift`, `ShareKeys.ownKey`); uploads add a first/last-MB hash (`FileHashing.swift`).
-  - Matinee already plays and lists SMB through VLCKit 4.
-  - Matinee probes each video once and caches a `ProbeResult` in a purgeable sidecar (`Playback.swift`, `LibraryStore.swift`). It holds duration, size, video codec, dynamic range, frame rate, the first audio track's codec and channels, and audio and subtitle track counts. Local MP4 and MOV files go through AVFoundation. Other files, including share files, use VLCKit.
+  - Ollumo's watch state is on-device only: `PersistentRecord` in UserDefaults with a 400 KB budget (`PersistentRecord.swift`). Share files get an entry only once they have state worth keeping (`LibraryStore+Shares.swift`).
+  - Ollumo keys share files by name + size (`ShareScanner.swift`, `ShareKeys.ownKey`); uploads add a first/last-MB hash (`FileHashing.swift`).
+  - Ollumo already plays and lists SMB through VLCKit 4.
+  - Ollumo probes each video once and caches a `ProbeResult` in a purgeable sidecar (`Playback.swift`, `LibraryStore.swift`). It holds duration, size, video codec, dynamic range, frame rate, the first audio track's codec and channels, and audio and subtitle track counts. Local MP4 and MOV files go through AVFoundation. Other files, including share files, use VLCKit.
   - MiniMoon's iOS sync downloads the full `/files` list and compares by library-relative path, size and mtime (`SyncService.swift`).
   - The Sync server has no auth.
   - The video reader uses `lofty` for MP4 tags and covers.

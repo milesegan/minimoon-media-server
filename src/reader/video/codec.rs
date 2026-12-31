@@ -244,7 +244,7 @@ impl AacConfig {
     /// (or an unknown configuration) could say.
     ///
     /// A mono core with SBR is reported as stereo unless the config explicitly rules out
-    /// parametric stereo: FFmpeg's decoder (and so VLC, which Matinee uses) outputs two
+    /// parametric stereo: FFmpeg's decoder (and so VLC, which Ollumo uses) outputs two
     /// channels for it, because PS can be present in the frames without being signalled.
     pub fn decoded_channels(&self) -> Option<u32> {
         let core = match self.channel_configuration {

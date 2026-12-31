@@ -39,10 +39,14 @@ jobs:
           extra=()
           if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then extra=(--features self-update); fi
           cargo build --locked -p minimoon-media-server-gui --release "${extra[@]}"
-          app="target/dmg/MiniMoon Media Server.app"
+          app="target/dmg/Ollumo Media Server.app"
           mkdir -p "$app/Contents/"{MacOS,Resources}
           cp gui/icons/{icon.icns,Assets.car} "$app/Contents/Resources/"
           cp gui/Info.plist "$app/Contents/"
+          for language in en de es fr ja; do
+            mkdir "$app/Contents/Resources/$language.lproj"
+            cp gui/InfoPlist.strings "$app/Contents/Resources/$language.lproj/"
+          done
           plutil -insert CFBundleVersion -string "$VERSION" "$app/Contents/Info.plist"
           plutil -insert CFBundleShortVersionString -string "$VERSION" "$app/Contents/Info.plist"
           exe=minimoon-media-server-gui
@@ -62,8 +66,8 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          app="target/dmg/MiniMoon Media Server.app"
-          dmg=target/MiniMoon-Media-Server.dmg
+          app="target/dmg/Ollumo Media Server.app"
+          dmg=target/Ollumo-Media-Server.dmg
           notarize() {
             xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
             xcrun stapler staple "$2"
@@ -73,12 +77,15 @@ jobs:
           codesign --verify --strict "$app"
           ditto -c -k --keepParent "$app" target/app.zip
           notarize target/app.zip "$app"
-          hdiutil create -volname "MiniMoon Media Server" -srcfolder target/dmg -format UDZO "$dmg"
+          hdiutil create -volname "Ollumo Media Server" -srcfolder target/dmg -format UDZO "$dmg"
           codesign --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
           notarize "$dmg" "$dmg"
           if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then
+            # Installed copies look for these names: see docs/signed-updates.md.
+            ditto "$app" "target/update/MiniMoon Media Server.app"
+            codesign --verify --deep --strict "-R=identifier \"com.plastaq.minimoon-media-server\"" "target/update/MiniMoon Media Server.app"
             COPYFILE_DISABLE=1 tar -czf "target/MiniMoon-Media-Server-$VERSION-aarch64-apple-darwin.tar.gz" \
-              -C target/dmg "MiniMoon Media Server.app"
+              -C target/update "MiniMoon Media Server.app"
           fi
 
       - name: Build Windows installer
@@ -100,7 +107,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ runner.os }}
-          path: target/MiniMoon-Media-Server*
+          path: target/*-Media-Server*
           if-no-files-found: error
 
   publish:
@@ -145,10 +152,10 @@ jobs:
           if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
             [[ "$draft" == true ]] || exit 0
           else
-            gh release create "$tag" --verify-tag --draft --title "MiniMoon Media Server $tag" \
-              --notes "On a Mac with Apple silicon, open the DMG and drag MiniMoon Media Server to Applications. On Windows, run the setup executable."
+            gh release create "$tag" --verify-tag --draft --title "Ollumo Media Server $tag" \
+              --notes "On a Mac with Apple silicon, open the DMG and drag Ollumo Media Server to Applications. On Windows, run the setup executable."
           fi
-          files=(assets/MiniMoon-Media-Server.dmg assets/MiniMoon-Media-Server-setup.exe)
+          files=(assets/Ollumo-Media-Server.dmg assets/Ollumo-Media-Server-setup.exe)
           if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then
             files+=("assets/MiniMoon-Media-Server-${tag#v}-aarch64-apple-darwin.tar.gz"
                     "assets/MiniMoon-Media-Server-${tag#v}-x86_64-pc-windows-msvc.tar.gz")

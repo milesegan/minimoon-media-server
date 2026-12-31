@@ -181,11 +181,11 @@ impl Locale {
     }
     pub fn failed(self) -> &'static str {
         match self {
-            Self::En => "MiniMoon Media Server couldn’t start",
-            Self::De => "MiniMoon Media Server konnte nicht gestartet werden",
-            Self::Es => "No se pudo iniciar MiniMoon Media Server",
-            Self::Fr => "MiniMoon Media Server n’a pas pu démarrer",
-            Self::Ja => "MiniMoon Media Serverを起動できませんでした",
+            Self::En => "Ollumo Media Server couldn’t start",
+            Self::De => "Ollumo Media Server konnte nicht gestartet werden",
+            Self::Es => "No se pudo iniciar Ollumo Media Server",
+            Self::Fr => "Ollumo Media Server n’a pas pu démarrer",
+            Self::Ja => "Ollumo Media Serverを起動できませんでした",
         }
     }
     pub fn pause_sharing(self) -> &'static str {
@@ -296,11 +296,11 @@ impl Locale {
 impl Locale {
     pub fn up_to_date(self) -> &'static str {
         match self {
-            Self::En => "MiniMoon Media Server is up to date.",
-            Self::De => "MiniMoon Media Server ist auf dem neuesten Stand.",
-            Self::Es => "MiniMoon Media Server está actualizado.",
-            Self::Fr => "MiniMoon Media Server est à jour.",
-            Self::Ja => "MiniMoon Media Serverは最新です。",
+            Self::En => "Ollumo Media Server is up to date.",
+            Self::De => "Ollumo Media Server ist auf dem neuesten Stand.",
+            Self::Es => "Ollumo Media Server está actualizado.",
+            Self::Fr => "Ollumo Media Server est à jour.",
+            Self::Ja => "Ollumo Media Serverは最新です。",
         }
     }
 
@@ -334,23 +334,23 @@ impl Locale {
         match (failure.kind, self) {
             (ErrorKind::AddrInUse, Self::En) => (
                 format!("Port {port} is already in use"),
-                "Another copy of MiniMoon Media Server may be running. Quit the other copy or stop the app using this port, then try again.",
+                "Another copy of Ollumo Media Server may be running. Quit the other copy or stop the app using this port, then try again.",
             ),
             (ErrorKind::AddrInUse, Self::De) => (
                 format!("Port {port} wird bereits verwendet"),
-                "Möglicherweise läuft MiniMoon Media Server bereits. Beenden Sie die andere Kopie oder die App, die diesen Port verwendet, und versuchen Sie es erneut.",
+                "Möglicherweise läuft Ollumo Media Server bereits. Beenden Sie die andere Kopie oder die App, die diesen Port verwendet, und versuchen Sie es erneut.",
             ),
             (ErrorKind::AddrInUse, Self::Es) => (
                 format!("El puerto {port} ya está en uso"),
-                "Es posible que MiniMoon Media Server ya esté abierto. Cierra la otra copia o la app que usa este puerto y vuelve a intentarlo.",
+                "Es posible que Ollumo Media Server ya esté abierto. Cierra la otra copia o la app que usa este puerto y vuelve a intentarlo.",
             ),
             (ErrorKind::AddrInUse, Self::Fr) => (
                 format!("Le port {port} est déjà utilisé"),
-                "MiniMoon Media Server est peut-être déjà ouvert. Quittez l’autre copie ou l’app qui utilise ce port, puis réessayez.",
+                "Ollumo Media Server est peut-être déjà ouvert. Quittez l’autre copie ou l’app qui utilise ce port, puis réessayez.",
             ),
             (ErrorKind::AddrInUse, Self::Ja) => (
                 format!("ポート{port}はすでに使用中です"),
-                "MiniMoon Media Serverがすでに起動している可能性があります。別のコピーまたはこのポートを使用中のアプリを終了し、再試行してください。",
+                "Ollumo Media Serverがすでに起動している可能性があります。別のコピーまたはこのポートを使用中のアプリを終了し、再試行してください。",
             ),
             (ErrorKind::PermissionDenied, Self::En) => (
                 format!("Access to port {port} was denied"),
@@ -475,7 +475,7 @@ words! {
     ask_code: "Ask new devices for a code", "Code von neuen Geräten verlangen", "Pedir código a dispositivos nuevos", "Demander un code aux nouveaux appareils", "新しいデバイスにコードを要求";
     code_shown_here: "You’ll see it in this window.", "Er erscheint in diesem Fenster.", "Aparecerá en esta ventana.", "Il s’affiche dans cette fenêtre.", "このウインドウに表示されます。";
     anyone_connects: "Anyone on this network can connect.", "Jeder in diesem Netzwerk kann sich verbinden.", "Cualquiera en esta red puede conectarse.", "Tout le monde sur ce réseau peut se connecter.", "このネットワーク上の誰でも接続できます。";
-    step_open: "Open MiniMoon or Matinee", "MiniMoon oder Matinee öffnen", "Abre MiniMoon o Matinee", "Ouvrez MiniMoon ou Matinee", "MiniMoonまたはMatineeを開く";
+    step_open: "Open MiniMoon or Ollumo", "MiniMoon oder Ollumo öffnen", "Abre MiniMoon u Ollumo", "Ouvrez MiniMoon ou Ollumo", "MiniMoonまたはOllumoを開く";
     step_open_hint: "On a device on this network.", "Auf einem Gerät in diesem Netzwerk.", "En un dispositivo de esta red.", "Sur un appareil de ce réseau.", "このネットワーク上のデバイスで開きます。";
     step_choose_hint: "It’s in the app’s list of servers.", "In der Serverliste der App.", "Está en la lista de servidores.", "Dans la liste des serveurs.", "アプリのサーバ一覧にあります。";
     step_code: "Enter the code", "Code eingeben", "Introduce el código", "Saisissez le code", "コードを入力";
@@ -505,7 +505,7 @@ words! {
     name_hint: "Devices see this name.", "Geräte sehen diesen Namen.", "Los dispositivos ven este nombre.", "Les appareils voient ce nom.", "デバイスに表示される名前です。";
     at_login: "Start when I log in", "Bei der Anmeldung starten", "Abrir al iniciar sesión", "Lancer à l’ouverture de session", "ログイン時に起動";
     at_login_hint: "Sharing starts automatically.", "Die Freigabe startet automatisch.", "Empieza a compartir automáticamente.", "Le partage démarre automatiquement.", "自動的に共有を開始します。";
-    approve_login: "Allow MiniMoon Media Server to open at login in your computer’s settings.", "Erlauben Sie MiniMoon Media Server in den Systemeinstellungen den Start bei der Anmeldung.", "Permite en los ajustes del sistema que MiniMoon Media Server se abra al iniciar sesión.", "Autorisez MiniMoon Media Server à s’ouvrir à l’ouverture de session dans les réglages système.", "システム設定で、MiniMoon Media Serverのログイン時の起動を許可してください。";
+    approve_login: "Allow Ollumo Media Server to open at login in your computer’s settings.", "Erlauben Sie Ollumo Media Server in den Systemeinstellungen den Start bei der Anmeldung.", "Permite en los ajustes del sistema que Ollumo Media Server se abra al iniciar sesión.", "Autorisez Ollumo Media Server à s’ouvrir à l’ouverture de session dans les réglages système.", "システム設定で、Ollumo Media Serverのログイン時の起動を許可してください。";
     never_sleep: "Never sleep", "Nie in den Ruhezustand", "No entrar en reposo", "Ne jamais mettre en veille", "スリープしない";
     never_sleep_hint: "This computer already stays awake while something plays.", "Während der Wiedergabe bleibt der Computer ohnehin wach.", "Este ordenador ya sigue activo mientras se reproduce algo.", "Cet ordinateur reste déjà actif pendant la lecture.", "再生中はオフでもスリープしません。";
     troubleshooting: "Troubleshooting", "Fehlerbehebung", "Solución de problemas", "Dépannage", "トラブルシューティング";
@@ -531,8 +531,8 @@ words! {
     then_retry: "Then choose Try again.", "Wählen Sie danach „Erneut versuchen“.", "Después, elige «Volver a intentarlo».", "Puis choisissez «\u{00a0}Réessayer\u{00a0}».", "その後、「再試行」を選びます。";
     another_port: "Or use another port", "Oder einen anderen Port verwenden", "O usa otro puerto", "Ou utilisez un autre port", "または別のポートを使用";
     another_port_hint: "Devices will still find this server by name.", "Geräte finden den Server über den Namen wieder.", "Los dispositivos seguirán encontrando el servidor por su nombre.", "Les appareils retrouveront le serveur par son nom.", "デバイスは名前で再びサーバを見つけます。";
-    other_copy_hint: "If MiniMoon Media Server is already running, quit it.", "Falls MiniMoon Media Server bereits läuft, beenden Sie die andere Kopie.", "Si MiniMoon Media Server ya está abierto, ciérralo.", "Si MiniMoon Media Server est déjà ouvert, quittez-le.", "MiniMoon Media Serverがすでに起動している場合は終了してください。";
-    already_running: "MiniMoon Media Server is already running", "MiniMoon Media Server läuft bereits", "MiniMoon Media Server ya está abierto", "MiniMoon Media Server est déjà ouvert", "MiniMoon Media Serverはすでに起動しています";
+    other_copy_hint: "If Ollumo Media Server is already running, quit it.", "Falls Ollumo Media Server bereits läuft, beenden Sie die andere Kopie.", "Si Ollumo Media Server ya está abierto, ciérralo.", "Si Ollumo Media Server est déjà ouvert, quittez-le.", "Ollumo Media Serverがすでに起動している場合は終了してください。";
+    already_running: "Ollumo Media Server is already running", "Ollumo Media Server läuft bereits", "Ollumo Media Server ya está abierto", "Ollumo Media Server est déjà ouvert", "Ollumo Media Serverはすでに起動しています";
     already_running_hint: "That copy is sharing your folders.", "Die andere Kopie gibt Ihre Ordner frei.", "Esa copia ya comparte tus carpetas.", "L’autre copie partage vos dossiers.", "別のコピーがフォルダを共有しています。";
     use_this_copy: "To use this window instead, quit that copy", "Um dieses Fenster zu nutzen, beenden Sie die andere Kopie", "Para usar esta ventana, cierra esa copia", "Pour utiliser cette fenêtre, quittez l’autre copie", "このウインドウを使うには、別のコピーを終了してください";
 }
