@@ -1215,73 +1215,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
-name = "ollumo-media-server"
-version = "1.3.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.23.1",
- "bytes",
- "core-foundation",
- "dirs",
- "flate2",
- "futures-util",
- "gethostname",
- "h264-reader",
- "hmac",
- "httpdate",
- "image",
- "libc",
- "lofty",
- "matroska-demuxer",
- "mdns-sd",
- "mp4-atom",
- "notify",
- "rand",
- "reqwest",
- "rusqlite",
- "scuffle-av1",
- "scuffle-h265",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ollumo-media-server-gui"
-version = "1.3.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "core-foundation",
- "dirs",
- "flate2",
- "image",
- "ollumo-media-server",
- "reqwest",
- "rune",
- "self_update",
- "semver",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "winreg",
- "zipsign-api",
-]
-
-[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1533,6 +1466,73 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "166611b491f939446e64c6be930843a31eb8e6798204ec3e9f57e084c18e7446"
 dependencies = [
  "byteorder",
+]
+
+[[package]]
+name = "ollumo-media-server"
+version = "1.3.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "core-foundation",
+ "dirs",
+ "flate2",
+ "futures-util",
+ "gethostname",
+ "h264-reader",
+ "hmac",
+ "httpdate",
+ "image",
+ "libc",
+ "lofty",
+ "matroska-demuxer",
+ "mdns-sd",
+ "mp4-atom",
+ "notify",
+ "rand",
+ "reqwest",
+ "rusqlite",
+ "scuffle-av1",
+ "scuffle-h265",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ollumo-media-server-gui"
+version = "1.3.1"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "core-foundation",
+ "dirs",
+ "flate2",
+ "image",
+ "ollumo-media-server",
+ "reqwest",
+ "rune",
+ "self_update",
+ "semver",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "winreg",
+ "zipsign-api",
 ]
 
 [[package]]

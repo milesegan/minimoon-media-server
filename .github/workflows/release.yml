@@ -148,7 +148,7 @@ jobs:
             [[ "$draft" == true ]] || exit 0
           else
             gh release create "$tag" --verify-tag --draft --title "Ollumo Media Server $tag" \
-              --notes "On a Mac with Apple silicon, open the DMG and drag Ollumo Media Server to Applications. On Windows, run the setup executable."
+              --notes "On a Mac with Apple silicon, open the DMG and drag Ollumo Media Server to Applications. On Windows, run the setup executable. Copies up to v1.3.0 can't update themselves, so download this version to replace them."
           fi
           files=(assets/Ollumo-Media-Server.dmg assets/Ollumo-Media-Server-setup.exe)
           if [[ -n "$MINIMOON_UPDATE_PUBLIC_KEY" ]]; then
